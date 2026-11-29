@@ -13,6 +13,7 @@ import {
   endOfYear,
   startOfDay,
   endOfDay,
+  addDays,
   getYear,
   setYear,
   format as formatJalali
@@ -467,8 +468,17 @@ export async function getFiscalYearOperationalSummary(fy: FiscalYear): Promise<F
   };
 }
 
+export interface FiscalYearCloseOverrides {
+  closingEndDate?: Date;
+  nextStartDate?: Date;
+  nextEndDate?: Date;
+  nextCode?: string;
+  nextTitle?: string;
+}
+
 export interface FiscalYearClosePreview {
   fiscalYear: FiscalYear;
+  closingEndDate: Date;
   nextFiscalYearDraft: {
     existingId?: number;
     code: string;
@@ -520,7 +530,10 @@ function getEntriesForFiscalYear(entries: JournalEntry[], fy: FiscalYear, allFis
   });
 }
 
-export async function previewFiscalYearClose(fiscalYearId: number): Promise<FiscalYearClosePreview> {
+export async function previewFiscalYearClose(
+  fiscalYearId: number,
+  overrides?: FiscalYearCloseOverrides
+): Promise<FiscalYearClosePreview> {
   const fy = await db.fiscalYears.get(fiscalYearId);
   if (!fy) throw new Error('سال مالی مورد نظر یافت نشد.');
   if (fy.status === 'closed') {
@@ -537,16 +550,34 @@ export async function previewFiscalYearClose(fiscalYearId: number): Promise<Fisc
     getAllFiscalYears()
   ]);
 
+  const effectiveClosingEndDate = overrides?.closingEndDate
+    ? endOfDay(new Date(overrides.closingEndDate))
+    : endOfDay(new Date(fy.endDate));
+  const closingEndMs = effectiveClosingEndDate.getTime();
+  const fyStartMs = startOfDay(new Date(fy.startDate)).getTime();
+
   const accountNameMap = new Map<string, string>();
   accounts.forEach(a => accountNameMap.set(a.code, a.name));
 
   // Target entries in this fiscal year (excluding any stale closing/profit_closing if partially present)
-  const fyEntries = getEntriesForFiscalYear(allEntries, fy, allFiscalYears).filter(
+  const rawFyEntries = getEntriesForFiscalYear(allEntries, fy, allFiscalYears).filter(
     e => e.entryNature !== 'closing' && e.entryNature !== 'profit_closing'
   );
+  const laterEntriesInFy = rawFyEntries.filter(e => new Date(e.date).getTime() > closingEndMs);
+  const fyEntries = rawFyEntries.filter(e => new Date(e.date).getTime() <= closingEndMs);
 
   const errors: string[] = [];
   const warnings: string[] = [];
+
+  if (!Number.isFinite(closingEndMs) || closingEndMs < fyStartMs) {
+    errors.push('تاریخ بستن سال مالی نمی‌تواند قبل از تاریخ شروع آن باشد.');
+  }
+
+  if (laterEntriesInFy.length > 0) {
+    errors.push(
+      `${laterEntriesInFy.length.toLocaleString('fa-IR')} سند حسابداری بعد از تاریخ بستن انتخابی (${formatJalali(effectiveClosingEndDate, 'yyyy/MM/dd')}) در این سال ثبت شده است. لطفاً تاریخ بستن را مساوی یا بعد از آخرین سند انتخاب کنید.`
+    );
+  }
 
   const unbalancedEntries = fyEntries.filter(e => Math.abs((e.totalDebit || 0) - (e.totalCredit || 0)) > 1);
   const draftEntries = fyEntries.filter(e => e.status === 'draft');
@@ -796,29 +827,63 @@ export async function previewFiscalYearClose(fiscalYearId: number): Promise<Fisc
     warnings.push(`${chequesToCarryForward.length.toLocaleString('fa-IR')} فقره چک در جریان وصول / برگشتی به سال مالی بعد منتقل خواهد شد.`);
   }
 
-  // 6. Determine Next Fiscal Year
+  // 6. Determine Next Fiscal Year (supports custom closingEndDate and custom nextStartDate / nextEndDate)
   const nextFyExisting = allFiscalYears.find(
     other => other.id !== fy.id && new Date(other.startDate).getTime() > new Date(fy.endDate).getTime()
   );
   const currYearNum = Number(fy.code) || getYear(new Date(fy.startDate));
-  const nextBounds = getJalaliYearBounds(currYearNum + 1);
-  const nextFiscalYearDraft = nextFyExisting
-    ? {
-        existingId: nextFyExisting.id,
-        code: nextFyExisting.code,
-        title: nextFyExisting.title,
-        startDate: new Date(nextFyExisting.startDate),
-        endDate: new Date(nextFyExisting.endDate)
-      }
-    : {
-        code: nextBounds.code,
-        title: nextBounds.title,
-        startDate: nextBounds.startDate,
-        endDate: nextBounds.endDate
-      };
+  const defaultNextStart = startOfDay(addDays(effectiveClosingEndDate, 1));
+  const nextStartJalaliYear = getYear(defaultNextStart);
+  const nextBounds = getJalaliYearBounds(
+    defaultNextStart.getTime() === startOfYear(defaultNextStart).getTime()
+      ? nextStartJalaliYear
+      : currYearNum + 1
+  );
+
+  const resolvedNextStart = overrides?.nextStartDate
+    ? startOfDay(new Date(overrides.nextStartDate))
+    : nextFyExisting && !overrides?.closingEndDate
+    ? startOfDay(new Date(nextFyExisting.startDate))
+    : defaultNextStart;
+
+  const resolvedNextEnd = overrides?.nextEndDate
+    ? endOfDay(new Date(overrides.nextEndDate))
+    : nextFyExisting && !overrides?.closingEndDate
+    ? endOfDay(new Date(nextFyExisting.endDate))
+    : endOfDay(endOfYear(resolvedNextStart));
+
+  const resolvedCode =
+    overrides?.nextCode?.trim() ||
+    nextFyExisting?.code ||
+    String(getYear(resolvedNextStart)) ||
+    nextBounds.code;
+
+  const resolvedTitle =
+    overrides?.nextTitle?.trim() ||
+    nextFyExisting?.title ||
+    `سال مالی ${Number(resolvedCode) ? Number(resolvedCode).toLocaleString('fa-IR', { useGrouping: false }) : resolvedCode}`;
+
+  if (resolvedNextStart.getTime() <= closingEndMs) {
+    errors.push('تاریخ شروع سال مالی جدید باید حداقل یک روز بعد از تاریخ بستن سال مالی فعلی باشد.');
+  }
+  if (resolvedNextEnd.getTime() <= resolvedNextStart.getTime()) {
+    errors.push('تاریخ پایان سال مالی جدید باید بعد از تاریخ شروع آن باشد.');
+  }
+  if (!resolvedCode || !resolvedTitle) {
+    errors.push('کد و عنوان سال مالی جدید نمی‌تواند خالی باشد.');
+  }
+
+  const nextFiscalYearDraft = {
+    existingId: nextFyExisting?.id,
+    code: resolvedCode,
+    title: resolvedTitle,
+    startDate: resolvedNextStart,
+    endDate: resolvedNextEnd
+  };
 
   return {
     fiscalYear: fy,
+    closingEndDate: effectiveClosingEndDate,
     nextFiscalYearDraft,
     readiness: {
       canClose: errors.length === 0,
@@ -857,6 +922,11 @@ export async function executeFiscalYearClose(params: {
   closedBy?: string;
   closingNotes?: string;
   switchToNextYear?: boolean;
+  closingEndDate?: Date;
+  nextStartDate?: Date;
+  nextEndDate?: Date;
+  nextCode?: string;
+  nextTitle?: string;
 }): Promise<{
   closedYear: FiscalYear;
   nextYear: FiscalYear;
@@ -865,20 +935,33 @@ export async function executeFiscalYearClose(params: {
   openingEntryId?: number;
   chequesCarriedCount: number;
 }> {
-  const preview = await previewFiscalYearClose(params.fiscalYearId);
+  const preview = await previewFiscalYearClose(params.fiscalYearId, {
+    closingEndDate: params.closingEndDate,
+    nextStartDate: params.nextStartDate,
+    nextEndDate: params.nextEndDate,
+    nextCode: params.nextCode,
+    nextTitle: params.nextTitle
+  });
   if (!preview.readiness.canClose) {
     throw new Error(preview.readiness.errors[0] || 'شرایط بستن سال مالی تکمیل نیست.');
   }
 
   const fy = preview.fiscalYear;
+  const effectiveEndDate = preview.closingEndDate;
   const closedBy = params.closedBy || 'مدیر مالی';
   let profitClosingEntryId: number | undefined;
   let closingEntryId: number | undefined;
   let openingEntryId: number | undefined;
 
-  // 1. Ensure next fiscal year exists
+  // 1. Ensure next fiscal year exists with chosen start/end/code/title
   let nextYear: FiscalYear;
   if (preview.nextFiscalYearDraft.existingId) {
+    await db.fiscalYears.update(preview.nextFiscalYearDraft.existingId, {
+      code: preview.nextFiscalYearDraft.code,
+      title: preview.nextFiscalYearDraft.title,
+      startDate: preview.nextFiscalYearDraft.startDate,
+      endDate: preview.nextFiscalYearDraft.endDate
+    });
     const found = await db.fiscalYears.get(preview.nextFiscalYearDraft.existingId);
     if (!found) throw new Error('سال مالی بعدی یافت نشد.');
     nextYear = found;
@@ -895,14 +978,14 @@ export async function executeFiscalYearClose(params: {
     nextYear = (await db.fiscalYears.get(newId as number))!;
   }
 
-  // 2. Issue Temporary Accounts Closing Voucher (profit_closing) at fy.endDate
+  // 2. Issue Temporary Accounts Closing Voucher (profit_closing) at chosen closingEndDate
   if (preview.profitClosingLines.length >= 2) {
     const entryNum1 = await getNextJournalEntryNumber();
     const totalD1 = preview.profitClosingLines.reduce((s, l) => s + (l.debit || 0), 0);
     const totalC1 = preview.profitClosingLines.reduce((s, l) => s + (l.credit || 0), 0);
     profitClosingEntryId = (await db.journalEntries.add({
       entryNumber: entryNum1,
-      date: new Date(fy.endDate),
+      date: new Date(effectiveEndDate),
       description: `سند بستن حساب‌های موقت (درآمد و هزینه) و انتقال سود و زیان ${fy.title}`,
       status: 'permanent',
       referenceType: 'closing',
@@ -917,14 +1000,14 @@ export async function executeFiscalYearClose(params: {
     })) as number;
   }
 
-  // 3. Issue Permanent Closing Voucher (سند اختتامیه) at fy.endDate
+  // 3. Issue Permanent Closing Voucher (سند اختتامیه) at chosen closingEndDate
   if (preview.closingEntryLines.length >= 2) {
     const entryNum2 = await getNextJournalEntryNumber();
     const totalD2 = preview.closingEntryLines.reduce((s, l) => s + (l.debit || 0), 0);
     const totalC2 = preview.closingEntryLines.reduce((s, l) => s + (l.credit || 0), 0);
     closingEntryId = (await db.journalEntries.add({
       entryNumber: entryNum2,
-      date: new Date(fy.endDate),
+      date: new Date(effectiveEndDate),
       description: `سند اختتامیه رسمی پایان ${fy.title}`,
       status: 'permanent',
       referenceType: 'closing',
@@ -980,8 +1063,9 @@ export async function executeFiscalYearClose(params: {
     });
   }
 
-  // 6. Lock current fiscal year as closed
+  // 6. Lock current fiscal year as closed (updating its effective endDate cleanly so dates never overlap)
   await db.fiscalYears.update(fy.id!, {
+    endDate: effectiveEndDate,
     status: 'closed',
     profitClosingEntryId,
     closingEntryId,

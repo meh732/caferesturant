@@ -5,7 +5,7 @@ import {
   ArrowLeft, Download, Upload, FileSpreadsheet, ShieldCheck,
   RefreshCw, X, Receipt, TrendingUp, TrendingDown, Layers, Info
 } from 'lucide-react';
-import { format, getYear } from 'date-fns-jalali';
+import { format, getYear, addDays, endOfYear, startOfDay, endOfDay } from 'date-fns-jalali';
 import DatePicker from 'react-multi-date-picker';
 import persian from 'react-date-object/calendars/persian';
 import persian_fa from 'react-date-object/locales/persian_fa';
@@ -28,9 +28,9 @@ import {
   formatCurrency,
   posToAccountingAmount,
   exportFiscalYearCompressedBackup,
-  inspectSqlBackupScope,
-  importFiscalYearSqlBackup,
-  decodeBackupFileContent,
+  inspectMultipleFiscalYearFiles,
+  importMultipleFiscalYearSqlBackups,
+  MultiFiscalYearBackupItem,
   toSafeMoney
 } from '../../lib/utils';
 
@@ -72,22 +72,21 @@ export default function FiscalYearTab() {
   const [closingNotes, setClosingNotes] = useState('');
   const [switchToNextOnClose, setSwitchToNextOnClose] = useState(true);
   const [isClosingExec, setIsClosingExec] = useState(false);
+  const [isRefreshingPreview, setIsRefreshingPreview] = useState(false);
+  const [closeEndObj, setCloseEndObj] = useState<DateObject>(new DateObject({ calendar: persian, locale: persian_fa }));
+  const [nextStartObj, setNextStartObj] = useState<DateObject>(new DateObject({ calendar: persian, locale: persian_fa }));
+  const [nextEndObj, setNextEndObj] = useState<DateObject>(new DateObject({ calendar: persian, locale: persian_fa }));
+  const [closeNextCode, setCloseNextCode] = useState('');
+  const [closeNextTitle, setCloseNextTitle] = useState('');
 
   // Reopen Modal state
   const [reopenTarget, setReopenTarget] = useState<FiscalYear | null>(null);
   const [isReopening, setIsReopening] = useState(false);
 
-  // Restore Per-Year Backup state
+  // Restore Per-Year Backup state (supports single or multiple fiscal years simultaneously)
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [pendingRestoreFile, setPendingRestoreFile] = useState<{
-    sqlText: string;
-    fileName: string;
-    scopeTitle: string;
-    fiscalYearCode?: string;
-    startDate?: string;
-    endDate?: string;
-    totalRecords: number;
-  } | null>(null);
+  const [pendingRestoreFiles, setPendingRestoreFiles] = useState<MultiFiscalYearBackupItem[]>([]);
+  const [restoreProgress, setRestoreProgress] = useState<{ current: number; total: number; title: string } | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
 
   const openCreateModal = () => {
@@ -137,6 +136,33 @@ export default function FiscalYearTab() {
     }
   };
 
+  const syncWizardDatesFromPreview = (preview: FiscalYearClosePreview) => {
+    setCloseEndObj(new DateObject({ date: new Date(preview.closingEndDate), calendar: persian, locale: persian_fa }));
+    setNextStartObj(new DateObject({ date: new Date(preview.nextFiscalYearDraft.startDate), calendar: persian, locale: persian_fa }));
+    setNextEndObj(new DateObject({ date: new Date(preview.nextFiscalYearDraft.endDate), calendar: persian, locale: persian_fa }));
+    setCloseNextCode(preview.nextFiscalYearDraft.code);
+    setCloseNextTitle(preview.nextFiscalYearDraft.title);
+  };
+
+  const refreshClosePreviewDates = async (nextOverrides: {
+    closingEndDate?: Date;
+    nextStartDate?: Date;
+    nextEndDate?: Date;
+    nextCode?: string;
+    nextTitle?: string;
+  }) => {
+    if (!closePreview?.fiscalYear.id) return;
+    setIsRefreshingPreview(true);
+    try {
+      const updated = await previewFiscalYearClose(closePreview.fiscalYear.id, nextOverrides);
+      setClosePreview(updated);
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'خطا در بروزرسانی پیش‌نمایش تاریخ‌ها' });
+    } finally {
+      setIsRefreshingPreview(false);
+    }
+  };
+
   const handleOpenCloseWizard = async (fy: FiscalYear) => {
     if (!fy.id) return;
     setBusyYearId(fy.id);
@@ -144,6 +170,7 @@ export default function FiscalYearTab() {
     try {
       const preview = await previewFiscalYearClose(fy.id);
       setClosePreview(preview);
+      syncWizardDatesFromPreview(preview);
       setPreviewTab('summary');
       setClosingNotes('');
       setSwitchToNextOnClose(true);
@@ -152,6 +179,53 @@ export default function FiscalYearTab() {
     } finally {
       setBusyYearId(null);
     }
+  };
+
+  const handleCloseDateChanged = async (val: DateObject) => {
+    const newClosingDate = endOfDay(val.toDate());
+    const autoNextStart = startOfDay(addDays(newClosingDate, 1));
+    const autoNextEnd = endOfDay(endOfYear(autoNextStart));
+    const nextStartVal = new DateObject({ date: autoNextStart, calendar: persian, locale: persian_fa });
+    const nextEndVal = new DateObject({ date: autoNextEnd, calendar: persian, locale: persian_fa });
+    setCloseEndObj(val);
+    setNextStartObj(nextStartVal);
+    setNextEndObj(nextEndVal);
+    await refreshClosePreviewDates({
+      closingEndDate: newClosingDate,
+      nextStartDate: autoNextStart,
+      nextEndDate: autoNextEnd,
+      nextCode: closeNextCode,
+      nextTitle: closeNextTitle
+    });
+  };
+
+  const handleNextStartChanged = async (val: DateObject) => {
+    const newStart = startOfDay(val.toDate());
+    setNextStartObj(val);
+    let nextEndToUse = endOfDay(nextEndObj.toDate());
+    if (nextEndToUse.getTime() <= newStart.getTime()) {
+      nextEndToUse = endOfDay(endOfYear(newStart));
+      setNextEndObj(new DateObject({ date: nextEndToUse, calendar: persian, locale: persian_fa }));
+    }
+    await refreshClosePreviewDates({
+      closingEndDate: endOfDay(closeEndObj.toDate()),
+      nextStartDate: newStart,
+      nextEndDate: nextEndToUse,
+      nextCode: closeNextCode,
+      nextTitle: closeNextTitle
+    });
+  };
+
+  const handleNextEndChanged = async (val: DateObject) => {
+    const newEnd = endOfDay(val.toDate());
+    setNextEndObj(val);
+    await refreshClosePreviewDates({
+      closingEndDate: endOfDay(closeEndObj.toDate()),
+      nextStartDate: startOfDay(nextStartObj.toDate()),
+      nextEndDate: newEnd,
+      nextCode: closeNextCode,
+      nextTitle: closeNextTitle
+    });
   };
 
   const handleExecuteClose = async () => {
@@ -163,13 +237,18 @@ export default function FiscalYearTab() {
         fiscalYearId: closePreview.fiscalYear.id,
         closedBy: currentUser?.name || currentUser?.username || 'مدیر مالی',
         closingNotes,
-        switchToNextYear: switchToNextOnClose
+        switchToNextYear: switchToNextOnClose,
+        closingEndDate: endOfDay(closeEndObj.toDate()),
+        nextStartDate: startOfDay(nextStartObj.toDate()),
+        nextEndDate: endOfDay(nextEndObj.toDate()),
+        nextCode: closeNextCode.trim() || undefined,
+        nextTitle: closeNextTitle.trim() || undefined
       });
       await refreshFiscalYears();
       setClosePreview(null);
       setFeedback({
         type: 'success',
-        message: `«${res.closedYear.title}» با موفقیت بسته شد، سند اختتامیه و افتتاحیه «${res.nextYear.title}» صادر و ${res.chequesCarriedCount.toLocaleString('fa-IR')} فقره چک انتقالی ثبت گردید.`
+        message: `«${res.closedYear.title}» تا تاریخ ${format(new Date(res.closedYear.endDate), 'yyyy/MM/dd')} بسته شد، و «${res.nextYear.title}» از تاریخ ${format(new Date(res.nextYear.startDate), 'yyyy/MM/dd')} با ${res.chequesCarriedCount.toLocaleString('fa-IR')} فقره چک انتقالی افتتاح گردید.`
       });
     } catch (err: any) {
       setFeedback({ type: 'error', message: err?.message || 'خطا هنگام بستن سال مالی' });
@@ -222,51 +301,70 @@ export default function FiscalYearTab() {
   };
 
   const handleFileChosen = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
     setFeedback(null);
 
     try {
-      const sqlText = await decodeBackupFileContent(file);
-      const info = inspectSqlBackupScope(sqlText);
-      if (info.scope !== 'fiscal_year') {
+      const { validItems, rejectedFiles } = await inspectMultipleFiscalYearFiles(files);
+      if (validItems.length === 0) {
         setFeedback({
           type: 'error',
-          message: 'فایل انتخابی یک بکاپ یکپارچه کل سیستم است نه بکاپ تفکیک‌شده سال مالی. برای بازیابی بکاپ یکپارچه از بخش تنظیمات اقدام کنید.'
+          message: rejectedFiles[0]?.reason || 'هیچ فایل بکاپ سال مالی معتبری انتخاب نشده است. برای بکاپ یکپارچه از بخش تنظیمات اقدام کنید.'
         });
         return;
       }
-      setPendingRestoreFile({
-        sqlText,
-        fileName: file.name,
-        scopeTitle: info.fiscalYearTitle || `سال مالی ${info.fiscalYearCode || ''}`,
-        fiscalYearCode: info.fiscalYearCode,
-        startDate: info.startDate,
-        endDate: info.endDate,
-        totalRecords: info.totalRecords
+
+      setPendingRestoreFiles((prev) => {
+        const byCode = new Map<string, MultiFiscalYearBackupItem>();
+        for (const item of prev) byCode.set((item.fiscalYearCode || item.fileName).trim(), item);
+        for (const item of validItems) byCode.set((item.fiscalYearCode || item.fileName).trim(), item);
+        return Array.from(byCode.values()).sort((a, b) => {
+          const aMs = a.startDate ? new Date(a.startDate).getTime() : 0;
+          const bMs = b.startDate ? new Date(b.startDate).getTime() : 0;
+          if (aMs && bMs && aMs !== bMs) return aMs - bMs;
+          return (Number(a.fiscalYearCode) || 0) - (Number(b.fiscalYearCode) || 0);
+        });
       });
+
+      if (rejectedFiles.length > 0) {
+        setFeedback({
+          type: 'error',
+          message: `${validItems.length.toLocaleString('fa-IR')} فایل سال مالی آماده بازیابی شد، اما ${rejectedFiles.length.toLocaleString('fa-IR')} فایل نادیده گرفته شد (${rejectedFiles.map(r => r.fileName).join('، ')}).`
+        });
+      }
     } catch (err: any) {
-      setFeedback({ type: 'error', message: err?.message || 'خطا در خواندن فایل بکاپ سال مالی' });
+      setFeedback({ type: 'error', message: err?.message || 'خطا در خواندن فایل‌های بکاپ سال مالی' });
     }
   };
 
   const handleConfirmYearRestore = async () => {
-    if (!pendingRestoreFile) return;
+    if (pendingRestoreFiles.length === 0) return;
     setIsRestoring(true);
     setFeedback(null);
+    setRestoreProgress(null);
     try {
-      const res = await importFiscalYearSqlBackup(pendingRestoreFile.sqlText);
+      const res = await importMultipleFiscalYearSqlBackups(pendingRestoreFiles, (p) => {
+        setRestoreProgress({
+          current: p.current,
+          total: p.total,
+          title: p.item.scopeTitle
+        });
+      });
       await refreshFiscalYears();
-      setPendingRestoreFile(null);
+      setPendingRestoreFiles([]);
+      setRestoreProgress(null);
+      const yearLabels = res.importedYears.map((y) => y.fiscalYearCode || y.scopeTitle).join('، ');
       setFeedback({
         type: 'success',
-        message: `بکاپ سال مالی ${res.fiscalYearCode || ''} (${res.totalRecords.toLocaleString('fa-IR')} رکورد) بدون تغییر در داده‌های سایر سال‌های مالی بازیابی شد.`
+        message: `بکاپ ${res.totalYears.toLocaleString('fa-IR')} سال مالی (${yearLabels}) با مجموع ${res.totalRecords.toLocaleString('fa-IR')} رکورد بدون تغییر در داده‌های سایر سال‌های مالی بازیابی شد.`
       });
     } catch (err: any) {
-      setFeedback({ type: 'error', message: err?.message || 'خطا در بازیابی بکاپ سال مالی' });
+      setFeedback({ type: 'error', message: err?.message || 'خطا در بازیابی بکاپ سال‌های مالی' });
     } finally {
       setIsRestoring(false);
+      setRestoreProgress(null);
     }
   };
 
@@ -329,6 +427,7 @@ export default function FiscalYearTab() {
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               accept=".sql,.gz,.sql.gz"
               className="hidden"
               onChange={handleFileChosen}
@@ -341,7 +440,7 @@ export default function FiscalYearTab() {
                   className="min-h-[42px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer"
                 >
                   <Upload size={16} />
-                  <span>بازیابی بکاپ یک سال مالی</span>
+                  <span>بازیابی یک یا چند سال مالی</span>
                 </button>
                 <button
                   type="button"
@@ -866,6 +965,127 @@ export default function FiscalYearTab() {
                     </span>
                   </div>
 
+                  <div className="p-4 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-black text-xs sm:text-sm text-indigo-950 flex items-center gap-2">
+                        <Calendar size={16} className="text-indigo-600" />
+                        <span>تنظیم تاریخ بستن دوره فعلی و شروع سال مالی جدید</span>
+                      </div>
+                      {isRefreshingPreview && (
+                        <span className="text-[11px] font-bold text-indigo-700 flex items-center gap-1">
+                          <RefreshCw size={12} className="animate-spin" />
+                          در حال محاسبه مجدد اسناد...
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <div className="flex items-center justify-between gap-1 mb-1">
+                          <label className="text-xs font-bold text-slate-700">تاریخ بستن {closePreview.fiscalYear.title}</label>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleCloseDateChanged(new DateObject({ date: new Date(), calendar: persian, locale: persian_fa }))}
+                              className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                            >
+                              امروز
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleCloseDateChanged(
+                                  new DateObject({
+                                    date: getJalaliYearBounds(Number(closePreview.fiscalYear.code) || getYear(new Date(closePreview.fiscalYear.startDate))).endDate,
+                                    calendar: persian,
+                                    locale: persian_fa
+                                  })
+                                )
+                              }
+                              className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 cursor-pointer"
+                            >
+                              پایان سال
+                            </button>
+                          </div>
+                        </div>
+                        <DatePicker
+                          value={closeEndObj}
+                          onChange={(val) => {
+                            if (val instanceof DateObject) void handleCloseDateChanged(val);
+                          }}
+                          calendar={persian}
+                          locale={persian_fa}
+                          inputClass="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold tabular-nums outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">تاریخ شروع سال مالی جدید (افتتاحیه)</label>
+                        <DatePicker
+                          value={nextStartObj}
+                          onChange={(val) => {
+                            if (val instanceof DateObject) void handleNextStartChanged(val);
+                          }}
+                          calendar={persian}
+                          locale={persian_fa}
+                          inputClass="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold tabular-nums outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">تاریخ پایان سال مالی جدید</label>
+                        <DatePicker
+                          value={nextEndObj}
+                          onChange={(val) => {
+                            if (val instanceof DateObject) void handleNextEndChanged(val);
+                          }}
+                          calendar={persian}
+                          locale={persian_fa}
+                          inputClass="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold tabular-nums outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">کد سال مالی جدید</label>
+                        <input
+                          type="text"
+                          value={closeNextCode}
+                          onChange={(e) => setCloseNextCode(e.target.value)}
+                          onBlur={() =>
+                            refreshClosePreviewDates({
+                              closingEndDate: endOfDay(closeEndObj.toDate()),
+                              nextStartDate: startOfDay(nextStartObj.toDate()),
+                              nextEndDate: endOfDay(nextEndObj.toDate()),
+                              nextCode: closeNextCode,
+                              nextTitle: closeNextTitle
+                            })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold tabular-nums outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">عنوان سال مالی جدید</label>
+                        <input
+                          type="text"
+                          value={closeNextTitle}
+                          onChange={(e) => setCloseNextTitle(e.target.value)}
+                          onBlur={() =>
+                            refreshClosePreviewDates({
+                              closingEndDate: endOfDay(closeEndObj.toDate()),
+                              nextStartDate: startOfDay(nextStartObj.toDate()),
+                              nextEndDate: endOfDay(nextEndObj.toDate()),
+                              nextCode: closeNextCode,
+                              nextTitle: closeNextTitle
+                            })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs sm:text-sm font-bold outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="space-y-3 pt-1">
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1">یادداشت بستن سال مالی (اختیاری)</label>
@@ -884,7 +1104,7 @@ export default function FiscalYearTab() {
                         onChange={(e) => setSwitchToNextOnClose(e.target.checked)}
                         className="w-4 h-4 accent-indigo-600 rounded"
                       />
-                      <span>پس از بستن، سیستم به‌طور خودکار روی «{closePreview.nextFiscalYearDraft.title}» قرار گیرد</span>
+                      <span>پس از بستن، سیستم به‌طور خودکار روی «{closeNextTitle || closePreview.nextFiscalYearDraft.title}» قرار گیرد</span>
                     </label>
                   </div>
                 </div>
@@ -1061,32 +1281,88 @@ export default function FiscalYearTab() {
         </div>
       )}
 
-      {/* Confirm Per-Year Restore Modal */}
-      {pendingRestoreFile && (
+      {/* Confirm Per-Year / Multi-Year Restore Modal */}
+      {pendingRestoreFiles.length > 0 && (
         <div className="fixed inset-0 z-[115] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4" dir="rtl">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-slate-200">
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[88vh] flex flex-col overflow-hidden border border-slate-200">
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2 font-black text-sm">
                 <Upload size={18} className="text-indigo-400" />
-                <span>تایید بازیابی بکاپ تفکیک‌شده سال مالی</span>
+                <span>
+                  تایید بازیابی بکاپ ({pendingRestoreFiles.length.toLocaleString('fa-IR')} سال مالی)
+                </span>
               </div>
-              <button type="button" onClick={() => setPendingRestoreFile(null)} className="p-1 rounded-lg hover:bg-white/10 cursor-pointer">
+              <button
+                type="button"
+                disabled={isRestoring}
+                onClick={() => setPendingRestoreFiles([])}
+                className="p-1 rounded-lg hover:bg-white/10 cursor-pointer disabled:opacity-40"
+              >
                 <X size={18} />
               </button>
             </div>
-            <div className="p-5 text-xs sm:text-sm text-slate-700 space-y-2.5 leading-relaxed">
-              <div>نام فایل: <strong dir="ltr" className="font-mono text-slate-900">{pendingRestoreFile.fileName}</strong></div>
-              <div>دوره تشخیص‌داده‌شده: <strong className="text-indigo-700">{pendingRestoreFile.scopeTitle}</strong></div>
-              <div>تعداد رکوردهای داخل فایل: <strong className="tabular-nums">{pendingRestoreFile.totalRecords.toLocaleString('fa-IR')}</strong></div>
+            <div className="p-5 text-xs sm:text-sm text-slate-700 space-y-3 overflow-y-auto flex-1 leading-relaxed">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  مجموع رکوردهای آماده بازیابی:{' '}
+                  <strong className="tabular-nums text-slate-900">
+                    {pendingRestoreFiles.reduce((s, x) => s + x.totalRecords, 0).toLocaleString('fa-IR')}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  disabled={isRestoring}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="text-xs font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <Plus size={14} />
+                  <span>افزودن سال مالی دیگر</span>
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {pendingRestoreFiles.map((item, idx) => (
+                  <div
+                    key={`${item.fiscalYearCode || item.fileName}-${idx}`}
+                    className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-black text-slate-900 flex items-center gap-1.5 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 text-[10px] font-black">
+                          ترتیب {(idx + 1).toLocaleString('fa-IR')}
+                        </span>
+                        <span>{item.scopeTitle}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate mt-0.5 tabular-nums">
+                        <span dir="ltr" className="font-mono">{item.fileName}</span> •{' '}
+                        {item.totalRecords.toLocaleString('fa-IR')} رکورد
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRestoring}
+                      onClick={() =>
+                        setPendingRestoreFiles((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0 cursor-pointer disabled:opacity-40"
+                      title="حذف از صف"
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
               <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-bold">
-                این بازیابی به‌صورت غیرمخرب انجام می‌شود؛ داده‌ها و اسناد سایر سال‌های مالی شما کاملاً حفظ خواهند شد.
+                فایل‌ها به‌صورت خودکار به ترتیب زمانی (از قدیمی‌تر به جدیدتر) و کاملاً غیرمخرب ادغام می‌شوند؛ داده‌های سایر سال‌های مالی شما دست‌نخورده باقی می‌مانند.
               </div>
             </div>
-            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setPendingRestoreFile(null)}
-                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
+                disabled={isRestoring}
+                onClick={() => setPendingRestoreFiles([])}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-40"
               >
                 انصراف
               </button>
@@ -1096,7 +1372,11 @@ export default function FiscalYearTab() {
                 onClick={handleConfirmYearRestore}
                 className="min-h-[42px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black cursor-pointer"
               >
-                {isRestoring ? 'در حال بازیابی...' : 'تایید و ادغام ایمن بکاپ سال مالی'}
+                {restoreProgress
+                  ? `در حال بازیابی ${restoreProgress.current.toLocaleString('fa-IR')} از ${restoreProgress.total.toLocaleString('fa-IR')}: ${restoreProgress.title}`
+                  : pendingRestoreFiles.length > 1
+                  ? `تایید و ادغام همزمان ${pendingRestoreFiles.length.toLocaleString('fa-IR')} سال مالی`
+                  : 'تایید و ادغام ایمن بکاپ سال مالی'}
               </button>
             </div>
           </div>

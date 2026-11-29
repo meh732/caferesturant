@@ -589,16 +589,23 @@ const FISCAL_YEAR_DATE_TABLE_FIELDS: Record<string, string> = {
 };
 
 export const exportFiscalYearPostgreSqlDump = async (fiscalYearId: number): Promise<{ sqlText: string; fiscalYear: any; recordCount: number }> => {
-  const fy = await db.fiscalYears.get(fiscalYearId);
+  const [fy, allFiscalYears] = await Promise.all([
+    db.fiscalYears.get(fiscalYearId),
+    db.fiscalYears.toArray()
+  ]);
   if (!fy) {
     throw new Error('سال مالی انتخاب‌شده در پایگاه داده یافت نشد.');
   }
   const startMs = new Date(fy.startDate).getTime();
   const endMs = new Date(fy.endDate).getTime();
+  const hasEarlier = allFiscalYears.some(
+    (other) => Number(other.id) !== Number(fy.id) && new Date(other.startDate).getTime() < startMs
+  );
   const inFyWindow = (rawDate: any) => {
     if (!rawDate) return false;
     const ms = new Date(rawDate).getTime();
-    return Number.isFinite(ms) && ms >= startMs && ms <= endMs;
+    if (!Number.isFinite(ms)) return false;
+    return hasEarlier ? ms >= startMs && ms <= endMs : ms <= endMs;
   };
 
   const fyMetaPayload = {
@@ -937,7 +944,8 @@ export const inspectSqlBackupScope = (sqlText: string): SqlBackupScopeInfo => {
 };
 
 export const importFiscalYearSqlBackup = async (
-  sqlText: string
+  sqlText: string,
+  options?: { skipServerPush?: boolean }
 ): Promise<{ restoredTables: number; totalRecords: number; storageEngine: string; scope: 'fiscal_year'; fiscalYearCode?: string }> => {
   const cleanSql = (sqlText || '').replace(/^\uFEFF/, '');
   if (!cleanSql.trim()) {
@@ -955,44 +963,143 @@ export const importFiscalYearSqlBackup = async (
 
   const startMs = new Date(fyMeta.startDate).getTime();
   const endMs = new Date(fyMeta.endDate).getTime();
-  const fyId = fyMeta.id !== undefined && fyMeta.id !== null ? Number(fyMeta.id) : null;
-  const fyCode = fyMeta.code ? String(fyMeta.code) : '';
+  const rawFyId = fyMeta.id !== undefined && fyMeta.id !== null ? Number(fyMeta.id) : null;
+  const fyCode = fyMeta.code ? String(fyMeta.code).trim() : '';
+
+  const currentFys = await db.fiscalYears.toArray();
+  const existingTargetFy =
+    currentFys.find((ef) => fyCode && String(ef.code).trim() === fyCode) ||
+    currentFys.find(
+      (ef) =>
+        Math.abs(new Date(ef.startDate).getTime() - startMs) < 86400000 &&
+        Math.abs(new Date(ef.endDate).getTime() - endMs) < 86400000
+    );
+
+  const otherFys = currentFys.filter(
+    (other) => !(existingTargetFy && Number(other.id) === Number(existingTargetFy.id))
+  );
+
+  // Whether an even earlier fiscal year exists before this incoming year
+  const hasEarlier = otherFys.some((other) => new Date(other.startDate).getTime() < startMs);
+  // Whether a newer fiscal year (e.g. 1405 while importing 1404) ALREADY exists in DB
+  const hasNewerFyInDb = otherFys.some((other) => new Date(other.startDate).getTime() > endMs);
+
+  // Resolve a non-colliding local ID for this fiscal year (NEVER delete another fiscal year just because raw ID matched!)
+  let targetLocalFyId: number;
+  if (existingTargetFy?.id !== undefined) {
+    targetLocalFyId = Number(existingTargetFy.id);
+  } else if (
+    rawFyId !== null &&
+    Number.isFinite(rawFyId) &&
+    !otherFys.some((ef) => Number(ef.id) === rawFyId)
+  ) {
+    targetLocalFyId = rawFyId;
+  } else {
+    targetLocalFyId = currentFys.reduce((max, ef) => Math.max(max, Number(ef.id) || 0), 0) + 1;
+  }
+
   const inRange = (rawDate: any) => {
     if (!rawDate) return false;
     const ms = new Date(rawDate).getTime();
-    return Number.isFinite(ms) && ms >= startMs && ms <= endMs;
+    if (!Number.isFinite(ms)) return false;
+    return hasEarlier ? ms >= startMs && ms <= endMs : ms <= endMs;
+  };
+
+  // Remap primary IDs only when a row's ID collides with a record belonging to ANOTHER fiscal year
+  const allocateNonCollidingRows = (rows: any[], remainingRows: any[]) => {
+    const occupiedIds = new Set(
+      remainingRows.map((r) => r?.id).filter((id) => id !== undefined && id !== null)
+    );
+    let maxId = remainingRows.reduce(
+      (m, r) => Math.max(m, Number.isFinite(Number(r?.id)) ? Number(r.id) : 0),
+      0
+    );
+    for (const r of rows) {
+      if (r?.id !== undefined && r?.id !== null && !occupiedIds.has(r.id)) {
+        const n = Number(r.id);
+        if (Number.isFinite(n) && n > maxId) maxId = n;
+      }
+    }
+    const idMap = new Map<number, number>();
+    const normalized = rows.map((row) => {
+      if (row?.id !== undefined && row?.id !== null && occupiedIds.has(row.id)) {
+        const oldId = Number(row.id);
+        maxId += 1;
+        if (Number.isFinite(oldId)) idMap.set(oldId, maxId);
+        occupiedIds.add(maxId);
+        return { ...row, id: maxId };
+      }
+      if (row?.id !== undefined && row?.id !== null) {
+        occupiedIds.add(row.id);
+      }
+      return row;
+    });
+    return { rows: normalized, idMap };
   };
 
   setImportingServerData(true);
   let restoredTables = 0;
   try {
-    // 1. Upsert shared catalogs cleanly without wiping other years
+    // 1. Upsert shared catalogs cleanly:
+    //    If newer fiscal years already exist in DB (e.g. live 1405 when uploading 1404),
+    //    ONLY insert missing master items without overwriting current live balances/settings/users!
     for (const tbl of FISCAL_YEAR_MASTER_TABLES) {
       const rawRows = tablesData[tbl];
       if (!Array.isArray(rawRows) || rawRows.length === 0) continue;
+      const table = (db as any)[tbl];
+      if (!table) continue;
       const prepared = rawRows.map((item) => sanitizeDbRecord(tbl, reviveBackupDates(item)));
-      await (db as any)[tbl].bulkPut(prepared);
-      restoredTables++;
-    }
 
-    // 2. Replace fiscalYear row matching id or code
-    const existingFys = await db.fiscalYears.toArray();
-    for (const ef of existingFys) {
-      if ((fyId !== null && Number(ef.id) === fyId) || (fyCode && String(ef.code) === fyCode)) {
-        if (ef.id !== undefined) await db.fiscalYears.delete(ef.id);
+      if (hasNewerFyInDb) {
+        if (tbl === 'settings') continue; // Never revert live app settings/currency/fiscal pointer to an older year
+        const existingRows: any[] = await table.toArray();
+        const existingIds = new Set(
+          existingRows.map((r) => r?.id).filter((id) => id !== undefined && id !== null)
+        );
+        const existingCodes =
+          tbl === 'chartOfAccounts'
+            ? new Set(existingRows.map((r) => String(r?.code || '').trim()).filter(Boolean))
+            : null;
+        const missingOnly = prepared.filter((item) => {
+          if (item?.id !== undefined && item?.id !== null && existingIds.has(item.id)) return false;
+          if (existingCodes && item?.code && existingCodes.has(String(item.code).trim())) return false;
+          return true;
+        });
+        if (missingOnly.length > 0) {
+          await table.bulkPut(missingOnly);
+          restoredTables++;
+        }
+      } else {
+        await table.bulkPut(prepared);
+        restoredTables++;
       }
     }
-    const incomingFys = (tablesData.fiscalYears || []).map((item) => sanitizeDbRecord('fiscalYears', reviveBackupDates(item)));
-    if (incomingFys.length > 0) {
-      await db.fiscalYears.bulkPut(incomingFys);
+
+    // 2. Replace ONLY the matching fiscalYear row (matched by code/date, NEVER by colliding raw id)
+    if (existingTargetFy?.id !== undefined) {
+      await db.fiscalYears.delete(existingTargetFy.id);
+    }
+    const rawIncomingFys = (tablesData.fiscalYears || []).map((item) =>
+      sanitizeDbRecord('fiscalYears', reviveBackupDates(item))
+    );
+    const fyRowsToPut = (rawIncomingFys.length > 0 ? rawIncomingFys : [sanitizeDbRecord('fiscalYears', reviveBackupDates(fyMeta))]).map(
+      (item, idx) => ({
+        ...item,
+        id: idx === 0 ? targetLocalFyId : item.id,
+        isDefault: hasNewerFyInDb ? false : item.isDefault
+      })
+    );
+    if (fyRowsToPut.length > 0) {
+      await db.fiscalYears.bulkPut(fyRowsToPut);
       restoredTables++;
     }
 
-    // 3. Replace ONLY records in [startMs..endMs] for date-scoped tables
+    // 3. Replace ONLY records belonging to this fiscal year window for date-scoped tables (collision-safe IDs)
+    const idRemaps: Record<string, Map<number, number>> = {};
     for (const [tbl, dateField] of Object.entries(FISCAL_YEAR_DATE_TABLE_FIELDS)) {
       const table = (db as any)[tbl];
       if (!table) continue;
-      const existing = await table.toArray();
+      const existing: any[] = await table.toArray();
       const idsToDelete = existing
         .filter((row: any) => inRange(row?.[dateField] || row?.createdAt))
         .map((row: any) => row.id)
@@ -1000,46 +1107,152 @@ export const importFiscalYearSqlBackup = async (
       if (idsToDelete.length > 0) {
         await table.bulkDelete(idsToDelete);
       }
-      const incoming = (tablesData[tbl] || []).map((item) => sanitizeDbRecord(tbl, reviveBackupDates(item)));
-      if (incoming.length > 0) {
-        await table.bulkPut(incoming);
+      const deletedSet = new Set(idsToDelete);
+      const remaining = existing.filter((row: any) => !deletedSet.has(row?.id));
+      const rawIncoming = (tablesData[tbl] || []).map((item) => sanitizeDbRecord(tbl, reviveBackupDates(item)));
+      const { rows: safeIncoming, idMap } = allocateNonCollidingRows(rawIncoming, remaining);
+      if (idMap.size > 0) idRemaps[tbl] = idMap;
+
+      // Remap referenceId on financialTransactions if parent order/expense/salary ID changed
+      if (tbl === 'financialTransactions') {
+        for (const tx of safeIncoming) {
+          if (tx.referenceType === 'sale' && idRemaps.orders?.has(Number(tx.referenceId))) {
+            tx.referenceId = idRemaps.orders.get(Number(tx.referenceId));
+          } else if (tx.referenceType === 'expense' && idRemaps.expenses?.has(Number(tx.referenceId))) {
+            tx.referenceId = idRemaps.expenses.get(Number(tx.referenceId));
+          } else if (tx.referenceType === 'salary' && idRemaps.salaryPayments?.has(Number(tx.referenceId))) {
+            tx.referenceId = idRemaps.salaryPayments.get(Number(tx.referenceId));
+          }
+        }
+      }
+
+      if (safeIncoming.length > 0) {
+        await table.bulkPut(safeIncoming);
       }
       restoredTables++;
     }
 
-    // 4. Replace journal entries belonging strictly to this fiscal year
-    const existingJournals = await db.journalEntries.toArray();
-    const journalIdsToDelete = existingJournals
-      .filter((je) => (fyId !== null && je.fiscalYearId !== undefined && je.fiscalYearId !== null ? Number(je.fiscalYearId) === fyId : inRange(je.date)))
-      .map((je) => je.id)
-      .filter((id): id is number => id !== undefined);
-    if (journalIdsToDelete.length > 0) await db.journalEntries.bulkDelete(journalIdsToDelete);
-    const incomingJournals = (tablesData.journalEntries || []).map((item) => sanitizeDbRecord('journalEntries', reviveBackupDates(item)));
-    if (incomingJournals.length > 0) await db.journalEntries.bulkPut(incomingJournals);
-    restoredTables++;
-
-    // 5. Merge cheques cleanly
-    const incomingCheques = (tablesData.cheques || []).map((item) => sanitizeDbRecord('cheques', reviveBackupDates(item)));
-    const incomingChequeIds = new Set(incomingCheques.map((c) => c.id).filter((id) => id !== undefined && id !== null));
+    // 4. Merge cheques cleanly (collision-safe and protecting cheques updated in newer years)
     const existingCheques = await db.cheques.toArray();
     const chequeIdsToDelete = existingCheques
       .filter((ch) => {
-        if (ch.id !== undefined && incomingChequeIds.has(ch.id)) return true;
-        return (fyId !== null && Number(ch.fiscalYearId) === fyId) || (!ch.fiscalYearId && inRange(ch.issueDate || ch.dueDate));
+        if (hasNewerFyInDb) {
+          const settledLater = [ch.clearedDate, ch.transferredDate, ch.bounceDate].some(
+            (d) => d && new Date(d).getTime() > endMs
+          );
+          const ownedByNewer =
+            ch.fiscalYearId !== undefined &&
+            ch.fiscalYearId !== null &&
+            Number(ch.fiscalYearId) !== targetLocalFyId &&
+            new Date(ch.issueDate || ch.createdAt).getTime() > endMs;
+          if (settledLater || ownedByNewer) return false;
+        }
+        return (
+          Number(ch.fiscalYearId) === targetLocalFyId ||
+          ((ch.fiscalYearId === undefined || ch.fiscalYearId === null) && inRange(ch.issueDate || ch.dueDate))
+        );
       })
       .map((ch) => ch.id)
       .filter((id): id is number => id !== undefined);
     if (chequeIdsToDelete.length > 0) await db.cheques.bulkDelete(chequeIdsToDelete);
-    if (incomingCheques.length > 0) await db.cheques.bulkPut(incomingCheques);
+
+    const deletedChequeSet = new Set(chequeIdsToDelete);
+    const remainingCheques = existingCheques.filter((c) => !deletedChequeSet.has(c.id));
+    const remainingChequeByKey = new Map<string, any>();
+    for (const c of remainingCheques) {
+      remainingChequeByKey.set(`${c.chequeNumber}::${c.bankName}::${c.type}`, c);
+    }
+
+    const rawIncomingCheques = (tablesData.cheques || []).map((item) => {
+      const revived = sanitizeDbRecord('cheques', reviveBackupDates(item));
+      const remappedCarried = Array.isArray(revived.carriedFiscalYearIds)
+        ? revived.carriedFiscalYearIds.map((cid: any) =>
+            rawFyId !== null && Number(cid) === rawFyId ? targetLocalFyId : Number(cid)
+          )
+        : revived.carriedFiscalYearIds;
+      const mappedFyId =
+        revived.fiscalYearId === undefined ||
+        revived.fiscalYearId === null ||
+        (rawFyId !== null && Number(revived.fiscalYearId) === rawFyId)
+          ? targetLocalFyId
+          : Number(revived.fiscalYearId);
+      return {
+        ...revived,
+        fiscalYearId: mappedFyId,
+        carriedFiscalYearIds: remappedCarried
+      };
+    });
+
+    const chequesToPut: any[] = [];
+    const chequesPendingAlloc: any[] = [];
+    for (const ch of rawIncomingCheques) {
+      const natKey = `${ch.chequeNumber}::${ch.bankName}::${ch.type}`;
+      const newerMatch = hasNewerFyInDb
+        ? remainingCheques.find((rc) => rc.id === ch.id) || remainingChequeByKey.get(natKey)
+        : undefined;
+      if (newerMatch) {
+        // Newer year already tracks this cheque (e.g. cleared in 1405); keep newer status & just link targetLocalFyId
+        const mergedCarried = Array.from(
+          new Set([...(newerMatch.carriedFiscalYearIds || []), targetLocalFyId].map(Number))
+        );
+        chequesToPut.push({ ...newerMatch, carriedFiscalYearIds: mergedCarried });
+      } else {
+        chequesPendingAlloc.push(ch);
+      }
+    }
+    const { rows: safeNewCheques, idMap: chequeIdMap } = allocateNonCollidingRows(
+      chequesPendingAlloc,
+      remainingCheques
+    );
+    if (chequeIdMap.size > 0) idRemaps.cheques = chequeIdMap;
+    const allChequesToPut = [...chequesToPut, ...safeNewCheques];
+    if (allChequesToPut.length > 0) await db.cheques.bulkPut(allChequesToPut);
+    restoredTables++;
+
+    // 5. Replace journal entries belonging strictly to this fiscal year (with remapped fiscalYearId & referenceId)
+    const existingJournals = await db.journalEntries.toArray();
+    const journalIdsToDelete = existingJournals
+      .filter((je) =>
+        je.fiscalYearId !== undefined && je.fiscalYearId !== null
+          ? Number(je.fiscalYearId) === targetLocalFyId
+          : inRange(je.date)
+      )
+      .map((je) => je.id)
+      .filter((id): id is number => id !== undefined);
+    if (journalIdsToDelete.length > 0) await db.journalEntries.bulkDelete(journalIdsToDelete);
+
+    const deletedJeSet = new Set(journalIdsToDelete);
+    const remainingJournals = existingJournals.filter((je) => !deletedJeSet.has(je.id));
+    const rawIncomingJournals = (tablesData.journalEntries || []).map((item) => {
+      const je = sanitizeDbRecord('journalEntries', reviveBackupDates(item));
+      let nextRefId = je.referenceId;
+      if (je.referenceType === 'sale' && idRemaps.orders?.has(Number(nextRefId))) {
+        nextRefId = idRemaps.orders.get(Number(nextRefId));
+      } else if (je.referenceType === 'expense' && idRemaps.expenses?.has(Number(nextRefId))) {
+        nextRefId = idRemaps.expenses.get(Number(nextRefId));
+      } else if (je.referenceType === 'salary' && idRemaps.salaryPayments?.has(Number(nextRefId))) {
+        nextRefId = idRemaps.salaryPayments.get(Number(nextRefId));
+      } else if (je.referenceType === 'cheque' && idRemaps.cheques?.has(Number(nextRefId))) {
+        nextRefId = idRemaps.cheques.get(Number(nextRefId));
+      }
+      return {
+        ...je,
+        fiscalYearId: targetLocalFyId,
+        referenceId: nextRefId
+      };
+    });
+    const { rows: safeJournals } = allocateNonCollidingRows(rawIncomingJournals, remainingJournals);
+    if (safeJournals.length > 0) await db.journalEntries.bulkPut(safeJournals);
     restoredTables++;
   } finally {
     setImportingServerData(false);
   }
 
-  // Push merged state atomically to PostgreSQL server
-  if (typeof window !== 'undefined') {
+  // Push merged state atomically to PostgreSQL server unless batched
+  if (!options?.skipServerPush && typeof window !== 'undefined') {
     await pushFullRestoreToServer().catch(() => {});
     window.dispatchEvent(new CustomEvent('arka_db_synced', { detail: { timestamp: Date.now(), restored: true } }));
+    window.dispatchEvent(new CustomEvent('arka_fiscal_year_changed', { detail: { fiscalYearId: null } }));
   }
 
   return {
@@ -1048,6 +1261,159 @@ export const importFiscalYearSqlBackup = async (
     storageEngine: 'postgresql',
     scope: 'fiscal_year',
     fiscalYearCode: fyCode || undefined
+  };
+};
+
+export interface MultiFiscalYearBackupItem {
+  fileName: string;
+  sqlText: string;
+  scopeTitle: string;
+  fiscalYearCode?: string;
+  startDate?: string;
+  endDate?: string;
+  totalRecords: number;
+}
+
+export interface MultiFiscalYearInspectionResult {
+  validItems: MultiFiscalYearBackupItem[];
+  rejectedFiles: { fileName: string; reason: string }[];
+}
+
+export const inspectMultipleFiscalYearFiles = async (
+  files: File[]
+): Promise<MultiFiscalYearInspectionResult> => {
+  const validByCode = new Map<string, MultiFiscalYearBackupItem>();
+  const rejectedFiles: { fileName: string; reason: string }[] = [];
+
+  for (const file of files) {
+    try {
+      const sqlText = await decodeBackupFileContent(file);
+      const info = inspectSqlBackupScope(sqlText);
+      if (info.scope !== 'fiscal_year') {
+        rejectedFiles.push({
+          fileName: file.name,
+          reason: 'این فایل بکاپ یکپارچه کل سیستم است نه بکاپ تفکیک‌شده یک سال مالی.'
+        });
+        continue;
+      }
+      if (info.totalRecords === 0) {
+        rejectedFiles.push({
+          fileName: file.name,
+          reason: 'هیچ رکورد معتبری در فایل یافت نشد.'
+        });
+        continue;
+      }
+      const key = (info.fiscalYearCode || file.name).trim();
+      validByCode.set(key, {
+        fileName: file.name,
+        sqlText,
+        scopeTitle: info.fiscalYearTitle || `سال مالی ${info.fiscalYearCode || ''}`,
+        fiscalYearCode: info.fiscalYearCode,
+        startDate: info.startDate,
+        endDate: info.endDate,
+        totalRecords: info.totalRecords
+      });
+    } catch (err: any) {
+      rejectedFiles.push({
+        fileName: file.name,
+        reason: err?.message || 'فرمت فایل معتبر نیست یا خوانده نشد.'
+      });
+    }
+  }
+
+  // Sort chronologically (oldest year -> newest year) so carried states and shared catalogs finish cleanly
+  const validItems = Array.from(validByCode.values()).sort((a, b) => {
+    const aMs = a.startDate ? new Date(a.startDate).getTime() : 0;
+    const bMs = b.startDate ? new Date(b.startDate).getTime() : 0;
+    if (aMs && bMs && aMs !== bMs) return aMs - bMs;
+    const aNum = Number(a.fiscalYearCode) || 0;
+    const bNum = Number(b.fiscalYearCode) || 0;
+    if (aNum !== bNum) return aNum - bNum;
+    return a.fileName.localeCompare(b.fileName);
+  });
+
+  return { validItems, rejectedFiles };
+};
+
+export interface MultiFiscalYearImportResult {
+  importedYears: { fiscalYearCode?: string; scopeTitle: string; totalRecords: number; fileName: string }[];
+  totalYears: number;
+  totalRecords: number;
+  storageEngine: string;
+}
+
+export const importMultipleFiscalYearSqlBackups = async (
+  items: MultiFiscalYearBackupItem[],
+  onProgress?: (progress: { current: number; total: number; item: MultiFiscalYearBackupItem }) => void
+): Promise<MultiFiscalYearImportResult> => {
+  if (!items || items.length === 0) {
+    throw new Error('هیچ فایل بکاپ سال مالی معتبری برای بازیابی انتخاب نشده است.');
+  }
+
+  // Ensure chronological order before merging
+  const sorted = [...items].sort((a, b) => {
+    const aMs = a.startDate ? new Date(a.startDate).getTime() : 0;
+    const bMs = b.startDate ? new Date(b.startDate).getTime() : 0;
+    if (aMs && bMs && aMs !== bMs) return aMs - bMs;
+    const aNum = Number(a.fiscalYearCode) || 0;
+    const bNum = Number(b.fiscalYearCode) || 0;
+    return aNum - bNum;
+  });
+
+  if (typeof window !== 'undefined') {
+    localStorage.removeItem('user_wants_raw_clean');
+  }
+
+  const importedYears: MultiFiscalYearImportResult['importedYears'] = [];
+  let totalRecords = 0;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i];
+    onProgress?.({ current: i + 1, total: sorted.length, item });
+    const res = await importFiscalYearSqlBackup(item.sqlText, { skipServerPush: true });
+    importedYears.push({
+      fiscalYearCode: res.fiscalYearCode || item.fiscalYearCode,
+      scopeTitle: item.scopeTitle,
+      totalRecords: res.totalRecords,
+      fileName: item.fileName
+    });
+    totalRecords += res.totalRecords;
+  }
+
+  // Normalize default active fiscal year so exactly one clean year stays active
+  const allFys = (await db.fiscalYears.toArray()).sort(
+    (a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime()
+  );
+  if (allFys.length > 0) {
+    const preferred =
+      [...allFys].reverse().find((f) => f.status === 'open') ||
+      allFys[allFys.length - 1];
+    for (const fy of allFys) {
+      const shouldBeDefault = Number(fy.id) === Number(preferred?.id);
+      if (fy.id !== undefined && Boolean(fy.isDefault) !== shouldBeDefault) {
+        await db.fiscalYears.update(fy.id, { isDefault: shouldBeDefault });
+      }
+    }
+    const settingsRow = await db.settings.toCollection().first();
+    if (settingsRow?.id && preferred?.id) {
+      await db.settings.update(settingsRow.id, { activeFiscalYearId: preferred.id });
+    }
+    if (typeof window !== 'undefined' && preferred?.id) {
+      localStorage.setItem('arka_active_fiscal_year_id', String(preferred.id));
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    await pushFullRestoreToServer().catch(() => {});
+    window.dispatchEvent(new CustomEvent('arka_db_synced', { detail: { timestamp: Date.now(), restored: true } }));
+    window.dispatchEvent(new CustomEvent('arka_fiscal_year_changed', { detail: { fiscalYearId: null } }));
+  }
+
+  return {
+    importedYears,
+    totalYears: importedYears.length,
+    totalRecords,
+    storageEngine: 'postgresql'
   };
 };
 

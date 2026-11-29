@@ -311,9 +311,17 @@ export default function AccountingScreen() {
     [salaryPayments, activeFiscalYear, fiscalYears]
   );
   const fyCheques = useMemo(
-    () => cheques.filter(ch => doesChequeBelongToFiscalYear(ch, activeFiscalYear)),
-    [cheques, activeFiscalYear]
+    () => cheques.filter(ch => doesChequeBelongToFiscalYear(ch, activeFiscalYear, fiscalYears)),
+    [cheques, activeFiscalYear, fiscalYears]
   );
+
+  // Sync datePreset cleanly when switching to another fiscal year (e.g. 1404 vs 1405)
+  useEffect(() => {
+    if (!activeFiscalYear) return;
+    if (!isDateInFiscalYear(new Date(), activeFiscalYear, fiscalYears) || activeFiscalYear.status === 'closed') {
+      setDatePreset('fiscal_year');
+    }
+  }, [activeFiscalYear?.id]);
 
   // Guard helper for closed-year UI mutations
   const guardClosedYearMutation = (actionLabel: string): boolean => {
@@ -364,23 +372,26 @@ export default function AccountingScreen() {
 
   // Filtered dataset within active date interval (and fiscal year)
   const periodOrders = useMemo(() => {
+    if (datePreset === 'fiscal_year') return fyOrders.filter(o => o.status === 'paid');
     return fyOrders.filter(o => {
       if (o.status !== 'paid') return false;
       return isWithinInterval(new Date(o.createdAt), { start: startDate, end: endDate });
     });
-  }, [fyOrders, startDate, endDate]);
+  }, [fyOrders, datePreset, startDate, endDate]);
 
   const periodExpenses = useMemo(() => {
+    if (datePreset === 'fiscal_year') return fyExpenses;
     return fyExpenses.filter(e => {
       return isWithinInterval(new Date(e.date), { start: startDate, end: endDate });
     });
-  }, [fyExpenses, startDate, endDate]);
+  }, [fyExpenses, datePreset, startDate, endDate]);
 
   const periodSalaries = useMemo(() => {
+    if (datePreset === 'fiscal_year') return fySalaries;
     return fySalaries.filter(s => {
       return isWithinInterval(new Date(s.paymentDate), { start: startDate, end: endDate });
     });
-  }, [fySalaries, startDate, endDate]);
+  }, [fySalaries, datePreset, startDate, endDate]);
 
   // Standardized Financial Metrics calculation via central service
   const pnlMetrics = useMemo(() => {
@@ -676,6 +687,26 @@ export default function AccountingScreen() {
                       </div>
                     )}
                   </div>
+                  {can('fiscal_year_manage') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveCategory('formal_ledgers');
+                        setActiveSubTab('fiscal_years');
+                      }}
+                      className={`py-1 px-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border ${
+                        activeSubTab === 'fiscal_years'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : isClosedYear
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                          : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
+                      }`}
+                      title="رفتن به بخش تعریف، سوییچ و بستن سال مالی"
+                    >
+                      <Calendar size={13} />
+                      <span>{activeFiscalYear ? `${activeFiscalYear.title} (مدیریت / بستن سال)` : 'سال مالی و بستن حساب'}</span>
+                    </button>
+                  )}
                 </div>
                 <p className="text-xs sm:text-sm text-neutral-500 mt-1 font-normal">
                   ثبت ساده کارهای روزمره (خرید، هزینه، انبار و بانک) و تولید ۱۰۰٪ خودکار دفاتر حسابداری، ترازنامه و سود خالص

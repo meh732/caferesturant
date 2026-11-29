@@ -4,8 +4,9 @@ import {
   exportCompressedSqlBackup,
   exportFiscalYearCompressedBackup,
   decodeBackupFileContent,
-  inspectSqlBackupScope,
-  importFiscalYearSqlBackup,
+  inspectMultipleFiscalYearFiles,
+  importMultipleFiscalYearSqlBackups,
+  MultiFiscalYearBackupItem,
   importSqlBackup,
   importDB,
   getCurrencyUnit,
@@ -21,7 +22,7 @@ import {
   Save, Download, Upload, Network, Wifi, Globe, HardDrive, Database, 
   Copy, Check, Server, Send, Bot, MessageSquare, Clock, RefreshCw, 
   CheckCircle2, AlertCircle, ShieldAlert, Sparkles, Smartphone, Printer, Building2, Sliders, Coins,
-  Key, ShieldCheck, Lock, Unlock, Cpu, Laptop, ExternalLink, Activity, Calendar
+  Key, ShieldCheck, Lock, Unlock, Cpu, Laptop, ExternalLink, Activity, Calendar, X, Layers
 } from 'lucide-react';
 import ReceiptDesignerTab from './ReceiptDesignerTab';
 import UserActivityLogTab from './UserActivityLogTab';
@@ -112,15 +113,8 @@ export default function SettingsScreen() {
   const [selectedBackupYearId, setSelectedBackupYearId] = useState<number | ''>('');
   const [isExportingYearSql, setIsExportingYearSql] = useState(false);
   const [isRestoringYearBackup, setIsRestoringYearBackup] = useState(false);
-  const [pendingYearRestore, setPendingYearRestore] = useState<{
-    sqlText: string;
-    fileName: string;
-    scopeTitle: string;
-    fiscalYearCode?: string;
-    startDate?: string;
-    endDate?: string;
-    totalRecords: number;
-  } | null>(null);
+  const [pendingYearRestores, setPendingYearRestores] = useState<MultiFiscalYearBackupItem[]>([]);
+  const [yearRestoreProgress, setYearRestoreProgress] = useState<{ current: number; total: number; title: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const yearFileInputRef = useRef<HTMLInputElement>(null);
   const hasLoadedInitialSettings = useRef<boolean>(false);
@@ -854,9 +848,39 @@ export default function SettingsScreen() {
   };
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
 
+    // Multi-file selection in main restore button -> treat as multi-fiscal-year batch preview cleanly
+    if (files.length > 1) {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      setRestoreFeedback(null);
+      try {
+        const { validItems, rejectedFiles } = await inspectMultipleFiscalYearFiles(files);
+        if (validItems.length === 0) {
+          setRestoreFeedback({
+            type: 'error',
+            message: 'برای بازیابی چند فایل همزمان، تنها فایل‌های بکاپ تفکیک‌شده سال مالی (.sql / .sql.gz) پشتیبانی می‌شوند.'
+          });
+          return;
+        }
+        setPendingYearRestores(validItems);
+        if (rejectedFiles.length > 0) {
+          setRestoreFeedback({
+            type: 'error',
+            message: `${validItems.length.toLocaleString('fa-IR')} فایل سال مالی آماده بازیابی شد، اما ${rejectedFiles.length.toLocaleString('fa-IR')} فایل نادیده گرفته شد (${rejectedFiles.map(r => r.fileName).join('، ')}).`
+          });
+        }
+      } catch (err: any) {
+        setRestoreFeedback({
+          type: 'error',
+          message: `❌ خطا در خواندن فایل‌های انتخابی: ${err?.message || err}`
+        });
+      }
+      return;
+    }
+
+    const file = files[0];
     setIsRestoringBackup(true);
     setRestoreFeedback(null);
 
@@ -999,66 +1023,88 @@ export default function SettingsScreen() {
   };
 
   const handleYearFileChosen = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     if (yearFileInputRef.current) yearFileInputRef.current.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
     setRestoreFeedback(null);
 
     try {
-      const sqlText = await decodeBackupFileContent(file);
-      const info = inspectSqlBackupScope(sqlText);
-      if (info.scope !== 'fiscal_year') {
+      const { validItems, rejectedFiles } = await inspectMultipleFiscalYearFiles(files);
+      if (validItems.length === 0) {
+        const firstReason = rejectedFiles[0]?.reason || 'هیچ فایل بکاپ سال مالی معتبری یافت نشد.';
         setRestoreFeedback({
           type: 'error',
-          message: 'فایل انتخابی یک بکاپ یکپارچه کل سیستم است. برای بازیابی بکاپ یکپارچه از دکمه «بازیابی از فایل» در بخش بکاپ کامل استفاده کنید.'
+          message: `❌ ${firstReason}`
         });
         return;
       }
-      setPendingYearRestore({
-        sqlText,
-        fileName: file.name,
-        scopeTitle: info.fiscalYearTitle || `سال مالی ${info.fiscalYearCode || ''}`,
-        fiscalYearCode: info.fiscalYearCode,
-        startDate: info.startDate,
-        endDate: info.endDate,
-        totalRecords: info.totalRecords
+
+      // Merge newly picked files with existing queue (deduplicating by fiscalYearCode) and sort chronologically
+      setPendingYearRestores((prev) => {
+        const byCode = new Map<string, MultiFiscalYearBackupItem>();
+        for (const item of prev) byCode.set((item.fiscalYearCode || item.fileName).trim(), item);
+        for (const item of validItems) byCode.set((item.fiscalYearCode || item.fileName).trim(), item);
+        return Array.from(byCode.values()).sort((a, b) => {
+          const aMs = a.startDate ? new Date(a.startDate).getTime() : 0;
+          const bMs = b.startDate ? new Date(b.startDate).getTime() : 0;
+          if (aMs && bMs && aMs !== bMs) return aMs - bMs;
+          return (Number(a.fiscalYearCode) || 0) - (Number(b.fiscalYearCode) || 0);
+        });
       });
+
+      if (rejectedFiles.length > 0) {
+        setRestoreFeedback({
+          type: 'error',
+          message: `${validItems.length.toLocaleString('fa-IR')} فایل سال مالی به صف اضافه شد، اما ${rejectedFiles.length.toLocaleString('fa-IR')} فایل نادیده گرفته شد (${rejectedFiles.map(r => r.fileName).join('، ')}).`
+        });
+      }
     } catch (err: any) {
       setRestoreFeedback({
         type: 'error',
-        message: `❌ خطا در خواندن فایل بکاپ سال مالی: ${err?.message || err}`
+        message: `❌ خطا در خواندن فایل‌های بکاپ سال مالی: ${err?.message || err}`
       });
     }
   };
 
   const handleConfirmYearRestore = async () => {
-    if (!pendingYearRestore) return;
+    if (pendingYearRestores.length === 0) return;
     setIsRestoringYearBackup(true);
     setRestoreFeedback(null);
+    setYearRestoreProgress(null);
     try {
-      const stats = await importFiscalYearSqlBackup(pendingYearRestore.sqlText);
+      const result = await importMultipleFiscalYearSqlBackups(pendingYearRestores, (p) => {
+        setYearRestoreProgress({
+          current: p.current,
+          total: p.total,
+          title: p.item.scopeTitle
+        });
+      });
       await refreshFiscalYears();
       await refreshDbEngineStatus();
+
+      const yearLabels = result.importedYears.map((y) => y.fiscalYearCode || y.scopeTitle).join('، ');
       recordUserActivity({
         action: 'restore',
         module: 'settings',
         entityType: 'backup',
-        referenceNumber: pendingYearRestore.fileName,
-        title: `بازیابی سال مالی ${pendingYearRestore.scopeTitle}`,
-        details: `${stats.totalRecords.toLocaleString('fa-IR')} رکورد با حفظ کامل سایر سال‌های مالی بازیابی شد.`,
+        referenceNumber: result.importedYears.map((y) => y.fileName).join(', '),
+        title: `بازیابی ${result.totalYears.toLocaleString('fa-IR')} سال مالی (${yearLabels})`,
+        details: `${result.totalRecords.toLocaleString('fa-IR')} رکورد در مجموع با حفظ کامل سایر سال‌های مالی بازیابی شد.`,
       });
-      setPendingYearRestore(null);
+      setPendingYearRestores([]);
+      setYearRestoreProgress(null);
       setRestoreFeedback({
         type: 'success',
-        message: `✅ بازیابی سال مالی (${stats.fiscalYearCode || ''}) با ${stats.totalRecords.toLocaleString('fa-IR')} رکورد بدون تغییر در داده‌های سایر سال‌های مالی انجام شد.`
+        message: `✅ بازیابی همزمان ${result.totalYears.toLocaleString('fa-IR')} سال مالی (${yearLabels}) با مجموع ${result.totalRecords.toLocaleString('fa-IR')} رکورد و حفظ کامل سایر سال‌ها انجام شد.`
       });
     } catch (err: any) {
       setRestoreFeedback({
         type: 'error',
-        message: `❌ خطا در بازیابی بکاپ سال مالی: ${err?.message || err}`
+        message: `❌ خطا در بازیابی بکاپ سال‌های مالی: ${err?.message || err}`
       });
     } finally {
       setIsRestoringYearBackup(false);
+      setYearRestoreProgress(null);
     }
   };
 
@@ -2771,6 +2817,7 @@ export default function SettingsScreen() {
 
             <input 
               type="file" 
+              multiple
               accept=".sql,.gz,.sql.gz,.json,application/sql,application/gzip,application/x-gzip,text/sql,text/plain,application/json" 
               className="hidden" 
               ref={fileInputRef}
@@ -2778,7 +2825,7 @@ export default function SettingsScreen() {
             />
           </div>
 
-          {/* Per-Fiscal-Year Backup & Non-Destructive Restore Section */}
+          {/* Per-Fiscal-Year Backup & Non-Destructive Multi-Year Restore Section */}
           <div className="mt-6 pt-6 border-t border-slate-200 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
@@ -2786,9 +2833,9 @@ export default function SettingsScreen() {
                   <Calendar size={18} />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-slate-900">بکاپ‌گیری و بازیابی سال‌به‌سال (تفکیک‌شده بر اساس سال مالی)</h3>
+                  <h3 className="text-base font-bold text-slate-900">بکاپ‌گیری و بازیابی سال‌به‌سال (تکی یا چند سال همزمان)</h3>
                   <p className="text-xs text-slate-500">
-                    دریافت فایل فشرده اختصاصی هر سال مالی به صورت جداگانه و بازیابی غیرتخریبی بدون حذف داده‌های سایر سال‌ها
+                    دانلود فایل فشرده هر سال مالی به‌صورت جداگانه و آپلود همزمان یک یا چند سال مالی (بدون حذف داده‌های سایر سال‌ها)
                   </p>
                 </div>
               </div>
@@ -2828,12 +2875,17 @@ export default function SettingsScreen() {
                   className="min-h-[42px] flex items-center gap-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer"
                 >
                   <Upload size={16} />
-                  <span>آپلود و بازیابی بکاپ سال مالی</span>
+                  <span>
+                    {pendingYearRestores.length > 0
+                      ? 'افزودن فایل سال مالی دیگر به صف'
+                      : 'آپلود همزمان یک یا چند سال مالی'}
+                  </span>
                 </button>
 
                 <input
                   ref={yearFileInputRef}
                   type="file"
+                  multiple
                   accept=".sql,.gz,.sql.gz,application/sql,application/gzip,application/x-gzip,text/sql"
                   className="hidden"
                   onChange={handleYearFileChosen}
@@ -2841,31 +2893,32 @@ export default function SettingsScreen() {
               </div>
             </div>
 
-            {pendingYearRestore && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600 flex items-center gap-2">
+              <Layers size={15} className="text-indigo-600 shrink-0" />
+              <span>
+                برای بستن سال مالی، صدور اسناد اختتامیه و افتتاحیه و انتقال چک‌ها: وارد بخش <strong className="text-slate-900">حسابداری ← ۵. ترازنامه و دفاتر رسمی ← مدیریت سال‌های مالی و بستن حساب</strong> شوید.
+              </span>
+            </div>
+
+            {pendingYearRestores.length > 0 && (
               <div className="p-4 rounded-xl border border-amber-300 bg-amber-50 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-amber-200/80 pb-2.5">
                   <div>
                     <h4 className="text-xs sm:text-sm font-black text-amber-950">
-                      پیش‌نمایش بازیابی غیرتخریبی: {pendingYearRestore.scopeTitle}
+                      پیش‌نمایش بازیابی غیرتخریبی ({pendingYearRestores.length.toLocaleString('fa-IR')} سال مالی به ترتیب زمانی)
                     </h4>
-                    <p className="text-xs text-amber-800 mt-0.5 tabular-nums">
-                      فایل: {pendingYearRestore.fileName} • تعداد رکورد: {pendingYearRestore.totalRecords.toLocaleString('fa-IR')}
-                      {pendingYearRestore.startDate && pendingYearRestore.endDate
-                        ? ` • بازه: ${formatJalali(new Date(pendingYearRestore.startDate), 'yyyy/MM/dd')} تا ${formatJalali(new Date(pendingYearRestore.endDate), 'yyyy/MM/dd')}`
-                        : ''}
-                    </p>
-                    <p className="text-[11px] text-amber-900 mt-1">
-                      تنها رکوردهای همین سال مالی جایگزین می‌شوند و اطلاعات سایر سال‌های مالی دست‌نخورده باقی می‌مانند.
+                    <p className="text-[11px] text-amber-900 mt-0.5">
+                      مجموع رکوردها: {pendingYearRestores.reduce((s, x) => s + x.totalRecords, 0).toLocaleString('fa-IR')} • فایل‌ها به‌صورت خودکار از سال قدیمی‌تر به جدیدتر و بدون آسیب به سایر سال‌ها ادغام می‌شوند.
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setPendingYearRestore(null)}
+                      onClick={() => setPendingYearRestores([])}
                       disabled={isRestoringYearBackup}
-                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold cursor-pointer"
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold cursor-pointer disabled:opacity-50"
                     >
-                      انصراف
+                      انصراف از همه
                     </button>
                     <button
                       type="button"
@@ -2874,9 +2927,52 @@ export default function SettingsScreen() {
                       className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       {isRestoringYearBackup ? <RefreshCw size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
-                      <span>{isRestoringYearBackup ? 'در حال بازیابی...' : 'تایید و بازیابی همین سال'}</span>
+                      <span>
+                        {yearRestoreProgress
+                          ? `در حال بازیابی ${yearRestoreProgress.current.toLocaleString('fa-IR')} از ${yearRestoreProgress.total.toLocaleString('fa-IR')}: ${yearRestoreProgress.title}`
+                          : pendingYearRestores.length > 1
+                          ? `تایید و بازیابی همزمان ${pendingYearRestores.length.toLocaleString('fa-IR')} سال مالی`
+                          : 'تایید و بازیابی همین سال'}
+                      </span>
                     </button>
                   </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {pendingYearRestores.map((item, idx) => (
+                    <div
+                      key={`${item.fiscalYearCode || item.fileName}-${idx}`}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white border border-amber-200 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-black text-slate-900 flex items-center gap-1.5 flex-wrap">
+                          <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 text-[10px] font-black">
+                            ترتیب {(idx + 1).toLocaleString('fa-IR')}
+                          </span>
+                          <span>{item.scopeTitle}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 truncate mt-0.5 tabular-nums">
+                          {item.fileName} • {item.totalRecords.toLocaleString('fa-IR')} رکورد
+                          {item.startDate && item.endDate
+                            ? ` • ${formatJalali(new Date(item.startDate), 'yyyy/MM/dd')} تا ${formatJalali(new Date(item.endDate), 'yyyy/MM/dd')}`
+                            : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isRestoringYearBackup}
+                        onClick={() =>
+                          setPendingYearRestores((prev) =>
+                            prev.filter((_, i) => i !== idx)
+                          )
+                        }
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0 cursor-pointer disabled:opacity-40"
+                        title="حذف از لیست"
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
