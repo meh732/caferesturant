@@ -11,6 +11,7 @@ import {
   ChevronDown, ExternalLink, ArrowRightLeft, FileSpreadsheet
 } from 'lucide-react';
 import { formatCurrency, numberToPersianWords, getCurrencyLabel, posToAccountingAmount } from '../../lib/utils';
+import { printReportPDF } from '../../lib/reportExporter';
 import { 
   format, startOfDay, endOfDay, subDays, startOfWeek, endOfWeek, 
   startOfMonth, endOfMonth, isWithinInterval 
@@ -657,6 +658,121 @@ export default function PartyStatementTab({
     URL.revokeObjectURL(url);
   };
 
+  // Official Print / PDF Statement (standalone document, never page screenshot)
+  const handlePrintStatement = () => {
+    if (!selectedParty) return;
+    const settingsPromise = db.settings.toCollection().first();
+    settingsPromise.then((appSettings) => {
+      const unitLabel = getCurrencyLabel();
+      const roleLabel =
+        selectedParty.role === 'supplier'
+          ? 'تأمین‌کننده'
+          : selectedParty.role === 'both'
+          ? 'خریدار و تأمین‌کننده'
+          : 'خریدار / مشتری';
+
+      const dateRangeLabel = activeDateInterval
+        ? `از ${format(activeDateInterval.start, 'yyyy/MM/dd')} تا ${format(activeDateInterval.end, 'yyyy/MM/dd')}`
+        : 'کل تاریخچه حساب';
+
+      const openingStatusText =
+        openingBalance > 0
+          ? `${formatCurrency(openingBalance)} (بدهکار)`
+          : openingBalance < 0
+          ? `${formatCurrency(Math.abs(openingBalance))} (بستانکار)`
+          : formatCurrency(0);
+
+      const closingStatusText =
+        closingBalance > 0
+          ? `${formatCurrency(closingBalance)} (بدهکار به ما)`
+          : closingBalance < 0
+          ? `${formatCurrency(Math.abs(closingBalance))} (بستانکار از ما)`
+          : `${formatCurrency(0)} (تسویه کامل)`;
+
+      const rows: (string | number)[][] = [];
+      if (openingBalance !== 0) {
+        rows.push([
+          '۰',
+          activeDateInterval ? format(activeDateInterval.start, 'yyyy/MM/dd') : 'ابتدای دوره',
+          '-',
+          'مانده نقل از قبل',
+          'مانده منتقل‌شده از دوره قبل',
+          '-',
+          '-',
+          formatCurrency(Math.abs(openingBalance)),
+          openingBalance > 0 ? 'بدهکار' : 'بستانکار',
+        ]);
+      }
+
+      statementRows.forEach((row, idx) => {
+        rows.push([
+          (idx + 1).toLocaleString('fa-IR'),
+          format(row.date, 'yyyy/MM/dd'),
+          row.refNumber || '-',
+          row.typeLabel || '-',
+          row.description || '-',
+          row.debit > 0 ? formatCurrency(row.debit) : '-',
+          row.credit > 0 ? formatCurrency(row.credit) : '-',
+          formatCurrency(Math.abs(row.runningBalance)),
+          row.balanceStatus === 'debtor' ? 'بدهکار' : row.balanceStatus === 'creditor' ? 'بستانکار' : 'تسویه',
+        ]);
+      });
+
+      rows.push([
+        'جمع',
+        '-',
+        '-',
+        'تراز نهایی دوره',
+        `تعداد اسناد: ${statementRows.length.toLocaleString('fa-IR')}`,
+        formatCurrency(totalDebitInPeriod),
+        formatCurrency(totalCreditInPeriod),
+        formatCurrency(Math.abs(closingBalance)),
+        closingBalance > 0 ? 'بدهکار نهایی' : closingBalance < 0 ? 'بستانکار نهایی' : 'تسویه کامل',
+      ]);
+
+      printReportPDF(
+        `صورتحساب مالی و دفتر معین: ${selectedParty.name}`,
+        `نوع طرف‌حساب: ${roleLabel}${selectedParty.phone ? ` | موبایل: ${selectedParty.phone}` : ''}`,
+        [
+          { label: 'مانده منقول از قبل', value: openingStatusText },
+          { label: 'جمع بدهکار دوره', value: formatCurrency(totalDebitInPeriod) },
+          { label: 'جمع بستانکار دوره', value: formatCurrency(totalCreditInPeriod) },
+          { label: 'مانده نهایی حساب', value: closingStatusText },
+        ],
+        [
+          {
+            title: `گردش حساب و ریز اسناد (${unitLabel})`,
+            headers: [
+              'ردیف',
+              'تاریخ',
+              'شماره سند / پیگیری',
+              'نوع سند',
+              'شرح آرتیکل',
+              'بدهکار',
+              'بستانکار',
+              'مانده لحظه‌ای',
+              'تشخیص',
+            ],
+            rows,
+          },
+        ],
+        appSettings?.restaurantName || 'مجموعه رستوران و کافه آرکا',
+        {
+          orientation: 'landscape',
+          reportTypeLabel: 'صورتحساب معین طرف‌حساب',
+          metaLines: [
+            `بازه گزارش: ${dateRangeLabel}`,
+            selectedParty.address ? `آدرس: ${selectedParty.address}` : 'وضعیت: تایید شده سیستمی',
+          ],
+          footerNote:
+            closingBalance !== 0
+              ? `مانده نهایی به حروف: ${numberToPersianWords(Math.abs(closingBalance))} (${closingBalance > 0 ? 'بدهکار به مجموعه' : 'بستانکار از مجموعه'})`
+              : 'حساب این طرف‌حساب در بازه انتخابی کاملاً تسویه می‌باشد.',
+        }
+      );
+    });
+  };
+
   // Filtered party list for the selector
   const filteredPartiesList = useMemo(() => {
     return allParties.filter(p => {
@@ -716,12 +832,12 @@ export default function PartyStatementTab({
               </button>
 
               <button
-                onClick={() => window.print()}
+                onClick={handlePrintStatement}
                 className="py-2.5 px-3.5 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer"
-                title="چاپ رسمی صورتحساب حسابداری"
+                title="چاپ و خروجی PDF رسمی صورتحساب"
               >
                 <Printer size={16} />
-                <span>چاپ استاندارد</span>
+                <span>چاپ / PDF صورتحساب</span>
               </button>
             </>
           )}

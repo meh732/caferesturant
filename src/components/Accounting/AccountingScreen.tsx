@@ -64,6 +64,7 @@ import DateObject from "react-date-object";
 
 import { useAuth } from '../../context/AuthContext';
 import { calculateFinancialMetrics } from '../../lib/financialServices';
+import { printReportPDF } from '../../lib/reportExporter';
 
 export type AccountingSubTab = 
   | 'financial_kpi'
@@ -450,8 +451,97 @@ export default function AccountingScreen() {
     }
   };
 
-  const handlePrint = () => {
-    window.print();
+  const handlePrint = async () => {
+    const settings = await db.settings.toCollection().first();
+    const periodLabel =
+      datePreset === 'today' ? 'امروز' :
+      datePreset === 'yesterday' ? 'دیروز' :
+      datePreset === 'this_week' ? 'این هفته' :
+      datePreset === 'this_month' ? 'این ماه' : 'بازه انتخابی';
+    const rangeText = `${format(startDate, 'yyyy/MM/dd')} تا ${format(endDate, 'yyyy/MM/dd')}`;
+    const totalIndirect = pnlMetrics.laborCosts + pnlMetrics.operatingExpenses;
+    const netSaleBase = pnlMetrics.netSales > 0 ? pnlMetrics.netSales : 0;
+
+    printReportPDF(
+      'صورت سود و زیان دوره مالی (P&L)',
+      `بازه گزارش: ${rangeText} (${periodLabel}) | واحد پول: ${getCurrencyLabel()}`,
+      [
+        { label: 'درآمد خالص فروش', value: formatCurrency(pnlMetrics.netSales) },
+        { label: 'بهای تمام‌شده (COGS)', value: formatCurrency(pnlMetrics.cogs) },
+        { label: 'جمع حقوق و هزینه‌های جاری', value: formatCurrency(totalIndirect) },
+        {
+          label: pnlMetrics.netProfit >= 0 ? 'سود خالص دوره' : 'زیان خالص دوره',
+          value: formatCurrency(Math.abs(pnlMetrics.netProfit)),
+        },
+      ],
+      [
+        {
+          title: 'ریز محاسبات و تفکیک جریان مالی دوره',
+          headers: ['ردیف', 'شرح سرفصل مالی', 'توضیحات محاسباتی', 'مبلغ', 'سهم از فروش'],
+          rows: [
+            [
+              '۱',
+              'کل درآمد خالص فروش (صندوق و سفارشات)',
+              'مجموع فروش فاکتورهای تسویه‌شده پس از کسر تخفیفات',
+              formatCurrency(pnlMetrics.netSales),
+              '۱۰۰٪',
+            ],
+            [
+              '۲',
+              'کسر می‌شود: بهای تمام‌شده مواد مصرفی (COGS)',
+              'محاسبه بر اساس رسپی و مصرف واقعی کالاهای فروش‌رفته',
+              `- ${formatCurrency(pnlMetrics.cogs)}`,
+              `${pnlMetrics.foodCostPercentage.toFixed(1)}٪`,
+            ],
+            [
+              '۳',
+              '= سود ناخالص دوره (Gross Profit)',
+              'فروش خالص منهای بهای تمام‌شده مواد مصرفی',
+              formatCurrency(pnlMetrics.grossProfit),
+              `${pnlMetrics.grossMarginPercentage.toFixed(1)}٪`,
+            ],
+            [
+              '۴',
+              'کسر می‌شود: حقوق و دستمزد پرسنل',
+              'مجموع حقوق و پرداختی‌های پرسنل در این بازه',
+              `- ${formatCurrency(pnlMetrics.laborCosts)}`,
+              netSaleBase > 0 ? `${((pnlMetrics.laborCosts / netSaleBase) * 100).toFixed(1)}٪` : '۰.۰٪',
+            ],
+            [
+              '۵',
+              'کسر می‌شود: سایر هزینه‌های جاری و اداری',
+              'اجاره‌بها، قبوض، تبلیغات، تعمیرات و هزینه‌های عملیاتی',
+              `- ${formatCurrency(pnlMetrics.operatingExpenses)}`,
+              netSaleBase > 0 ? `${((pnlMetrics.operatingExpenses / netSaleBase) * 100).toFixed(1)}٪` : '۰.۰٪',
+            ],
+            [
+              '۶',
+              pnlMetrics.netProfit >= 0 ? '= سود خالص نهایی دوره' : '= زیان خالص نهایی دوره',
+              'درآمد خالص فروش منهای بهای تمام‌شده، حقوق و هزینه‌ها',
+              formatCurrency(pnlMetrics.netProfit),
+              `${pnlMetrics.netProfitMarginPercentage.toFixed(1)}٪`,
+            ],
+          ],
+        },
+        {
+          title: 'شاخص‌های تکمیلی فروش و گردش خرید انبار',
+          headers: ['شاخص مالی / عملیاتی', 'مقدار'],
+          rows: [
+            ['تعداد فاکتورهای فروش تسویه‌شده در دوره', `${pnlMetrics.totalInvoices} فاکتور`],
+            ['میانگین مبلغ هر فاکتور (AOV)', formatCurrency(pnlMetrics.avgInvoiceValue)],
+            ['جمع کل خریدهای انبار در دوره (تأمین دارایی)', formatCurrency(pnlMetrics.totalPurchases)],
+            ['مانده بدهی‌های پرداخت‌نشده کل سیستم', formatCurrency(totalPendingPayables)],
+          ],
+        },
+      ],
+      settings?.restaurantName,
+      {
+        orientation: 'portrait',
+        reportTypeLabel: 'گزارش رسمی صورت سود و زیان',
+        metaLines: [`دوره: ${periodLabel}`, `از تاریخ: ${format(startDate, 'yyyy/MM/dd')}`, `تا تاریخ: ${format(endDate, 'yyyy/MM/dd')}`],
+        footerNote: 'خریدهای مواد اولیه تا پیش از مصرف در تولید به عنوان دارایی انبار محاسبه شده و تنها بهای مصرفی (COGS) در سود و زیان کسر گردیده است.',
+      }
+    );
   };
 
   return (

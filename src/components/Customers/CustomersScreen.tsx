@@ -5,6 +5,7 @@ import { topUpCustomerWallet, settleCustomerCreditDebt } from '../../lib/account
 import { sendCustomerWalletStatusToBot } from '../../lib/botBackupService';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import { formatCurrency, formatPosCurrency, getCurrencyLabel, getPosCurrencyLabel, posToAccountingAmount, toSafeMoney } from '../../lib/utils';
+import { printReportPDF, printCustomHtml } from '../../lib/reportExporter';
 import { format as formatJalali } from 'date-fns-jalali';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
@@ -624,6 +625,179 @@ export default function CustomersScreen() {
     ws['!views'] = [{ rightToLeft: true }];
     XLSX.utils.book_append_sheet(wb, ws, 'صورتحساب مشتری');
     XLSX.writeFile(wb, `Statement_${c.subscriptionCode || c.phone}.xlsx`);
+  };
+
+  const handlePrintSingleStatement = (c: typeof processedCustomers[0]) => {
+    const unitLabel = getCurrencyLabel();
+    const tierLabel = TIER_CONFIG[c.tier || 'bronze']?.label || 'برنزی';
+
+    const walletRows: (string | number)[][] = c.customerWalletTxs.map((tx, idx) => {
+      const typeLabel =
+        tx.type === 'topup'
+          ? 'شارژ کیف پول'
+          : tx.type === 'purchase_deduction'
+          ? 'خرید از کیف پول'
+          : tx.type === 'credit_purchase'
+          ? 'خرید نسیه'
+          : tx.type === 'credit_settlement'
+          ? 'تسویه نسیه'
+          : 'پاداش کش‌بک';
+      return [
+        (idx + 1).toLocaleString('fa-IR'),
+        formatJalali(new Date(tx.date), 'yyyy/MM/dd HH:mm'),
+        typeLabel,
+        tx.description || '-',
+        formatCurrency(tx.amount),
+        formatCurrency(tx.walletBalanceAfter),
+      ];
+    });
+
+    const invoiceRows: (string | number)[][] = c.customerOrders.map((ord, idx) => {
+      const pmLabel =
+        ord.paymentMethod === 'wallet'
+          ? 'کیف پول باشگاه'
+          : ord.paymentMethod === 'credit'
+          ? 'نسیه (حساب مشتری)'
+          : ord.paymentMethod === 'cash'
+          ? 'نقدی'
+          : ord.paymentMethod === 'mixed'
+          ? 'ترکیبی'
+          : ord.paymentMethod === 'cheque'
+          ? 'چک صیادی'
+          : 'کارتخوان';
+      return [
+        (idx + 1).toLocaleString('fa-IR'),
+        `#${ord.invoiceNumber}`,
+        formatJalali(new Date(ord.createdAt), 'yyyy/MM/dd - HH:mm'),
+        ord.items.map((i) => `${i.name} (${i.quantity})`).join('، '),
+        pmLabel,
+        formatCurrency(posToAccountingAmount(ord.total, ord.currencyUnit)),
+      ];
+    });
+
+    const sections: { title: string; headers: string[]; rows: (string | number)[][] }[] = [];
+    if (walletRows.length > 0) {
+      sections.push({
+        title: `گردش کیف پول و حساب دفتری (${unitLabel})`,
+        headers: ['ردیف', 'تاریخ و ساعت', 'نوع تراکنش', 'شرح', 'مبلغ', 'مانده کیف پول'],
+        rows: walletRows,
+      });
+    }
+    sections.push({
+      title: `لیست فاکتورهای خرید مشتری (${c.customerOrders.length.toLocaleString('fa-IR')} فاکتور)`,
+      headers: ['ردیف', 'شماره فاکتور', 'تاریخ و ساعت', 'اقلام سفارش', 'نحوه تسویه', 'مبلغ کل'],
+      rows: invoiceRows,
+    });
+
+    printReportPDF(
+      `صورتحساب اختصاصی مشتری: ${c.name || c.phone}`,
+      `موبایل: ${c.phone} | کد اشتراک: #${c.subscriptionCode || '-'} | سطح عضویت: ${tierLabel}`,
+      [
+        { label: 'موجودی کیف پول', value: formatCurrency(c.walletBalance || 0) },
+        { label: 'مانده بدهی نسیه', value: formatCurrency(c.creditDebt || 0) },
+        { label: 'جمع کل خریدها', value: formatCurrency(c.totalSpent || 0) },
+        { label: 'تعداد فاکتورها', value: `${(c.orderCount || 0).toLocaleString('fa-IR')} فاکتور` },
+      ],
+      sections,
+      settings?.restaurantName || 'باشگاه مشتریان آرکا',
+      {
+        orientation: 'portrait',
+        reportTypeLabel: 'صورتحساب رسمی مشتری',
+        metaLines: [
+          `وضعیت باشگاه: ${c.isClubApproved ? 'تایید شده (مجاز به اعتبار باشگاه)' : 'عادی'}`,
+          `امتیاز وفاداری: ${(c.loyaltyPoints || 0).toLocaleString('fa-IR')}`,
+          c.address ? `آدرس: ${c.address}` : '',
+        ].filter(Boolean),
+      }
+    );
+  };
+
+  const handlePrintCustomerCard = (c: typeof processedCustomers[0]) => {
+    const storeName = settings?.restaurantName || 'باشگاه مشتریان آرکا';
+    const tierLabel = TIER_CONFIG[c.tier || 'bronze']?.label || 'برنزی';
+    const escape = (s: string) =>
+      String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const qrHtml = portalQrDataUrl
+      ? `<img src="${portalQrDataUrl}" alt="QR" style="width:110px;height:110px;border-radius:12px;background:#fff;padding:6px;" />`
+      : '';
+
+    printCustomHtml(`<!DOCTYPE html>
+<html dir="rtl" lang="fa">
+<head>
+  <meta charset="utf-8" />
+  <title>کارت عضویت ${escape(c.name || c.phone)}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Vazirmatn', Tahoma, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 90vh; background: #fff; direction: rtl; padding: 24px; }
+    .card { width: 420px; border-radius: 22px; background: linear-gradient(135deg, #111827, #312e81); color: #fff; padding: 24px; border: 2px solid #4338ca; }
+    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+    .store { font-size: 15px; font-weight: 900; }
+    .sub { font-size: 11px; color: #c7d2fe; margin-top: 2px; }
+    .code { font-family: monospace; font-size: 16px; font-weight: 900; color: #fcd34d; }
+    .mid { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin: 16px 0; }
+    .name { font-size: 18px; font-weight: 900; margin-bottom: 4px; }
+    .phone { font-family: monospace; font-size: 13px; color: #e2e8f0; direction: ltr; text-align: right; }
+    .bottom { display: flex; justify-content: space-between; border-top: 1px solid rgba(255,255,255,0.2); padding-top: 12px; font-size: 12px; }
+    @media print { @page { size: A5 landscape; margin: 8mm; } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="top">
+      <div>
+        <div class="store">${escape(storeName)}</div>
+        <div class="sub">کارت دیجیتال باشگاه مشتریان (${escape(tierLabel)})</div>
+      </div>
+      <div class="code">#${escape(c.subscriptionCode || '1001')}</div>
+    </div>
+    <div class="mid">
+      <div>
+        <div class="name">${escape(c.name || 'مشتری گرامی')}</div>
+        <div class="phone">${escape(c.phone)}</div>
+      </div>
+      ${qrHtml}
+    </div>
+    <div class="bottom">
+      <div>موجودی کیف پول: <strong>${escape(formatCurrency(c.walletBalance || 0))}</strong></div>
+      <div>${c.cashbackPercent ? `کش‌بک: ${c.cashbackPercent}٪` : 'عضویت فعال'}</div>
+    </div>
+  </div>
+</body>
+</html>`);
+  };
+
+  const handlePrintGeneralClubQr = () => {
+    const storeName = settings?.restaurantName || 'باشگاه مشتریان آرکا';
+    const escape = (s: string) =>
+      String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const qrHtml = generalQrDataUrl
+      ? `<img src="${generalQrDataUrl}" alt="Club QR" style="width:240px;height:240px;border-radius:16px;border:2px solid #e2e8f0;padding:10px;background:#fff;" />`
+      : '';
+
+    printCustomHtml(`<!DOCTYPE html>
+<html dir="rtl" lang="fa">
+<head>
+  <meta charset="utf-8" />
+  <title>کیوآرکد باشگاه مشتریان - ${escape(storeName)}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Vazirmatn', Tahoma, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 92vh; background: #fff; direction: rtl; padding: 20px; }
+    .poster { width: 380px; border: 3px solid #0f172a; border-radius: 26px; padding: 28px 24px; text-align: center; }
+    h1 { font-size: 20px; font-weight: 900; color: #0f172a; margin-bottom: 6px; }
+    .badge { display: inline-block; padding: 5px 14px; border-radius: 999px; background: #2563eb; color: #fff; font-size: 12px; font-weight: 800; margin-bottom: 18px; }
+    p { font-size: 12.5px; color: #334155; margin-top: 16px; line-height: 1.7; font-weight: 600; }
+    @media print { @page { size: A5 portrait; margin: 8mm; } }
+  </style>
+</head>
+<body>
+  <div class="poster">
+    <h1>${escape(storeName)}</h1>
+    <div class="badge">باشگاه مشتریان و کیف پول هوشمند</div>
+    <div>${qrHtml}</div>
+    <p>بارکد را با دوربین گوشی خود اسکن کنید تا کارت عضویت اختصاصی، موجودی کیف پول و تخفیف‌های شما نمایش داده شود.</p>
+  </div>
+</body>
+</html>`);
   };
 
   return (
@@ -1472,11 +1646,11 @@ export default function CustomersScreen() {
                         <span>خروجی اکسل صورتحساب</span>
                       </button>
                       <button
-                        onClick={() => window.print()}
+                        onClick={() => handlePrintSingleStatement(selectedCustomer)}
                         className="px-3 py-1.5 rounded-xl bg-neutral-800 hover:bg-black text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                       >
                         <Printer size={14} />
-                        <span>چاپ صورتحساب</span>
+                        <span>چاپ / PDF صورتحساب</span>
                       </button>
                     </div>
                   </div>
@@ -1837,7 +2011,7 @@ export default function CustomersScreen() {
                       <div className="flex items-center gap-2 mt-3">
                         <button
                           type="button"
-                          onClick={() => window.print()}
+                          onClick={() => handlePrintCustomerCard(selectedCustomer)}
                           className="flex-1 py-2 rounded-xl bg-neutral-900 hover:bg-black text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                         >
                           <Printer size={14} />
@@ -1970,7 +2144,7 @@ export default function CustomersScreen() {
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={handlePrintGeneralClubQr}
                 className="flex-1 py-2.5 rounded-xl bg-neutral-900 hover:bg-black text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
               >
                 <Printer size={15} />

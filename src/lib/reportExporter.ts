@@ -89,239 +89,312 @@ export function exportMultipleSheetsToExcel(
   }
 }
 
+export interface PrintReportOptions {
+  orientation?: 'portrait' | 'landscape';
+  metaLines?: string[];
+  showSignatures?: boolean;
+  footerNote?: string;
+  reportTypeLabel?: string;
+}
+
+export function escapeHtml(val: string | number | undefined | null): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 /**
- * Print/PDF export utility using native printable window
+ * Isolated hidden-iframe print engine (works cleanly across Desktop Web, PWA, Mobile, Android & Tauri without popup blockers or screen screenshots)
  */
-export function printReportPDF(
-  title: string,
-  subtitle: string,
-  summaryCards: SummaryCard[],
-  sections: ReportSection[],
-  restaurantName: string = 'مجموعه رستوران و کافه آرکا'
-) {
-  const currentDate = new Date().toLocaleDateString('fa-IR');
-  const currentTime = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
-
-  const html = `
-    <!DOCTYPE html>
-    <html dir="rtl" lang="fa">
-    <head>
-      <meta charset="utf-8" />
-      <title>${title} - ${restaurantName}</title>
-      <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body {
-          font-family: 'Vazirmatn', Tahoma, -apple-system, sans-serif;
-          color: #1a1a1a;
-          background: #fff;
-          padding: 24px;
-          font-size: 12px;
-          direction: rtl;
-        }
-        .header {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          border-bottom: 2px solid #007AFF;
-          padding-bottom: 12px;
-          margin-bottom: 20px;
-        }
-        .header-title h1 { font-size: 20px; font-weight: 800; color: #111; }
-        .header-title p { font-size: 12px; color: #666; margin-top: 2px; }
-        .header-meta { text-align: left; font-size: 11px; color: #555; line-height: 1.6; }
-        
-        .summary-grid {
-          display: flex;
-          gap: 12px;
-          margin-bottom: 20px;
-          flex-wrap: wrap;
-        }
-        .summary-card {
-          flex: 1;
-          min-width: 140px;
-          background: #f8f9fa;
-          border: 1px solid #e9ecef;
-          border-radius: 8px;
-          padding: 10px 14px;
-        }
-        .summary-card .label { font-size: 11px; color: #6c757d; font-weight: 500; }
-        .summary-card .value { font-size: 15px; font-weight: 800; color: #111; margin-top: 4px; }
-
-        .section { margin-bottom: 24px; }
-        .section-title {
-          font-size: 14px;
-          font-weight: 700;
-          color: #007AFF;
-          margin-bottom: 10px;
-          padding-bottom: 4px;
-          border-bottom: 1px solid #e9ecef;
-        }
-
-        table {
-          width: 100%;
-          border-collapse: collapse;
-          margin-bottom: 16px;
-        }
-        th, td {
-          padding: 8px 10px;
-          text-align: right;
-          border: 1px solid #dee2e6;
-          font-size: 11px;
-        }
-        th {
-          background-color: #f1f3f5;
-          color: #343a40;
-          font-weight: 700;
-        }
-        tr:nth-child(even) { background-color: #f8f9fa; }
-
-        .signatures {
-          display: flex;
-          justify-content: space-between;
-          margin-top: 40px;
-          padding-top: 20px;
-          border-top: 1px dashed #ccc;
-        }
-        .sig-box {
-          text-align: center;
-          width: 28%;
-          font-size: 11px;
-          color: #555;
-        }
-        .sig-line {
-          margin-top: 45px;
-          border-top: 1px solid #888;
-        }
-
-        @media print {
-          body { padding: 0; }
-          .no-print { display: none; }
-          @page { size: A4 portrait; margin: 12mm; }
-        }
-      </style>
-    </head>
-    <body>
-      <div class="header">
-        <div class="header-title">
-          <h1>${restaurantName}</h1>
-          <p>${title} - ${subtitle}</p>
-        </div>
-        <div class="header-meta">
-          <div>تاریخ صدور: <strong>${currentDate}</strong></div>
-          <div>زمان صدور: <strong>${currentTime}</strong></div>
-          <div>نوع گزارش: مدیریتی رسمی</div>
-        </div>
-      </div>
-
-      ${
-        summaryCards.length > 0
-          ? `<div class="summary-grid">
-              ${summaryCards
-                .map(
-                  (c) => `
-                <div class="summary-card">
-                  <div class="label">${c.label}</div>
-                  <div class="value">${c.value}</div>
-                </div>
-              `
-                )
-                .join('')}
-            </div>`
-          : ''
-      }
-
-      ${sections
-        .map(
-          (sec) => `
-        <div class="section">
-          ${sec.title ? `<div class="section-title">${sec.title}</div>` : ''}
-          <table>
-            <thead>
-              <tr>
-                ${sec.headers.map((h) => `<th>${h}</th>`).join('')}
-              </tr>
-            </thead>
-            <tbody>
-              ${sec.rows
-                .map(
-                  (row) => `
-                <tr>
-                  ${row.map((cell) => `<td>${cell}</td>`).join('')}
-                </tr>
-              `
-                )
-                .join('')}
-              ${sec.rows.length === 0 ? `<tr><td colSpan="${sec.headers.length}" style="text-align: center; color: #888;">اطلاعاتی ثبت نشده است.</td></tr>` : ''}
-            </tbody>
-          </table>
-        </div>
-      `
-        )
-        .join('')}
-
-      <div class="signatures">
-        <div class="sig-box">
-          <div>مهر و امضای مسئول انبار / صندوق</div>
-          <div class="sig-line"></div>
-        </div>
-        <div class="sig-box">
-          <div>مهر و امضای حسابدار ارشد</div>
-          <div class="sig-line"></div>
-        </div>
-        <div class="sig-box">
-          <div>تاییدیه مدیریت مجموعه</div>
-          <div class="sig-line"></div>
-        </div>
-      </div>
-
-      <script>
-        window.onload = function() {
-          setTimeout(function() {
-            window.print();
-          }, 300);
-        };
-      </script>
-    </body>
-    </html>
-  `;
-
-  const isTauri = typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
-  const printWindow = !isTauri ? window.open('', '_blank') : null;
-
-  if (printWindow) {
-    printWindow.document.open();
-    printWindow.document.write(html);
-    printWindow.document.close();
-    return;
-  }
-
-  // Fallback for Windows Tauri WebView2 or browsers blocking popups: print via hidden iframe
+export function printCustomHtml(html: string): void {
+  if (typeof document === 'undefined') return;
   const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
   iframe.style.position = 'fixed';
   iframe.style.right = '0';
   iframe.style.bottom = '0';
   iframe.style.width = '0';
   iframe.style.height = '0';
   iframe.style.border = '0';
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
   document.body.appendChild(iframe);
 
   const doc = iframe.contentWindow?.document || iframe.contentDocument;
-  if (doc) {
-    doc.open();
-    doc.write(html);
-    doc.close();
-    setTimeout(() => {
-      try {
-        iframe.contentWindow?.focus();
-        iframe.contentWindow?.print();
-      } catch (e) {
-        console.error('Iframe print error:', e);
-      }
-      setTimeout(() => {
-        if (iframe.parentNode) {
-          iframe.parentNode.removeChild(iframe);
-        }
-      }, 3000);
-    }, 350);
+  if (!doc) {
+    if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    return;
   }
+
+  let printed = false;
+  const triggerPrint = () => {
+    if (printed) return;
+    printed = true;
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch (e) {
+      console.error('Iframe print error:', e);
+    }
+    setTimeout(() => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    }, 4000);
+  };
+
+  doc.open();
+  doc.write(html);
+  doc.close();
+
+  setTimeout(triggerPrint, 350);
+}
+
+/**
+ * Official Print / Save-as-PDF report generator (renders clean standalone A4 document instead of page screenshot)
+ */
+export function printReportPDF(
+  title: string,
+  subtitle: string,
+  summaryCards: SummaryCard[],
+  sections: ReportSection[],
+  restaurantName: string = 'مجموعه رستوران و کافه آرکا',
+  options: PrintReportOptions = {}
+) {
+  const currentDate = new Date().toLocaleDateString('fa-IR');
+  const currentTime = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+  const orientation = options.orientation === 'landscape' ? 'landscape' : 'portrait';
+  const showSignatures = options.showSignatures !== false;
+  const reportTypeLabel = options.reportTypeLabel || 'گزارش رسمی و حسابداری';
+
+  const html = `<!DOCTYPE html>
+<html dir="rtl" lang="fa">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(title)} - ${escapeHtml(restaurantName)}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Vazirmatn', Tahoma, -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #111827;
+      background: #ffffff;
+      padding: 20px;
+      font-size: 11.5px;
+      line-height: 1.55;
+      direction: rtl;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 12px;
+      margin-bottom: 16px;
+    }
+    .header-title h1 { font-size: 18px; font-weight: 900; color: #0f172a; }
+    .header-title .report-name { font-size: 14px; font-weight: 800; color: #1d4ed8; margin-top: 3px; }
+    .header-title .subtitle { font-size: 11px; color: #475569; margin-top: 2px; }
+    .header-meta {
+      text-align: left;
+      font-size: 10.5px;
+      color: #334155;
+      line-height: 1.7;
+      white-space: nowrap;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 7px 11px;
+    }
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 18px;
+      margin-bottom: 14px;
+      padding: 8px 12px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      font-size: 10.5px;
+      color: #334155;
+    }
+    .summary-grid {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .summary-card {
+      flex: 1;
+      min-width: 125px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 9px 12px;
+    }
+    .summary-card .label { font-size: 10px; color: #64748b; font-weight: 700; }
+    .summary-card .value { font-size: 13.5px; font-weight: 900; color: #0f172a; margin-top: 3px; }
+    .section { margin-bottom: 18px; }
+    .section-title {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: #0f172a;
+      margin-bottom: 8px;
+      padding: 5px 9px;
+      background: #f1f5f9;
+      border-right: 3px solid #2563eb;
+      border-radius: 4px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 10px;
+    }
+    thead { display: table-header-group; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
+    th, td {
+      padding: 6px 8px;
+      text-align: right;
+      border: 1px solid #cbd5e1;
+      font-size: 10.5px;
+      vertical-align: middle;
+    }
+    th {
+      background-color: #e2e8f0;
+      color: #0f172a;
+      font-weight: 800;
+    }
+    tbody tr:nth-child(even) { background-color: #f8fafc; }
+    .footer-note {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      font-size: 10px;
+      color: #475569;
+    }
+    .signatures {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 28px;
+      padding-top: 14px;
+      border-top: 1px dashed #cbd5e1;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .sig-box {
+      text-align: center;
+      width: 28%;
+      font-size: 10.5px;
+      color: #475569;
+    }
+    .sig-line {
+      margin-top: 36px;
+      border-top: 1px solid #64748b;
+    }
+    @media print {
+      body { padding: 0; }
+      .no-print { display: none !important; }
+      @page { size: A4 ${orientation}; margin: 10mm; }
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="header-title">
+      <h1>${escapeHtml(restaurantName || 'مجموعه رستوران و کافه آرکا')}</h1>
+      <div class="report-name">${escapeHtml(title)}</div>
+      <div class="subtitle">${escapeHtml(subtitle)}</div>
+    </div>
+    <div class="header-meta">
+      <div>تاریخ چاپ: <strong>${escapeHtml(currentDate)}</strong></div>
+      <div>ساعت چاپ: <strong>${escapeHtml(currentTime)}</strong></div>
+      <div>نوع سند: ${escapeHtml(reportTypeLabel)}</div>
+    </div>
+  </div>
+
+  ${
+    options.metaLines && options.metaLines.length > 0
+      ? `<div class="meta-strip">${options.metaLines.map((line) => `<span>${escapeHtml(line)}</span>`).join('')}</div>`
+      : ''
+  }
+
+  ${
+    summaryCards.length > 0
+      ? `<div class="summary-grid">
+          ${summaryCards
+            .map(
+              (c) => `
+            <div class="summary-card">
+              <div class="label">${escapeHtml(c.label)}</div>
+              <div class="value">${escapeHtml(c.value)}</div>
+            </div>
+          `
+            )
+            .join('')}
+        </div>`
+      : ''
+  }
+
+  ${sections
+    .map(
+      (sec) => `
+    <div class="section">
+      ${sec.title ? `<div class="section-title">${escapeHtml(sec.title)}</div>` : ''}
+      <table>
+        <thead>
+          <tr>
+            ${sec.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('')}
+          </tr>
+        </thead>
+        <tbody>
+          ${sec.rows
+            .map(
+              (row) => `
+            <tr>
+              ${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}
+            </tr>
+          `
+            )
+            .join('')}
+          ${
+            sec.rows.length === 0
+              ? `<tr><td colspan="${sec.headers.length}" style="text-align: center; color: #64748b;">اطلاعاتی برای نمایش در این بازه ثبت نشده است.</td></tr>`
+              : ''
+          }
+        </tbody>
+      </table>
+    </div>
+  `
+    )
+    .join('')}
+
+  ${options.footerNote ? `<div class="footer-note">${escapeHtml(options.footerNote)}</div>` : ''}
+
+  ${
+    showSignatures
+      ? `<div class="signatures">
+          <div class="sig-box">
+            <div>تهیه و تنظیم</div>
+            <div class="sig-line"></div>
+          </div>
+          <div class="sig-box">
+            <div>تایید حسابداری / مالی</div>
+            <div class="sig-line"></div>
+          </div>
+          <div class="sig-box">
+            <div>تایید مدیریت / طرف‌حساب</div>
+            <div class="sig-line"></div>
+          </div>
+        </div>`
+      : ''
+  }
+</body>
+</html>`;
+
+  printCustomHtml(html);
 }

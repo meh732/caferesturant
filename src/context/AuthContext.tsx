@@ -6,6 +6,7 @@ import {
   getUserEffectivePermissions, 
   ROLE_DEFAULT_PERMISSIONS 
 } from '../lib/permissions';
+import { setActiveAuditActor, recordUserActivity, attachAuditHooks } from '../lib/activityLogger';
 
 export type TabType = 'pos' | 'menu' | 'tables' | 'accounting' | 'reports' | 'customers' | 'settings' | 'users' | 'chat' | 'notifications';
 
@@ -57,10 +58,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const user = await db.users.get(Number(savedUserId));
         if (user && user.isActive) {
           setCurrentUser(user);
+          setActiveAuditActor(user);
         } else {
           setCurrentUser(null);
+          setActiveAuditActor(null);
           localStorage.removeItem(CURRENT_USER_KEY);
         }
+      } else {
+        setActiveAuditActor(null);
       }
     } catch (err) {
       console.error('Failed to refresh user', err);
@@ -69,6 +74,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Initialize and ensure default admin exists
   useEffect(() => {
+    attachAuditHooks();
     const initAuth = async () => {
       try {
         // Try restoring last user session if previously logged in
@@ -111,10 +117,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, message: 'نام کاربری یا رمز عبور اشتباه است.' };
       }
 
+      const previousUser = currentUser;
       setCurrentUser(user);
+      setActiveAuditActor(user);
       if (user.id) {
         localStorage.setItem(CURRENT_USER_KEY, String(user.id));
       }
+
+      const isSwitch = Boolean(previousUser && previousUser.id !== user.id);
+      recordUserActivity({
+        action: isSwitch ? 'switch_user' : 'login',
+        module: 'auth',
+        entityType: 'session',
+        entityId: user.id,
+        referenceNumber: user.username,
+        title: isSwitch
+          ? `تغییر کاربر فعال به ${user.name} (@${user.username})`
+          : `ورود به سیستم توسط ${user.name} (@${user.username})`,
+        details: isSwitch && previousUser
+          ? `کاربر قبلی: ${previousUser.name} | نقش جدید: ${ROLE_LABELS[user.role] || user.role}`
+          : `نقش: ${ROLE_LABELS[user.role] || user.role}`,
+        actorOverride: {
+          id: user.id,
+          username: user.username,
+          name: user.name,
+          role: user.role,
+        },
+      });
+
       return { success: true };
     } catch (err) {
       console.error('Login error', err);
@@ -123,7 +153,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = () => {
+    if (currentUser) {
+      recordUserActivity({
+        action: 'logout',
+        module: 'auth',
+        entityType: 'session',
+        entityId: currentUser.id,
+        referenceNumber: currentUser.username,
+        title: `خروج از حساب کاربری توسط ${currentUser.name} (@${currentUser.username})`,
+        details: `نقش: ${ROLE_LABELS[currentUser.role] || currentUser.role}`,
+        actorOverride: {
+          id: currentUser.id,
+          username: currentUser.username,
+          name: currentUser.name,
+          role: currentUser.role,
+        },
+      });
+    }
     setCurrentUser(null);
+    setActiveAuditActor(null);
     localStorage.removeItem(CURRENT_USER_KEY);
   };
 

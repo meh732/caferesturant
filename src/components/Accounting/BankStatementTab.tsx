@@ -7,6 +7,7 @@ import {
   FileSpreadsheet, Sparkles, Edit2, Trash2, X, Save, AlertCircle, Landmark
 } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
+import { printReportPDF } from '../../lib/reportExporter';
 import { reverseFinancialTransaction, updateFinancialTransaction } from '../../lib/accountingServices';
 import { AppleSwitch } from '../Common/AppleSwitch';
 import {
@@ -493,9 +494,105 @@ export default function BankStatementTab({
     URL.revokeObjectURL(url);
   };
 
-  // Print Statement
+  // Official Print / PDF Statement (standalone document, never page screenshot)
   const handlePrint = () => {
-    window.print();
+    const unitLabel = getCurrencyLabel();
+    const summaryCards = [
+      {
+        label: includeCarriedForward ? carriedRowTitle : 'مانده منقول (صفر)',
+        value: formatCurrency(ledger.carriedForwardBalance),
+      },
+      {
+        label: 'کل واریزی‌ها (بستانکار)',
+        value: formatCurrency(ledger.totalDeposits),
+      },
+      {
+        label: 'کل برداشت‌ها (بدهکار)',
+        value: formatCurrency(ledger.totalWithdrawals),
+      },
+      {
+        label: 'مانده نهایی دوره',
+        value: formatCurrency(ledger.closingBalance),
+      },
+    ];
+
+    const tableRows: (string | number)[][] = [];
+    if (includeCarriedForward) {
+      tableRows.push([
+        '۰',
+        activeDateInterval ? format(activeDateInterval.start, 'yyyy/MM/dd') : 'ابتدای دوره',
+        ledger.editableOpeningTx?.transactionNumber || 'OPENING',
+        selectedAccountLabel,
+        carriedRowTitle,
+        carriedRowDescription,
+        '-',
+        '-',
+        formatCurrency(ledger.carriedForwardBalance),
+        '-',
+      ]);
+    }
+
+    ledger.ascRows.forEach((row, idx) => {
+      tableRows.push([
+        (idx + 1).toLocaleString('fa-IR'),
+        format(new Date(row.tx.date), 'yyyy/MM/dd HH:mm'),
+        row.tx.transactionNumber || '-',
+        row.accountLabel,
+        row.tx.category || '-',
+        row.tx.description || '-',
+        row.debitAmount > 0 ? formatCurrency(row.debitAmount) : '-',
+        row.creditAmount > 0 ? formatCurrency(row.creditAmount) : '-',
+        formatCurrency(row.runningBalance),
+        row.tx.trackingCode || '-',
+      ]);
+    });
+
+    tableRows.push([
+      'جمع',
+      '-',
+      '-',
+      selectedAccountLabel,
+      'تراز نهایی صورتحساب',
+      `تعداد تراکنش: ${ledger.ascRows.length.toLocaleString('fa-IR')}`,
+      formatCurrency(ledger.totalWithdrawals),
+      formatCurrency(ledger.totalDeposits),
+      formatCurrency(ledger.closingBalance),
+      '-',
+    ]);
+
+    printReportPDF(
+      `صورتحساب و ریز گردش بانکی / صندوق`,
+      `حساب: ${selectedAccountLabel}`,
+      summaryCards,
+      [
+        {
+          title: `ریز تراکنش‌ها و مانده لحظه‌ای (${unitLabel})`,
+          headers: [
+            'ردیف',
+            'تاریخ و ساعت',
+            'شماره سند',
+            'حساب / صندوق',
+            'سرفصل',
+            'شرح سند',
+            'بدهکار (برداشت)',
+            'بستانکار (واریز)',
+            'مانده لحظه‌ای',
+            'کد پیگیری',
+          ],
+          rows: tableRows,
+        },
+      ],
+      settings?.restaurantName || 'مجموعه رستوران و کافه آرکا',
+      {
+        orientation: 'landscape',
+        reportTypeLabel: 'صورتحساب رسمی بانک و خزانه',
+        metaLines: [
+          `بازه گزارش: ${activeDateRangeLabel}`,
+          `اعمال مانده منقول از قبل: ${includeCarriedForward ? 'بله' : 'خیر'}`,
+          `تعداد ردیف‌ها: ${ledger.ascRows.length.toLocaleString('fa-IR')}`,
+        ],
+      }
+    );
   };
 
   const renderCarriedForwardRow = () => (

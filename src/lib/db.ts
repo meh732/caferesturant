@@ -912,6 +912,66 @@ export interface JournalEntry {
   createdAt: Date;
 }
 
+// -------------------------------------------------------------
+// User Activity / Audit Logs (گزارش عملکرد کاربران)
+// -------------------------------------------------------------
+export type ActivityActionType =
+  | 'create'
+  | 'update'
+  | 'delete'
+  | 'cancel'
+  | 'login'
+  | 'logout'
+  | 'switch_user'
+  | 'transfer'
+  | 'approve'
+  | 'reject'
+  | 'export'
+  | 'restore'
+  | 'other';
+
+export type ActivityModuleType =
+  | 'pos'
+  | 'accounting'
+  | 'banking'
+  | 'cheques'
+  | 'warehouse'
+  | 'menu'
+  | 'customers'
+  | 'payroll'
+  | 'users'
+  | 'tables'
+  | 'settings'
+  | 'auth'
+  | 'reports';
+
+export interface ActivityLogChange {
+  field: string;
+  label: string;
+  oldValue?: string;
+  newValue?: string;
+}
+
+export interface ActivityLog {
+  id?: number;
+  userId?: number;
+  username: string;
+  userName: string;
+  userRole: UserRole | 'system';
+  action: ActivityActionType;
+  module: ActivityModuleType;
+  entityType: string;
+  entityId?: string | number;
+  referenceNumber?: string;
+  title: string;
+  details?: string;
+  amount?: number;
+  currencyUnit?: 'toman' | 'rial';
+  platform?: 'desktop' | 'mobile_web' | 'android' | 'tauri';
+  changes?: ActivityLogChange[];
+  createdAt: Date;
+}
+
 export class POSDatabase extends Dexie {
   categories!: Table<Category>;
   menuItems!: Table<MenuItem>;
@@ -941,6 +1001,7 @@ export class POSDatabase extends Dexie {
   journalEntries!: Table<JournalEntry>;
   rawMaterialCategories!: Table<RawMaterialCategory>;
   customerWalletTransactions!: Table<CustomerWalletTransaction>;
+  activityLogs!: Table<ActivityLog>;
 
   constructor() {
     super('RestaurantPOSDB');
@@ -1223,6 +1284,38 @@ export class POSDatabase extends Dexie {
       journalEntries: '++id, entryNumber, date, status, referenceType, referenceId, createdAt',
       rawMaterialCategories: '++id, name, order',
       customerWalletTransactions: '++id, customerId, customerPhone, type, orderId, date'
+    });
+
+    this.version(15).stores({
+      categories: '++id, name',
+      menuItems: '++id, categoryId, name',
+      orders: '++id, invoiceNumber, createdAt, status, paymentMethod, bankAccountId, cashBoxId, customerPhone, customerId',
+      settings: '++id',
+      customers: '++id, phone, name, subscriptionCode, birthDate, tier',
+      users: '++id, username, role, isActive',
+      expenses: '++id, type, category, supplierOrPerson, date, paymentMethod, status, warehouseId, materialId, bankAccountId, cashBoxId',
+      employees: '++id, name, phone, roleTitle, isActive',
+      salaryPayments: '++id, employeeId, periodMonth, paymentDate, paymentMethod, bankAccountId, cashBoxId',
+      restaurantTables: '++id, number, section, status',
+      networkOrders: '++id, tempId, tableNumber, source, status, createdAt',
+      warehouses: '++id, code, name, type, isProductionDefault, isPurchaseDefault, isActive',
+      rawMaterials: '++id, code, name, category, unit, minStockAlert',
+      warehouseStocks: '++id, warehouseId, materialId, [warehouseId+materialId]',
+      warehouseTransfers: '++id, transferNumber, sourceWarehouseId, destWarehouseId, transferDate, status',
+      stockTransactions: '++id, warehouseId, materialId, type, referenceType, referenceId, date',
+      recipes: '++id, menuItemId, menuItemName, isActive',
+      chatMessages: '++id, channelId, senderName, createdAt',
+      systemNotifications: '++id, type, isRead, createdAt',
+      bankAccounts: '++id, bankName, accountNumber, cardNumber, isDefaultPos, isActive',
+      cashBoxes: '++id, name, cashierName, isDefault, isActive',
+      chequeBooks: '++id, bankAccountId, bankName, series, startSerial, endSerial, isActive',
+      cheques: '++id, type, chequeNumber, chequeBookId, bankName, dueDate, issueDate, status, orderId, expenseId, bankAccountId',
+      financialTransactions: '++id, transactionNumber, type, sourceId, targetId, orderId, expenseId, chequeId, customerId, date',
+      chartOfAccounts: '++id, code, name, level, parentCode, nature, isSystem, isActive',
+      journalEntries: '++id, entryNumber, date, status, referenceType, referenceId, createdAt',
+      rawMaterialCategories: '++id, name, order',
+      customerWalletTransactions: '++id, customerId, customerPhone, type, orderId, date',
+      activityLogs: '++id, userId, username, action, module, entityType, entityId, createdAt'
     });
   }
 }
@@ -2052,6 +2145,7 @@ export async function resetDatabaseToRawCleanStateLocally(): Promise<void> {
   if (typeof window !== 'undefined') {
     try {
       localStorage.removeItem('arka_pos_current_user_id');
+      localStorage.removeItem('arka_pos_current_user_snapshot');
       localStorage.removeItem('arka_user');
       localStorage.removeItem('arka_lan_ip');
       localStorage.removeItem('arka_last_read_chat_time');

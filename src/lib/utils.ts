@@ -360,7 +360,8 @@ const ALL_DB_TABLES = [
   'chartOfAccounts',
   'journalEntries',
   'rawMaterialCategories',
-  'customerWalletTransactions'
+  'customerWalletTransactions',
+  'activityLogs'
 ] as const;
 
 function reviveBackupDates(obj: any): any {

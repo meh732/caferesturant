@@ -13,6 +13,7 @@ import { useAuth } from '../../context/AuthContext';
 import { updateChequeStatus, reverseFinancialTransaction } from '../../lib/accountingServices';
 import { deleteChequeJournalEntries } from '../../lib/accountingJournalService';
 import { triggerServerDbSync } from '../../lib/serverSync';
+import { printReportPDF } from '../../lib/reportExporter';
 import ChequeModal from './ChequeModal';
 import ChequeBookModal from './ChequeBookModal';
 import TransferChequeModal from './TransferChequeModal';
@@ -1006,7 +1007,59 @@ export default function ChequesTab({
                 بستن
               </button>
               <button
-                onClick={() => window.print()}
+                onClick={async () => {
+                  const settings = await db.settings.toCollection().first();
+                  const statusMap: Record<string, string> = {
+                    pending: 'در جریان / نزد صندوق',
+                    cleared: 'پاس / وصول شده',
+                    transferred: 'واگذار شده به غیر',
+                    bounced: 'برگشت خورده',
+                    canceled: 'ابطال شده',
+                  };
+                  const chequeTypeLabel = printingCheque.type === 'received' ? 'چک صیادی دریافتی' : 'چک صیادی صادره / پرداختی';
+                  const statusLabel = statusMap[printingCheque.status] || printingCheque.status;
+                  const dueDateFormatted = format(new Date(printingCheque.dueDate), 'yyyy/MM/dd');
+
+                  printReportPDF(
+                    'رسید و سند رسمی چک صیادی',
+                    `${chequeTypeLabel} | واحد پول: ${getCurrencyLabel()}`,
+                    [
+                      { label: 'شماره سریال چک', value: printingCheque.chequeNumber },
+                      { label: 'مبلغ چک', value: formatCurrency(printingCheque.amount) },
+                      { label: 'تاریخ سررسید', value: dueDateFormatted },
+                      { label: 'وضعیت فعلی', value: statusLabel },
+                    ],
+                    [
+                      {
+                        title: 'مشخصات کامل سند و رسید چک',
+                        headers: ['عنوان مشخصه', 'مقدار ثبت‌شده'],
+                        rows: [
+                          ['نوع چک', chequeTypeLabel],
+                          ['شماره سریال چک', printingCheque.chequeNumber],
+                          ['شناسه ۱۶ رقمی صیاد', printingCheque.sayadNumber || '-'],
+                          ['بانک و شعبه', `${printingCheque.bankName}${printingCheque.branch ? ` (${printingCheque.branch})` : ''}`],
+                          ['مبلغ چک (به عدد)', formatCurrency(printingCheque.amount)],
+                          ['مبلغ چک (به حروف)', `${numberToPersianWords(printingCheque.amount)} ${getCurrencyLabel()}`],
+                          ['تاریخ سررسید', dueDateFormatted],
+                          ['صادرکننده / صاحب حساب', printingCheque.drawerName || '-'],
+                          ['در وجه / ذینفع', printingCheque.recipientName || 'فروشگاه'],
+                          ['وضعیت ثبت‌شده', statusLabel],
+                          ['بابت / توضیحات', printingCheque.notes || '-'],
+                        ],
+                      },
+                    ],
+                    settings?.restaurantName,
+                    {
+                      orientation: 'portrait',
+                      reportTypeLabel: 'رسید رسمی چک صیادی',
+                      metaLines: [
+                        `شماره چک: ${printingCheque.chequeNumber}`,
+                        `سررسید: ${dueDateFormatted}`,
+                        printingCheque.sayadNumber ? `شناسه صیاد: ${printingCheque.sayadNumber}` : 'بدون شناسه صیاد',
+                      ],
+                    }
+                  );
+                }}
                 className="px-5 py-2 bg-slate-900 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
               >
                 <Printer size={15} />

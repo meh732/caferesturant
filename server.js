@@ -947,7 +947,8 @@ app.post('/api/db/reset', async (req, res) => {
         chartOfAccounts: (Array.isArray(serverDbState?.data?.chartOfAccounts) && serverDbState.data.chartOfAccounts.length > 0) ? serverDbState.data.chartOfAccounts : DEFAULT_CHART_OF_ACCOUNTS,
         rawMaterialCategories: (Array.isArray(serverDbState?.data?.rawMaterialCategories) && serverDbState.data.rawMaterialCategories.length > 0) ? serverDbState.data.rawMaterialCategories : DEFAULT_RAW_MATERIAL_CATEGORIES,
         journalEntries: [],
-        customerWalletTransactions: []
+        customerWalletTransactions: [],
+        activityLogs: []
       }
     };
     await saveServerDb({ fullReplace: true, recordSnapshotType: 'post_reset' });

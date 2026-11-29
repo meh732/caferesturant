@@ -21,6 +21,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import MobileAppQrModal from '../Common/MobileAppQrModal';
 import CustomerClubSummaryCard from '../Common/CustomerClubSummaryCard';
+import { printCustomHtml, escapeHtml } from '../../lib/reportExporter';
 
 export default function TablesScreen({
   onLoadOrderToPos
@@ -1083,7 +1084,87 @@ export default function TablesScreen({
               </button>
 
               <button
-                onClick={() => window.print()}
+                onClick={() => {
+                  if (!qrModalTable || !qrDataUrl) return;
+                  const html = `<!DOCTYPE html>
+<html dir="rtl" lang="fa">
+<head>
+  <meta charset="utf-8" />
+  <title>کارت بارکد ${escapeHtml(qrModalTable.title)} - ${escapeHtml(settings?.restaurantName || 'رستوران و کافی‌شاپ')}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Vazirmatn', Tahoma, sans-serif;
+      background: #ffffff;
+      color: #0f172a;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      padding: 16px;
+      direction: rtl;
+    }
+    .stand-card {
+      width: 340px;
+      border: 2.5px dashed #94a3b8;
+      border-radius: 28px;
+      padding: 24px 20px;
+      text-align: center;
+      background: #ffffff;
+    }
+    .brand { font-size: 18px; font-weight: 900; color: #0f172a; margin-bottom: 8px; }
+    .table-badge {
+      display: inline-block;
+      background: #1d4ed8;
+      color: #ffffff;
+      font-size: 15px;
+      font-weight: 900;
+      padding: 5px 20px;
+      border-radius: 999px;
+      margin-bottom: 16px;
+    }
+    .qr-box {
+      display: inline-block;
+      padding: 12px;
+      border: 2px solid #cbd5e1;
+      border-radius: 20px;
+      margin-bottom: 14px;
+    }
+    .qr-box img { width: 210px; height: 210px; display: block; object-fit: contain; }
+    .hint { font-size: 12px; font-weight: 700; color: #334155; line-height: 1.7; }
+    .wifi-box {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px dashed #cbd5e1;
+      font-size: 11px;
+      color: #475569;
+      line-height: 1.8;
+    }
+    @media print {
+      body { padding: 0; min-height: auto; }
+      @page { size: A5 portrait; margin: 10mm; }
+    }
+  </style>
+</head>
+<body>
+  <div class="stand-card">
+    <div class="brand">${escapeHtml(settings?.restaurantName || 'رستوران و کافی‌شاپ')}</div>
+    <div class="table-badge">${escapeHtml(qrModalTable.title)}</div>
+    <div class="qr-box"><img src="${qrDataUrl}" alt="QR Code" /></div>
+    <p class="hint">دوربین گوشی خود را روبه‌روی بارکد بگیرید تا منوی دیجیتال و قیمت‌ها را مشاهده نمایید.</p>
+    ${
+      settings?.wifiSsid || settings?.phone
+        ? `<div class="wifi-box">
+            ${settings?.wifiSsid ? `<div>Wi-Fi: <strong>${escapeHtml(settings.wifiSsid)}</strong>${settings.wifiPassword ? ` | رمز: <strong>${escapeHtml(settings.wifiPassword)}</strong>` : ''}</div>` : ''}
+            ${settings?.phone ? `<div dir="ltr">تلفن: ${escapeHtml(settings.phone)}</div>` : ''}
+          </div>`
+        : ''
+    }
+  </div>
+</body>
+</html>`;
+                  printCustomHtml(html);
+                }}
                 className="py-2.5 px-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-all flex items-center justify-center gap-1 shadow-xs cursor-pointer"
                 title="چاپ کارت میز"
               >
@@ -1113,7 +1194,81 @@ export default function TablesScreen({
 
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    if (!tables || tables.length === 0) return;
+                    const cardsHtml = tables
+                      .map((tbl) => {
+                        const imgSrc = batchQrCodes[tbl.number];
+                        return `<div class="card">
+                          <div class="brand">${escapeHtml(settings?.restaurantName || 'رستوران')}</div>
+                          <div class="badge">${escapeHtml(tbl.title)}</div>
+                          <div class="qr-wrap">${imgSrc ? `<img src="${imgSrc}" alt="${escapeHtml(tbl.title)}" />` : '<span>بدون بارکد</span>'}</div>
+                          <div class="hint">اسکن با دوربین گوشی جهت مشاهده منو</div>
+                          ${settings?.wifiSsid ? `<div class="wifi">Wi-Fi: ${escapeHtml(settings.wifiSsid)}</div>` : ''}
+                        </div>`;
+                      })
+                      .join('');
+                    const html = `<!DOCTYPE html>
+<html dir="rtl" lang="fa">
+<head>
+  <meta charset="utf-8" />
+  <title>چاپ گروهی بارکد میزها - ${escapeHtml(settings?.restaurantName || 'رستوران')}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Vazirmatn', Tahoma, sans-serif;
+      background: #ffffff;
+      color: #0f172a;
+      padding: 12px;
+      direction: rtl;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .card {
+      border: 2px dashed #94a3b8;
+      border-radius: 18px;
+      padding: 12px 10px;
+      text-align: center;
+      background: #ffffff;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .brand { font-size: 11px; font-weight: 800; color: #1e293b; margin-bottom: 4px; }
+    .badge {
+      display: inline-block;
+      background: #0f172a;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 12px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+    .qr-wrap {
+      display: inline-block;
+      padding: 6px;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      margin-bottom: 6px;
+    }
+    .qr-wrap img { width: 126px; height: 126px; display: block; object-fit: contain; }
+    .hint { font-size: 9.5px; font-weight: 700; color: #334155; }
+    .wifi { font-size: 9px; color: #64748b; margin-top: 4px; font-family: monospace; }
+    @media print {
+      body { padding: 0; }
+      @page { size: A4 portrait; margin: 10mm; }
+    }
+  </style>
+</head>
+<body>
+  <div class="grid">${cardsHtml}</div>
+</body>
+</html>`;
+                    printCustomHtml(html);
+                  }}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold shadow-xs hover:bg-blue-700 cursor-pointer"
                 >
                   <Printer size={16} />

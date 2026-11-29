@@ -36,7 +36,8 @@ export const ALLOWED_TABLES = new Set([
   'rawMaterialCategories',
   'journalEntries',
   'customerWalletTransactions',
-  'waiterCalls'
+  'waiterCalls',
+  'activityLogs'
 ]);
 
 function isValidTableName(name) {

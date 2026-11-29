@@ -1,5 +1,6 @@
 import { db, resetDatabaseToRawCleanStateLocally, isImportingServerData, setImportingServerData } from './db';
 import { sanitizeDbRecord } from './utils';
+import { attachAuditHooks } from './activityLogger';
 export { isImportingServerData, setImportingServerData };
 
 const TABLES_TO_SYNC = [
@@ -30,7 +31,8 @@ const TABLES_TO_SYNC = [
   'chartOfAccounts',
   'journalEntries',
   'rawMaterialCategories',
-  'customerWalletTransactions'
+  'customerWalletTransactions',
+  'activityLogs'
 ] as const;
 
 let knownServerVersion = -1;
@@ -1174,6 +1176,8 @@ export function attachSyncHooks() {
   } catch (err) {
     console.warn('[Sync] Failed to attach Dexie table sync hooks:', err);
   }
+
+  attachAuditHooks();
 }
 
 // Check server DB version and pull if server has new data or local version is out of sync

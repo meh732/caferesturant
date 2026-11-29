@@ -5,9 +5,12 @@ import {
   Save, Download, Upload, Network, Wifi, Globe, HardDrive, Database, 
   Copy, Check, Server, Send, Bot, MessageSquare, Clock, RefreshCw, 
   CheckCircle2, AlertCircle, ShieldAlert, Sparkles, Smartphone, Printer, Building2, Sliders, Coins,
-  Key, ShieldCheck, Lock, Unlock, Cpu, Laptop, ExternalLink
+  Key, ShieldCheck, Lock, Unlock, Cpu, Laptop, ExternalLink, Activity
 } from 'lucide-react';
 import ReceiptDesignerTab from './ReceiptDesignerTab';
+import UserActivityLogTab from './UserActivityLogTab';
+import { useAuth } from '../../context/AuthContext';
+import { recordUserActivity } from '../../lib/activityLogger';
 import { AppleSwitch } from '../Common/AppleSwitch';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { 
@@ -50,9 +53,11 @@ import { format as formatJalali } from 'date-fns-jalali';
 import { APP_VERSION, APP_BUILD_DATE, APP_DEVELOPER } from '../../version';
 
 export default function SettingsScreen() {
+  const { currentUser } = useAuth();
+  const isAdmin = currentUser?.role === 'admin';
   const settings = useLiveQuery(() => db.settings.toCollection().first());
   
-  const [activeTab, setActiveTab] = useState<'general' | 'receipt' | 'network' | 'bots' | 'snappfood' | 'backup' | 'license' | 'all'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'receipt' | 'network' | 'bots' | 'snappfood' | 'backup' | 'license' | 'activity' | 'all'>('general');
   const [formData, setFormData] = useState<Partial<AppSettings>>({});
   const [serverLicense, setServerLicense] = useState<{ isActivated: boolean; machineId: string; activatedAt: string | null } | null>(null);
   const [licenseInput, setLicenseInput] = useState('');
@@ -287,6 +292,22 @@ export default function SettingsScreen() {
           if (srvJson?.version) updateKnownServerVersion(srvJson.version);
         }
       }
+
+      const modeSummary =
+        targetAccountingUnit === 'rial' && targetPosUnit === 'toman'
+          ? 'صندوق تومان / حسابداری ریال'
+          : targetAccountingUnit === 'rial'
+          ? 'کل سیستم ریال'
+          : 'کل سیستم تومان';
+      recordUserActivity({
+        action: 'update',
+        module: 'settings',
+        entityType: 'currencyMode',
+        title: `تغییر واحد پول سیستم به «${modeSummary}»`,
+        details: result.changed
+          ? 'تمامی مبالغ و اسناد موجود با موفقیت به واحد جدید تبدیل شدند.'
+          : 'تنظیم حالت واحد پول بروزرسانی شد.',
+      });
 
       if (targetAccountingUnit === 'rial' && targetPosUnit === 'toman') {
         showBanner(
@@ -700,6 +721,14 @@ export default function SettingsScreen() {
         type: 'success',
         message: `✅ فایل پشتیبان رسمی PostgreSQL (${fileName}) شامل ۱۰۰٪ جداول، کاربران، انبار، فرمولاسیون و حسابداری آماده و دانلود شد${tauriSavedNote}.`
       });
+      recordUserActivity({
+        action: 'export',
+        module: 'settings',
+        entityType: 'backup',
+        referenceNumber: fileName,
+        title: 'دریافت فایل بکاپ کامل PostgreSQL (.sql)',
+        details: `نام فایل: ${fileName}${tauriSavedNote}`,
+      });
       refreshDbEngineStatus();
     } catch (err: any) {
       setRestoreFeedback({
@@ -729,6 +758,14 @@ export default function SettingsScreen() {
       if (looksLikeJson) {
         // Legacy JSON backup: automatically convert and commit atomically into PostgreSQL
         const stats = await importDB(rawText);
+        recordUserActivity({
+          action: 'restore',
+          module: 'settings',
+          entityType: 'backup',
+          referenceNumber: file.name,
+          title: 'بازیابی پایگاه داده از فایل بکاپ JSON',
+          details: `فایل: ${file.name} | ${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول`,
+        });
         setRestoreFeedback({
           type: 'success',
           message: `✅ فایل بکاپ قدیمی JSON با موفقیت به PostgreSQL تبدیل و بازیابی شد! (${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول روی سرور ثبت گردید. در حال بارگذاری مجدد...)`
@@ -736,6 +773,14 @@ export default function SettingsScreen() {
       } else {
         // Official PostgreSQL .sql backup restore
         const stats = await importSqlBackup(rawText);
+        recordUserActivity({
+          action: 'restore',
+          module: 'settings',
+          entityType: 'backup',
+          referenceNumber: file.name,
+          title: 'بازیابی پایگاه داده از فایل PostgreSQL (.sql)',
+          details: `فایل: ${file.name} | ${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول`,
+        });
         setRestoreFeedback({
           type: 'success',
           message: `✅ بازیابی کامل دیتابیس PostgreSQL (.sql) با موفقیت انجام شد! (${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول شامل کاربران، منو، انبار، فاکتورها و حسابداری بازگردانی گردید. در حال بارگذاری مجدد...)`
@@ -835,7 +880,7 @@ export default function SettingsScreen() {
               </button>
             </div>
 
-            {activeTab !== 'receipt' && (
+            {activeTab !== 'receipt' && activeTab !== 'activity' && (
               <button
                 type="button"
                 onClick={handleSave}
@@ -972,6 +1017,21 @@ export default function SettingsScreen() {
             )}
           </button>
 
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('activity')}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs whitespace-nowrap transition-all duration-150 cursor-pointer shrink-0 ${
+                activeTab === 'activity'
+                  ? 'bg-white text-neutral-950 font-bold shadow-2xs'
+                  : 'text-neutral-600 hover:text-neutral-950 hover:bg-white/50 font-medium'
+              }`}
+            >
+              <Activity size={15} className={activeTab === 'activity' ? 'text-indigo-600' : 'text-indigo-500'} />
+              <span>گزارش عملکرد کاربران</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setActiveTab('all')}
@@ -985,6 +1045,11 @@ export default function SettingsScreen() {
             <span>همه بخش‌ها</span>
           </button>
         </div>
+
+        {/* Dedicated User Activity & Audit Report Tab (Admin Only) */}
+        {activeTab === 'activity' && isAdmin && (
+          <UserActivityLogTab />
+        )}
 
         {/* 1. Dedicated Receipt Designer Tab */}
         {activeTab === 'receipt' && (
