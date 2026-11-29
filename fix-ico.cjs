@@ -2,161 +2,169 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-// Web logo generator to ensure 100% pixel-perfect match across Web and Tauri Desktop
-function makePng(width, height, isMaskable) {
-  const scale = (width / 512) * (isMaskable ? 0.75 : 0.90);
+// Exact pixel-perfect Web Logo rasterizer matching src/App.tsx (3x3 supersampled anti-aliasing)
+// Gradient: #007AFF (bottom-left) -> #30B0C7 (top-right)
+// Inner dashed white ring (r=32), crisp stylized 'A', rounded crossbar, top center dot
+function renderWebLogoPng(width, height, isMaskable = false) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
   const cx = width / 2;
   const cy = height / 2;
-  const bgRadius = isMaskable ? 0 : 90 * (width / 512);
+  const halfBox = isMaskable ? width * 0.5 : width * 0.475;
+  const cornerR = isMaskable ? 0 : width * 0.235;
+  const contentMargin = isMaskable ? width * 0.14 : width * 0.04;
+  const contentSize = width - contentMargin * 2;
+  const ss = 3; // 3x3 supersampling per pixel
 
-  const raw = Buffer.alloc((width * 4 + 1) * height);
+  function samplePixel(px, py) {
+    // Rounded squircle SDF
+    let inBg = true;
+    let bgAlpha = 1;
+    if (!isMaskable) {
+      const qx = Math.abs(px - cx) - (halfBox - cornerR);
+      const qy = Math.abs(py - cy) - (halfBox - cornerR);
+      const dist = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - cornerR;
+      if (dist > 0.7) return [0, 0, 0, 0];
+      if (dist > -0.7) {
+        bgAlpha = Math.max(0, Math.min(1, 0.7 - dist));
+      }
+      inBg = bgAlpha > 0;
+    }
+    if (!inBg) return [0, 0, 0, 0];
+
+    // Linear gradient from bottom-left (#007AFF) to top-right (#30B0C7)
+    const u = Math.max(0, Math.min(1, px / width));
+    const v = Math.max(0, Math.min(1, py / height));
+    const grad = Math.max(0, Math.min(1, (u + (1 - v)) * 0.5));
+    let r = 0 * (1 - grad) + 48 * grad;
+    let g = 122 * (1 - grad) + 176 * grad;
+    let b = 255 * (1 - grad) + 199 * grad;
+
+    // SVG viewBox 0..100 mapped inside content area
+    const sx = ((px - contentMargin) / contentSize) * 100;
+    const sy = ((py - contentMargin) / contentSize) * 100;
+
+    // 1. Subtle dashed circle: cx=50, cy=50, r=32, strokeWidth=2.5, opacity=0.22, dash="6 4"
+    const dxC = sx - 50;
+    const dyC = sy - 50;
+    const distC = Math.hypot(dxC, dyC);
+    if (Math.abs(distC - 32) <= 1.25) {
+      let angle = Math.atan2(dyC, dxC);
+      if (angle < 0) angle += Math.PI * 2;
+      const arcLen = angle * 32;
+      if (arcLen % 10 < 6) {
+        const aRing = 0.22;
+        r = r * (1 - aRing) + 255 * aRing;
+        g = g * (1 - aRing) + 255 * aRing;
+        b = b * (1 - aRing) + 255 * aRing;
+      }
+    }
+
+    // 2. Crisp stylized 'A': M50 28 L68 68 H58 L50 48 L42 68 H32 L50 28 Z
+    let isWhite = false;
+    if (sy >= 28 && sy <= 68) {
+      const outerHW = (18 * (sy - 28)) / 40;
+      const absDx = Math.abs(sx - 50);
+      if (absDx <= outerHW) {
+        if (sy < 48) {
+          isWhite = true;
+        } else {
+          const innerHW = (8 * (sy - 48)) / 20;
+          if (absDx >= innerHW) {
+            isWhite = true;
+          }
+        }
+      }
+    }
+
+    // 3. Crossbar: M45 58 H55, strokeWidth=3.5, round caps
+    const clampedX = Math.max(45, Math.min(55, sx));
+    if (Math.hypot(sx - clampedX, sy - 58) <= 1.75) {
+      isWhite = true;
+    }
+
+    // 4. Apex dot: cx=50, cy=42, r=3
+    if (Math.hypot(sx - 50, sy - 42) <= 3.0) {
+      isWhite = true;
+    }
+
+    if (isWhite) {
+      r = 255;
+      g = 255;
+      b = 255;
+    }
+
+    return [r, g, b, bgAlpha * 255];
+  }
 
   for (let y = 0; y < height; y++) {
     const rowOffset = y * (width * 4 + 1);
-    raw[rowOffset] = 0; // Filter byte 0 (None)
-
+    raw[rowOffset] = 0;
     for (let x = 0; x < width; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+      for (let sy = 0; sy < ss; sy++) {
+        for (let sx = 0; sx < ss; sx++) {
+          const [sr, sg, sb, sa] = samplePixel(x + (sx + 0.5) / ss, y + (sy + 0.5) / ss);
+          accR += sr * sa;
+          accG += sg * sa;
+          accB += sb * sa;
+          accA += sa;
+        }
+      }
       const pxOffset = rowOffset + 1 + x * 4;
-      const dx = Math.abs(x - cx);
-      const dy = Math.abs(y - cy);
-
-      let inBg = true;
-      if (!isMaskable) {
-        const hw = (width * 0.96) / 2;
-        const hh = (height * 0.96) / 2;
-        const r = bgRadius;
-        if (dx > hw - r && dy > hh - r) {
-          const d = Math.hypot(dx - (hw - r), dy - (hh - r));
-          if (d > r) inBg = false;
-        } else if (dx > hw || dy > hh) {
-          inBg = false;
-        }
+      const samples = ss * ss;
+      if (accA > 0) {
+        raw[pxOffset] = Math.min(255, Math.round(accR / accA));
+        raw[pxOffset + 1] = Math.min(255, Math.round(accG / accA));
+        raw[pxOffset + 2] = Math.min(255, Math.round(accB / accA));
+        raw[pxOffset + 3] = Math.min(255, Math.round(accA / samples));
       }
-
-      if (!inBg) {
-        continue; // RGBA transparent
-      }
-
-      // Background gradient: Modern Blue (#1E3A8A to #2563EB)
-      const t = y / height;
-      const rBg = Math.round(30 * (1 - t) + 37 * t);
-      const gBg = Math.round(58 * (1 - t) + 99 * t);
-      const bBg = Math.round(138 * (1 - t) + 235 * t);
-
-      // Radial top glow
-      const glow = Math.max(0, 1 - Math.hypot(x - cx, y - height * 0.3) / (width * 0.7));
-      let r = Math.min(255, Math.round(rBg + 40 * glow));
-      let g = Math.min(255, Math.round(gBg + 60 * glow));
-      let b = Math.min(255, Math.round(bBg + 20 * glow));
-
-      // Stylized 'A' / Gateway
-      const nx = (x - cx) / scale;
-      const ny = (y - cy) / scale;
-      let inSymbol = false;
-      let isAccent = false;
-
-      if (ny >= -120 && ny <= 110) {
-        const prog = (ny + 120) / 230;
-        const halfW = prog * 95;
-        const innerHalfW = prog * 55;
-        if (Math.abs(nx) <= halfW) {
-          if (Math.abs(nx) >= innerHalfW || ny > 90) {
-            inSymbol = true;
-          }
-          if (ny >= -10 && ny <= 25 && Math.abs(nx) <= halfW) {
-            inSymbol = true;
-            if (ny >= -5 && ny <= 20) isAccent = true;
-          }
-        }
-      }
-
-      const distCore = Math.hypot(nx, ny - 55);
-      if (distCore <= 24) {
-        inSymbol = true;
-        isAccent = true;
-      }
-
-      if (inSymbol) {
-        if (isAccent) {
-          r = 56; g = 189; b = 248; // Cyan (#38BDF8)
-        } else {
-          r = 255; g = 255; b = 255; // White
-        }
-      }
-
-      raw[pxOffset] = r;
-      raw[pxOffset + 1] = g;
-      raw[pxOffset + 2] = b;
-      raw[pxOffset + 3] = 255;
     }
   }
 
-  // PNG Construction
-  const sig = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-  
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   const ihdrData = Buffer.alloc(13);
   ihdrData.writeUInt32BE(width, 0);
   ihdrData.writeUInt32BE(height, 4);
   ihdrData[8] = 8;
   ihdrData[9] = 6;
-  ihdrData[10] = 0;
-  ihdrData[11] = 0;
-  ihdrData[12] = 0;
 
-  const ihdrChunk = Buffer.concat([Buffer.from('IHDR'), ihdrData]);
-  const ihdrCrc = zlib.crc32(ihdrChunk);
-  const ihdrLenBuf = Buffer.alloc(4);
-  ihdrLenBuf.writeUInt32BE(13, 0);
-  const ihdrCrcBuf = Buffer.alloc(4);
-  ihdrCrcBuf.writeUInt32BE(ihdrCrc, 0);
+  const makeChunk = (type, dataBuf) => {
+    const chunk = Buffer.concat([Buffer.from(type), dataBuf]);
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(dataBuf.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(zlib.crc32(chunk), 0);
+    return Buffer.concat([lenBuf, chunk, crcBuf]);
+  };
 
   const compressed = zlib.deflateSync(raw, { level: 9 });
-  const idatChunk = Buffer.concat([Buffer.from('IDAT'), compressed]);
-  const idatCrc = zlib.crc32(idatChunk);
-  const idatLenBuf = Buffer.alloc(4);
-  idatLenBuf.writeUInt32BE(compressed.length, 0);
-  const idatCrcBuf = Buffer.alloc(4);
-  idatCrcBuf.writeUInt32BE(idatCrc, 0);
-
-  const iendChunk = Buffer.from('IEND');
-  const iendCrc = zlib.crc32(iendChunk);
-  const iendLenBuf = Buffer.alloc(4);
-  iendLenBuf.writeUInt32BE(0, 0);
-  const iendCrcBuf = Buffer.alloc(4);
-  iendCrcBuf.writeUInt32BE(iendCrc, 0);
-
   return Buffer.concat([
     sig,
-    ihdrLenBuf, ihdrChunk, ihdrCrcBuf,
-    idatLenBuf, idatChunk, idatCrcBuf,
-    iendLenBuf, iendChunk, iendCrcBuf
+    makeChunk('IHDR', ihdrData),
+    makeChunk('IDAT', compressed),
+    makeChunk('IEND', Buffer.alloc(0))
   ]);
 }
 
-// Generate multi-frame Windows ICO file containing high-res 256x256, 128x128, 48x48, 32x32, and 16x16 PNG frames
-// plus standard 32x32 DIB frame for 100% compatibility with Windows Explorer, Taskbar, and RC.EXE compiler
 function buildWebMatchedIco() {
-  const png256 = makePng(256, 256, false);
-  const png128 = makePng(128, 128, false);
-  const png48 = makePng(48, 48, false);
-  const png32 = makePng(32, 32, false);
-  const png16 = makePng(16, 16, false);
-
-  const frames = [
-    { width: 256, height: 256, buf: png256 },
-    { width: 128, height: 128, buf: png128 },
-    { width: 48, height: 48, buf: png48 },
-    { width: 32, height: 32, buf: png32 },
-    { width: 16, height: 16, buf: png16 },
-  ];
+  // Include full multi-resolution frames starting with 256x256 (required by electron-builder & Windows Explorer)
+  const sizes = [256, 128, 64, 48, 32, 16];
+  const frames = sizes.map((sz) => ({
+    width: sz,
+    height: sz,
+    buf: renderWebLogoPng(sz, sz, false)
+  }));
 
   const count = frames.length;
   const header = Buffer.alloc(6);
-  header.writeUInt16LE(0, 0); // reserved
-  header.writeUInt16LE(1, 2); // type 1 = ICO
-  header.writeUInt16LE(count, 4); // count of images
+  header.writeUInt16LE(0, 0);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(count, 4);
 
-  let offset = 6 + (16 * count);
+  let offset = 6 + 16 * count;
   const dirEntries = [];
   const imageBuffers = [];
 
@@ -164,12 +172,12 @@ function buildWebMatchedIco() {
     const entry = Buffer.alloc(16);
     entry.writeUInt8(frame.width >= 256 ? 0 : frame.width, 0);
     entry.writeUInt8(frame.height >= 256 ? 0 : frame.height, 1);
-    entry.writeUInt8(0, 2); // color count
-    entry.writeUInt8(0, 3); // reserved
-    entry.writeUInt16LE(1, 4); // planes
-    entry.writeUInt16LE(32, 6); // bpp
-    entry.writeUInt32LE(frame.buf.length, 8); // size
-    entry.writeUInt32LE(offset, 12); // offset
+    entry.writeUInt8(0, 2);
+    entry.writeUInt8(0, 3);
+    entry.writeUInt16LE(1, 4);
+    entry.writeUInt16LE(32, 6);
+    entry.writeUInt32LE(frame.buf.length, 8);
+    entry.writeUInt32LE(offset, 12);
 
     dirEntries.push(entry);
     imageBuffers.push(frame.buf);
@@ -179,18 +187,53 @@ function buildWebMatchedIco() {
   return Buffer.concat([header, ...dirEntries, ...imageBuffers]);
 }
 
-const icoBuffer = buildWebMatchedIco();
+function syncAllBrandIcons() {
+  const icoBuffer = buildWebMatchedIco();
+  const png512 = renderWebLogoPng(512, 512, false);
+  const png256 = renderWebLogoPng(256, 256, false);
+  const png192 = renderWebLogoPng(192, 192, false);
+  const png180 = renderWebLogoPng(180, 180, false);
+  const png128 = renderWebLogoPng(128, 128, false);
+  const png32 = renderWebLogoPng(32, 32, false);
+  const pngMaskable512 = renderWebLogoPng(512, 512, true);
 
-// Write to all Tauri and Web destinations
-const targets = [
-  path.join(__dirname, 'src-tauri', 'icons', 'icon.ico'),
-  path.join(__dirname, 'public', 'favicon.ico'),
-  path.join(__dirname, 'public', 'arka_logo.ico'),
-  path.join(__dirname, 'src', 'assets', 'images', 'arka_logo.ico'),
-];
+  const icoTargets = [
+    path.join(__dirname, 'electron', 'resources', 'icon.ico'),
+    path.join(__dirname, 'src-tauri', 'icons', 'icon.ico'),
+    path.join(__dirname, 'public', 'favicon.ico'),
+    path.join(__dirname, 'public', 'arka_logo.ico'),
+    path.join(__dirname, 'src', 'assets', 'images', 'arka_logo.ico')
+  ];
 
-for (const dest of targets) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.writeFileSync(dest, icoBuffer);
-  console.log(`[ICON SYNC] Successfully updated ${dest} with exact Web brand logo.`);
+  for (const dest of icoTargets) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, icoBuffer);
+  }
+
+  const pngTargets = [
+    [path.join(__dirname, 'electron', 'resources', 'icon.png'), png512],
+    [path.join(__dirname, 'src-tauri', 'icons', 'icon.png'), png512],
+    [path.join(__dirname, 'src-tauri', 'icons', '128x128@2x.png'), png256],
+    [path.join(__dirname, 'src-tauri', 'icons', '128x128.png'), png128],
+    [path.join(__dirname, 'src-tauri', 'icons', '32x32.png'), png32],
+    [path.join(__dirname, 'public', 'pwa-512x512.png'), png512],
+    [path.join(__dirname, 'public', 'pwa-maskable-512x512.png'), pngMaskable512],
+    [path.join(__dirname, 'public', 'pwa-192x192.png'), png192],
+    [path.join(__dirname, 'public', 'apple-touch-icon.png'), png180],
+    [path.join(__dirname, 'public', 'arka_logo.png'), png512],
+    [path.join(__dirname, 'src', 'assets', 'images', 'arka_logo.png'), png512]
+  ];
+
+  for (const [dest, buf] of pngTargets) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, buf);
+  }
+
+  console.log('[ICON SYNC] All Web, PWA, Electron (>=256x256), and Tauri icons synced with exact Web brand logo.');
 }
+
+if (require.main === module) {
+  syncAllBrandIcons();
+}
+
+module.exports = { renderWebLogoPng, buildWebMatchedIco, syncAllBrandIcons };

@@ -7,7 +7,8 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Store, UtensilsCrossed, BarChart3, Settings, Users, Calculator, 
   ShieldCheck, LogOut, UserCheck, ChevronDown, Menu as MenuIcon, X,
-  QrCode, Tablet, Smartphone, MessageSquare, Bell, BellRing, Server, CheckCircle2
+  QrCode, Tablet, Smartphone, MessageSquare, Bell, BellRing, Server, CheckCircle2,
+  Calendar, Lock
 } from 'lucide-react';
 import POSScreen from './components/POS/POSScreen';
 import MenuManagerScreen from './components/MenuManager/MenuManagerScreen';
@@ -30,6 +31,7 @@ import PWAInstallButton from './components/Common/PWAInstallButton';
 import { ServerLicenseModal } from './components/Common/ServerLicenseModal';
 import { TauriModeModal } from './components/Common/TauriModeModal';
 import { AuthProvider, useAuth, TabType, ROLE_LABELS } from './context/AuthContext';
+import { FiscalYearProvider, useFiscalYear } from './context/FiscalYearContext';
 import { db, NetworkOrder, ensureDefaultInventoryData, ensureDefaultTables, ensureDefaultBankingData, ensureDefaultChartOfAccounts, ensureDefaultRawMaterialCategories, cleanupOrphanedMenuItemsAndRecipes } from './lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { useAutoBotBackup } from './hooks/useAutoBotBackup';
@@ -49,6 +51,7 @@ import { startServerDbSync, triggerServerDbSync, getAppExecutionMode, bootstrapT
 
 function MainApp() {
   const { currentUser, isLoading, logout, hasPermission } = useAuth();
+  const { fiscalYears, activeFiscalYear, isClosedYear, setActiveFiscalYearById } = useFiscalYear();
   useAutoBotBackup(); // Background automated hourly database backup to Telegram & Bale bots
 
   const [activeTab, setActiveTab] = useState<TabType>('pos');
@@ -577,6 +580,38 @@ function MainApp() {
         {/* Bottom: Current User Info & Quick Actions */}
         <div className="w-full px-1.5 flex flex-col items-center pt-2 border-t border-black/[0.04] gap-1 shrink-0">
           
+          {/* Global Fiscal Year Switcher (Desktop Sidebar) */}
+          {fiscalYears.length > 0 && (
+            <div
+              className={`w-full rounded-lg border px-1 py-1 mb-0.5 flex flex-col gap-0.5 ${
+                isClosedYear
+                  ? 'bg-amber-50/90 border-amber-300 text-amber-900'
+                  : 'bg-slate-50/90 border-slate-200 text-slate-800'
+              }`}
+              title={activeFiscalYear ? `${activeFiscalYear.title}${isClosedYear ? ' (بسته‌شده)' : ' (باز)'}` : 'انتخاب سال مالی'}
+            >
+              <div className="flex items-center justify-center gap-1 text-[8px] font-bold text-slate-500">
+                {isClosedYear ? <Lock size={9} className="text-amber-600" /> : <Calendar size={9} className="text-indigo-600" />}
+                <span>سال مالی</span>
+              </div>
+              <select
+                value={activeFiscalYear?.id || ''}
+                onChange={(e) => {
+                  const id = Number(e.target.value);
+                  if (id) setActiveFiscalYearById(id).catch(() => {});
+                }}
+                aria-label="انتخاب سال مالی"
+                className="w-full bg-transparent text-center text-[10px] font-black outline-none cursor-pointer tabular-nums"
+              >
+                {fiscalYears.map((fy) => (
+                  <option key={fy.id} value={fy.id}>
+                    {fy.code}{fy.status === 'closed' ? ' (بسته)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Execution Mode Selector (Server / Client) */}
           <button
             onClick={() => setIsTauriModeModalOpen(true)}
@@ -652,15 +687,36 @@ function MainApp() {
 
       {/* Mobile Top Header - Apple Glass */}
       <header className="flex md:hidden bg-white/90 backdrop-blur-xl border-b border-black/[0.06] min-h-[54px] pt-[env(safe-area-inset-top,0px)] py-1 px-3 items-center justify-between shadow-2xs z-30 shrink-0">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-            className="p-2 text-neutral-700 hover:bg-black/[0.04] active:scale-95 rounded-xl cursor-pointer transition-all"
+            className="p-2 text-neutral-700 hover:bg-black/[0.04] active:scale-95 rounded-xl cursor-pointer transition-all shrink-0"
             aria-label="منو"
           >
             {isMobileMenuOpen ? <X size={20} /> : <MenuIcon size={20} />}
           </button>
-          <span className="font-bold text-xs sm:text-sm text-neutral-900 truncate max-w-[110px]">آرکا پوز</span>
+          <span className="font-bold text-xs sm:text-sm text-neutral-900 truncate max-w-[85px]">آرکا پوز</span>
+          {fiscalYears.length > 0 && activeFiscalYear && (
+            <select
+              value={activeFiscalYear.id || ''}
+              onChange={(e) => {
+                const id = Number(e.target.value);
+                if (id) setActiveFiscalYearById(id).catch(() => {});
+              }}
+              aria-label="سال مالی فعال"
+              className={`px-1.5 py-1 rounded-lg text-[10px] font-black border outline-none tabular-nums cursor-pointer ${
+                isClosedYear
+                  ? 'bg-amber-50 border-amber-300 text-amber-800'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+              }`}
+            >
+              {fiscalYears.map((fy) => (
+                <option key={fy.id} value={fy.id}>
+                  {fy.code}{fy.status === 'closed' ? '🔒' : ''}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -806,6 +862,29 @@ function MainApp() {
             </div>
 
             <div className="pt-4 border-t border-black/[0.06] space-y-2">
+              {fiscalYears.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                    {isClosedYear ? <Lock size={13} className="text-amber-600" /> : <Calendar size={13} className="text-indigo-600" />}
+                    سال مالی:
+                  </span>
+                  <select
+                    value={activeFiscalYear?.id || ''}
+                    onChange={(e) => {
+                      const id = Number(e.target.value);
+                      if (id) setActiveFiscalYearById(id).catch(() => {});
+                    }}
+                    className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-black text-slate-900 tabular-nums"
+                  >
+                    {fiscalYears.map((fy) => (
+                      <option key={fy.id} value={fy.id}>
+                        {fy.title}{fy.status === 'closed' ? ' (بسته)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <PWAInstallButton className="w-full py-2.5 text-xs justify-center" />
 
               <button
@@ -836,6 +915,28 @@ function MainApp() {
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 max-w-full min-h-0 flex flex-col overflow-hidden bg-transparent relative">
+        {isClosedYear && activeFiscalYear && (
+          <div className="bg-amber-50 border-b border-amber-200 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs text-amber-900 shrink-0 z-20" dir="rtl">
+            <div className="flex items-center gap-1.5 font-bold">
+              <Lock size={13} className="text-amber-700 shrink-0" />
+              <span>
+                در حال مشاهده «{activeFiscalYear.title}» (بسته‌شده / قطعی) هستید — ثبت یا تغییر اسناد جدید در این دوره قفل است.
+              </span>
+            </div>
+            {fiscalYears.some(f => f.status === 'open') && (
+              <button
+                type="button"
+                onClick={() => {
+                  const openFy = [...fiscalYears].reverse().find(f => f.status === 'open');
+                  if (openFy?.id) setActiveFiscalYearById(openFy.id).catch(() => {});
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-black text-[11px] cursor-pointer transition-colors"
+              >
+                بازگشت به سال مالی باز
+              </button>
+            )}
+          </div>
+        )}
         {activeTab === 'pos' && hasPermission('pos') && (
           <POSScreen
             queuedNetworkOrder={queuedPosNetworkOrder}
@@ -1057,7 +1158,9 @@ export default function App() {
 
   return (
     <AuthProvider>
-      <MainApp />
+      <FiscalYearProvider>
+        <MainApp />
+      </FiscalYearProvider>
     </AuthProvider>
   );
 }

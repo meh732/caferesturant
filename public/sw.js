@@ -1,5 +1,5 @@
 // Arka POS Standalone Service Worker
-const CACHE_NAME = 'arka-pos-cache-v4';
+const CACHE_NAME = 'arka-pos-cache-v5';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../lib/db';
 import { 
@@ -7,8 +7,10 @@ import {
 } from 'date-fns-jalali';
 import { 
   BarChart3, TrendingUp, Receipt, DollarSign, Users, Boxes, 
-  Wallet, Building2, Calendar, Calculator
+  Wallet, Building2, Calendar, Calculator, Lock
 } from 'lucide-react';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { isDateInFiscalYear } from '../../lib/fiscalYearService';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -25,10 +27,11 @@ import ProductCostReport from './ProductCostReport';
 
 import { ReportErrorBoundary } from './ReportErrorBoundary';
 
-type DatePreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'custom';
+type DatePreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'fiscal_year' | 'custom';
 type ReportTab = 'inventory' | 'sales' | 'cashier' | 'profit' | 'cogs' | 'executive' | 'personnel';
 
 export default function ReportsScreen() {
+  const { fiscalYears, activeFiscalYear, isClosedYear } = useFiscalYear();
   const [reportTab, setReportTab] = useState<ReportTab>('inventory');
   const [preset, setPreset] = useState<DatePreset>('this_month');
   
@@ -36,6 +39,20 @@ export default function ReportsScreen() {
     new DateObject({ calendar: persian }).subtract(30, "days"),
     new DateObject({ calendar: persian })
   ]);
+
+  useEffect(() => {
+    if (!activeFiscalYear) return;
+    const nowInYear = isDateInFiscalYear(new Date(), activeFiscalYear);
+    if (isClosedYear || !nowInYear) {
+      setPreset('fiscal_year');
+    } else {
+      setPreset((prev) => (prev === 'fiscal_year' ? 'this_month' : prev));
+    }
+    setCustomRange([
+      new DateObject({ date: new Date(activeFiscalYear.startDate), calendar: persian, locale: persian_fa }),
+      new DateObject({ date: new Date(activeFiscalYear.endDate), calendar: persian, locale: persian_fa })
+    ]);
+  }, [activeFiscalYear?.id, isClosedYear]);
 
   // Dexie Live Queries
   const orders = useLiveQuery(() => db.orders.toArray()) || [];
@@ -75,6 +92,19 @@ export default function ReportsScreen() {
           endDate: endOfMonth(now),
           dateRangeText: 'این ماه'
         };
+      case 'fiscal_year':
+        if (activeFiscalYear) {
+          return {
+            startDate: startOfDay(new Date(activeFiscalYear.startDate)),
+            endDate: endOfDay(new Date(activeFiscalYear.endDate)),
+            dateRangeText: activeFiscalYear.title
+          };
+        }
+        return {
+          startDate: startOfMonth(now),
+          endDate: endOfMonth(now),
+          dateRangeText: 'این ماه'
+        };
       case 'custom':
         if (customRange.length === 2 && customRange[0] && customRange[1]) {
           return {
@@ -95,27 +125,30 @@ export default function ReportsScreen() {
           dateRangeText: 'این ماه'
         };
     }
-  }, [preset, customRange]);
+  }, [preset, customRange, activeFiscalYear]);
 
-  // Filtered dataset for active interval
+  // Filtered dataset for active interval & fiscal year
   const filteredOrders = useMemo(() => {
     return orders.filter(order => {
       if (order.status !== 'paid') return false;
+      if (activeFiscalYear && !isDateInFiscalYear(order.createdAt, activeFiscalYear, fiscalYears)) return false;
       return isWithinInterval(new Date(order.createdAt), { start: startDate, end: endDate });
     });
-  }, [orders, startDate, endDate]);
+  }, [orders, startDate, endDate, activeFiscalYear, fiscalYears]);
 
   const filteredExpenses = useMemo(() => {
     return expenses.filter(expense => {
+      if (activeFiscalYear && !isDateInFiscalYear(expense.date, activeFiscalYear, fiscalYears)) return false;
       return isWithinInterval(new Date(expense.date), { start: startDate, end: endDate });
     });
-  }, [expenses, startDate, endDate]);
+  }, [expenses, startDate, endDate, activeFiscalYear, fiscalYears]);
 
   const filteredSalaries = useMemo(() => {
     return salaryPayments.filter(payment => {
+      if (activeFiscalYear && !isDateInFiscalYear(payment.paymentDate, activeFiscalYear, fiscalYears)) return false;
       return isWithinInterval(new Date(payment.paymentDate), { start: startDate, end: endDate });
     });
-  }, [salaryPayments, startDate, endDate]);
+  }, [salaryPayments, startDate, endDate, activeFiscalYear, fiscalYears]);
 
   return (
     <div className="flex-1 overflow-y-auto p-4 sm:p-8 bg-[#F5F5F7] font-sans" dir="rtl">
@@ -128,9 +161,19 @@ export default function ReportsScreen() {
               <BarChart3 size={26} />
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl font-black text-neutral-900 tracking-tight">
-                سامانه گزارشات تخصصی و مدیریتی
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl sm:text-2xl font-black text-neutral-900 tracking-tight">
+                  سامانه گزارشات تخصصی و مدیریتی
+                </h1>
+                {activeFiscalYear && (
+                  <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 ${
+                    isClosedYear ? 'bg-amber-100 text-amber-800 border border-amber-200' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                  }`}>
+                    {isClosedYear ? <Lock size={11} /> : <Calendar size={11} />}
+                    <span>{activeFiscalYear.title}</span>
+                  </span>
+                )}
+              </div>
               <p className="text-xs sm:text-sm text-neutral-500 font-normal mt-0.5">
                 گزارشات دقیق انبارداری، مانده مثبت/منفی، فروش، صندوق، سود و زیان و خروجی اکسل و PDF
               </p>
@@ -139,8 +182,8 @@ export default function ReportsScreen() {
 
           {/* Date Selector Segmented Control */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center p-1 bg-black/[0.05] rounded-2xl border border-black/[0.04] text-xs font-semibold">
-              {(['today', 'yesterday', 'this_week', 'this_month', 'custom'] as DatePreset[]).map(p => (
+            <div className="flex flex-wrap items-center p-1 bg-black/[0.05] rounded-2xl border border-black/[0.04] text-xs font-semibold">
+              {(['today', 'yesterday', 'this_week', 'this_month', 'fiscal_year', 'custom'] as DatePreset[]).map(p => (
                 <button
                   key={p}
                   onClick={() => setPreset(p)}
@@ -153,7 +196,8 @@ export default function ReportsScreen() {
                   {p === 'today' ? 'امروز' :
                    p === 'yesterday' ? 'دیروز' :
                    p === 'this_week' ? 'این هفته' :
-                   p === 'this_month' ? 'این ماه' : 'بازه سفارشی'}
+                   p === 'this_month' ? 'این ماه' :
+                   p === 'fiscal_year' ? 'کل سال مالی' : 'بازه سفارشی'}
                 </button>
               ))}
             </div>

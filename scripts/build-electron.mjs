@@ -32,6 +32,9 @@ function buildServer() {
   console.log(' Building Arka POS Electron Windows SERVER Edition (+ PostgreSQL 16)');
   console.log('====================================================================');
 
+  // 0. Ensure high-res >=256x256 Web-matched icons exist for Electron & NSIS
+  run('node setup-pwa-assets.cjs --force && node fix-ico.cjs');
+
   // 1. Download & bundle portable Windows PostgreSQL 16 into src-tauri/resources/postgres/
   run('node scripts/prepare-win-postgres.mjs');
 
@@ -49,6 +52,9 @@ function buildClient() {
   console.log('\n====================================================================');
   console.log(' Building Arka POS Electron Windows CLIENT Edition (Lightweight)');
   console.log('====================================================================');
+
+  // 0. Ensure high-res >=256x256 Web-matched icons exist for Electron & NSIS
+  run('node setup-pwa-assets.cjs --force && node fix-ico.cjs');
 
   // 1. Write client edition marker & build frontend in client mode
   writeEdition('client');

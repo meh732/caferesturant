@@ -1,15 +1,32 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { db, AppSettings, resetDatabaseToRawCleanState, ensureDefaultInventoryData, ensureDefaultBankingData, ensureDefaultChartOfAccounts, convertSystemCurrencyUnit } from '../../lib/db';
-import { exportPostgreSqlDump, importSqlBackup, importDB, getCurrencyUnit, getPosCurrencyUnit } from '../../lib/utils';
+import {
+  exportCompressedSqlBackup,
+  exportFiscalYearCompressedBackup,
+  decodeBackupFileContent,
+  inspectSqlBackupScope,
+  importFiscalYearSqlBackup,
+  importSqlBackup,
+  importDB,
+  getCurrencyUnit,
+  getPosCurrencyUnit
+} from '../../lib/utils';
+import {
+  compactAndOptimizeLocalDatabase,
+  estimateLocalDbFootprint,
+  formatBytesFa,
+  LocalDbFootprint
+} from '../../lib/dbCompression';
 import { 
   Save, Download, Upload, Network, Wifi, Globe, HardDrive, Database, 
   Copy, Check, Server, Send, Bot, MessageSquare, Clock, RefreshCw, 
   CheckCircle2, AlertCircle, ShieldAlert, Sparkles, Smartphone, Printer, Building2, Sliders, Coins,
-  Key, ShieldCheck, Lock, Unlock, Cpu, Laptop, ExternalLink, Activity
+  Key, ShieldCheck, Lock, Unlock, Cpu, Laptop, ExternalLink, Activity, Calendar
 } from 'lucide-react';
 import ReceiptDesignerTab from './ReceiptDesignerTab';
 import UserActivityLogTab from './UserActivityLogTab';
 import { useAuth } from '../../context/AuthContext';
+import { useFiscalYear } from '../../context/FiscalYearContext';
 import { recordUserActivity } from '../../lib/activityLogger';
 import { AppleSwitch } from '../Common/AppleSwitch';
 import { useLiveQuery } from 'dexie-react-hooks';
@@ -54,6 +71,7 @@ import { APP_VERSION, APP_BUILD_DATE, APP_DEVELOPER } from '../../version';
 
 export default function SettingsScreen() {
   const { currentUser } = useAuth();
+  const { fiscalYears, activeFiscalYear, refreshFiscalYears } = useFiscalYear();
   const isAdmin = currentUser?.role === 'admin';
   const settings = useLiveQuery(() => db.settings.toCollection().first());
   
@@ -85,11 +103,26 @@ export default function SettingsScreen() {
   const [isRestoringBackup, setIsRestoringBackup] = useState(false);
   const [restoreFeedback, setRestoreFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [dbEngineStatus, setDbEngineStatus] = useState<DatabaseEngineStatus | null>(null);
+  const [localFootprint, setLocalFootprint] = useState<LocalDbFootprint | null>(null);
   const [isLoadingDbStatus, setIsLoadingDbStatus] = useState(false);
   const [isExportingSql, setIsExportingSql] = useState(false);
+  const [isCompactingDb, setIsCompactingDb] = useState(false);
   const [activeLivePort, setActiveLivePort] = useState<number | null>(null);
   const [isChangingPort, setIsChangingPort] = useState(false);
+  const [selectedBackupYearId, setSelectedBackupYearId] = useState<number | ''>('');
+  const [isExportingYearSql, setIsExportingYearSql] = useState(false);
+  const [isRestoringYearBackup, setIsRestoringYearBackup] = useState(false);
+  const [pendingYearRestore, setPendingYearRestore] = useState<{
+    sqlText: string;
+    fileName: string;
+    scopeTitle: string;
+    fiscalYearCode?: string;
+    startDate?: string;
+    endDate?: string;
+    totalRecords: number;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const yearFileInputRef = useRef<HTMLInputElement>(null);
   const hasLoadedInitialSettings = useRef<boolean>(false);
 
   const [localDbIndependent, setLocalDbIndependent] = useState<boolean>(() => {
@@ -168,8 +201,12 @@ export default function SettingsScreen() {
   const refreshDbEngineStatus = async () => {
     setIsLoadingDbStatus(true);
     try {
-      const st = await fetchDatabaseEngineStatus();
+      const [st, footprint] = await Promise.all([
+        fetchDatabaseEngineStatus().catch(() => null),
+        estimateLocalDbFootprint().catch(() => null)
+      ]);
       setDbEngineStatus(st);
+      if (footprint) setLocalFootprint(footprint);
     } catch {
       setDbEngineStatus(null);
     } finally {
@@ -678,13 +715,79 @@ export default function SettingsScreen() {
     }
   };
 
+  const handleCompactDatabase = async () => {
+    if (isCompactingDb) return;
+    setIsCompactingDb(true);
+    setRestoreFeedback(null);
+    try {
+      const localRes = await compactAndOptimizeLocalDatabase();
+      await pushLocalDbToServer().catch(() => {});
+      let serverRes: any = null;
+      try {
+        const res = await serverFetch('/api/db/compact', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' }
+        });
+        if (res.ok) {
+          serverRes = await res.json().catch(() => null);
+        }
+      } catch {}
+
+      await refreshDbEngineStatus();
+
+      const localSaved = Math.max(0, localRes.beforeBytes - localRes.afterBytes);
+      const serverSaved =
+        serverRes && typeof serverRes.beforeBytes === 'number' && typeof serverRes.afterBytes === 'number'
+          ? Math.max(0, serverRes.beforeBytes - serverRes.afterBytes)
+          : 0;
+
+      const summaryParts: string[] = [
+        `حجم دیتابیس محلی: ${formatBytesFa(localRes.afterBytes)}${localSaved > 0 ? ` (صرفه‌جویی ${formatBytesFa(localSaved)})` : ''}`,
+      ];
+      if (serverRes?.afterBytes !== undefined) {
+        summaryParts.push(
+          `حجم دیتابیس سرور: ${formatBytesFa(serverRes.afterBytes)}${serverSaved > 0 ? ` (آزادسازی ${formatBytesFa(serverSaved)})` : ''}`
+        );
+      }
+      if (localRes.compressedMediaCount > 0) {
+        summaryParts.push(`${localRes.compressedMediaCount.toLocaleString('fa-IR')} تصویر بهینه‌سازی شد`);
+      }
+      if ((localRes.prunedEphemeralCount || 0) + (serverRes?.purgedSnapshots || 0) > 0) {
+        const pruned = localRes.prunedEphemeralCount + (serverRes?.prunedEphemeral || 0);
+        const snaps = serverRes?.purgedSnapshots || 0;
+        if (pruned > 0) summaryParts.push(`${pruned.toLocaleString('fa-IR')} اعلان/لاگ موقت منقضی پاکسازی شد`);
+        if (snaps > 0) summaryParts.push(`${snaps.toLocaleString('fa-IR')} اسنپ‌شات اضافه سرور حذف شد`);
+      }
+
+      setRestoreFeedback({
+        type: 'success',
+        message: `✅ فشرده‌سازی و بهینه‌سازی کامل دیتابیس بدون حذف هیچ‌گونه فاکتور، سند حسابداری یا کالایی انجام شد. | ${summaryParts.join(' • ')}`
+      });
+
+      recordUserActivity({
+        action: 'update',
+        module: 'settings',
+        entityType: 'database',
+        title: 'فشرده‌سازی و بهینه‌سازی دیتابیس',
+        details: summaryParts.join(' | ')
+      });
+    } catch (err: any) {
+      setRestoreFeedback({
+        type: 'error',
+        message: `❌ خطا در فشرده‌سازی دیتابیس: ${err?.message || err}`
+      });
+    } finally {
+      setIsCompactingDb(false);
+    }
+  };
+
   const handleExportSql = async () => {
     setIsExportingSql(true);
     setRestoreFeedback(null);
     try {
       await pushLocalDbToServer().catch(() => {});
-      const sqlText = await exportPostgreSqlDump();
-      const fileName = `ArkaPos_PostgreSQL_Backup_${new Date().toISOString().split('T')[0]}.sql`;
+      const backup = await exportCompressedSqlBackup();
+      const { blob, fileName, base64, isGzip, rawBytes, compressedBytes, sqlText } = backup;
 
       let tauriSavedNote = '';
       // If running inside Windows Tauri or Electron desktop app, also save directly to Desktop & Documents
@@ -693,7 +796,8 @@ export default function SettingsScreen() {
           const { invoke } = await import('@tauri-apps/api/core');
           const savedPath = await invoke<string>('save_local_backup_file', {
             fileName,
-            content: sqlText
+            content: isGzip ? base64 : sqlText,
+            isBase64: isGzip
           });
           tauriSavedNote = ` و در مسیر سیستم (${savedPath}) ذخیره گردید`;
         } catch (e) {
@@ -701,7 +805,11 @@ export default function SettingsScreen() {
         }
       } else if (typeof window !== 'undefined' && (window as any).arkaElectron?.saveLocalBackupFile) {
         try {
-          const savedPath = await (window as any).arkaElectron.saveLocalBackupFile(fileName, sqlText);
+          const savedPath = await (window as any).arkaElectron.saveLocalBackupFile(
+            fileName,
+            isGzip ? base64 : sqlText,
+            isGzip
+          );
           if (savedPath) {
             tauriSavedNote = ` و در مسیر سیستم (${savedPath}) ذخیره گردید`;
           }
@@ -710,24 +818,29 @@ export default function SettingsScreen() {
         }
       }
 
-      const blob = new Blob([sqlText], { type: 'application/sql;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = fileName;
       a.click();
       URL.revokeObjectURL(url);
+
+      const ratioPct = rawBytes > 0 ? Math.max(0, Math.round((1 - compressedBytes / rawBytes) * 100)) : 0;
+      const sizeInfo = isGzip
+        ? `حجم فایل فشرده: ${formatBytesFa(compressedBytes)} (${ratioPct.toLocaleString('fa-IR')}٪ فشرده‌تر از حجم خام ${formatBytesFa(rawBytes)})`
+        : `حجم فایل: ${formatBytesFa(rawBytes)}`;
+
       setRestoreFeedback({
         type: 'success',
-        message: `✅ فایل پشتیبان رسمی PostgreSQL (${fileName}) شامل ۱۰۰٪ جداول، کاربران، انبار، فرمولاسیون و حسابداری آماده و دانلود شد${tauriSavedNote}.`
+        message: `✅ فایل پشتیبان فشرده PostgreSQL (${fileName}) شامل ۱۰۰٪ جداول، کاربران، انبار، فرمولاسیون و حسابداری آماده و دانلود شد (${sizeInfo})${tauriSavedNote}.`
       });
       recordUserActivity({
         action: 'export',
         module: 'settings',
         entityType: 'backup',
         referenceNumber: fileName,
-        title: 'دریافت فایل بکاپ کامل PostgreSQL (.sql)',
-        details: `نام فایل: ${fileName}${tauriSavedNote}`,
+        title: 'دریافت فایل بکاپ فشرده PostgreSQL',
+        details: `نام فایل: ${fileName} | ${sizeInfo}${tauriSavedNote}`,
       });
       refreshDbEngineStatus();
     } catch (err: any) {
@@ -748,12 +861,14 @@ export default function SettingsScreen() {
     setRestoreFeedback(null);
 
     try {
-      const rawText = await file.text();
+      const rawText = await decodeBackupFileContent(file);
       const trimmed = rawText.trim().replace(/^\uFEFF/, '');
       const lowerName = (file.name || '').toLowerCase();
       const looksLikeJson =
         (lowerName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) &&
-        !lowerName.endsWith('.sql');
+        !lowerName.endsWith('.sql') &&
+        !lowerName.endsWith('.sql.gz') &&
+        !lowerName.endsWith('.gz');
 
       if (looksLikeJson) {
         // Legacy JSON backup: automatically convert and commit atomically into PostgreSQL
@@ -771,19 +886,21 @@ export default function SettingsScreen() {
           message: `✅ فایل بکاپ قدیمی JSON با موفقیت به PostgreSQL تبدیل و بازیابی شد! (${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول روی سرور ثبت گردید. در حال بارگذاری مجدد...)`
         });
       } else {
-        // Official PostgreSQL .sql backup restore
+        // Official PostgreSQL .sql or .sql.gz backup restore (supports full OR per-year non-destructive scope)
         const stats = await importSqlBackup(rawText);
         recordUserActivity({
           action: 'restore',
           module: 'settings',
           entityType: 'backup',
           referenceNumber: file.name,
-          title: 'بازیابی پایگاه داده از فایل PostgreSQL (.sql)',
+          title: stats.scope === 'fiscal_year' ? 'بازیابی غیرتخریبی یک سال مالی از فایل PostgreSQL' : 'بازیابی پایگاه داده از فایل PostgreSQL',
           details: `فایل: ${file.name} | ${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول`,
         });
         setRestoreFeedback({
           type: 'success',
-          message: `✅ بازیابی کامل دیتابیس PostgreSQL (.sql) با موفقیت انجام شد! (${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول شامل کاربران، منو، انبار، فاکتورها و حسابداری بازگردانی گردید. در حال بارگذاری مجدد...)`
+          message: stats.scope === 'fiscal_year'
+            ? `✅ بکاپ سال مالی ${stats.fiscalYearCode || ''} (${stats.totalRecords.toLocaleString('fa-IR')} رکورد) بدون تغییر در سایر سال‌های مالی بازیابی شد. در حال بارگذاری مجدد...`
+            : `✅ بازیابی کامل دیتابیس PostgreSQL با موفقیت انجام شد! (${stats.totalRecords.toLocaleString('fa-IR')} رکورد در ${stats.restoredTables.toLocaleString('fa-IR')} جدول شامل کاربران، منو، انبار، فاکتورها و حسابداری بازگردانی گردید. در حال بارگذاری مجدد...)`
         });
       }
       setTimeout(() => {
@@ -798,6 +915,150 @@ export default function SettingsScreen() {
       setIsRestoringBackup(false);
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  useEffect(() => {
+    if (selectedBackupYearId === '' && fiscalYears.length > 0) {
+      const targetId = activeFiscalYear?.id ?? fiscalYears[0]?.id;
+      if (targetId !== undefined) setSelectedBackupYearId(targetId);
+    }
+  }, [fiscalYears, activeFiscalYear?.id, selectedBackupYearId]);
+
+  const handleExportYearSql = async () => {
+    const targetId = selectedBackupYearId || activeFiscalYear?.id || fiscalYears[0]?.id;
+    if (!targetId) {
+      setRestoreFeedback({ type: 'error', message: 'هیچ سال مالی فعالی برای تهیه بکاپ یافت نشد.' });
+      return;
+    }
+    setIsExportingYearSql(true);
+    setRestoreFeedback(null);
+    try {
+      await pushLocalDbToServer().catch(() => {});
+      const backup = await exportFiscalYearCompressedBackup(Number(targetId));
+      const { blob, fileName, base64, isGzip, rawBytes, compressedBytes, sqlText, fiscalYear, recordCount } = backup;
+
+      let tauriSavedNote = '';
+      if (isTauriEnvironment()) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const savedPath = await invoke<string>('save_local_backup_file', {
+            fileName,
+            content: isGzip ? base64 : sqlText,
+            isBase64: isGzip
+          });
+          tauriSavedNote = ` و در مسیر سیستم (${savedPath}) ذخیره گردید`;
+        } catch (e) {
+          console.warn('Tauri save_local_backup_file fallback:', e);
+        }
+      } else if (typeof window !== 'undefined' && (window as any).arkaElectron?.saveLocalBackupFile) {
+        try {
+          const savedPath = await (window as any).arkaElectron.saveLocalBackupFile(
+            fileName,
+            isGzip ? base64 : sqlText,
+            isGzip
+          );
+          if (savedPath) tauriSavedNote = ` و در مسیر سیستم (${savedPath}) ذخیره گردید`;
+        } catch (e) {
+          console.warn('Electron saveLocalBackupFile fallback:', e);
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      URL.revokeObjectURL(url);
+
+      const ratioPct = rawBytes > 0 ? Math.max(0, Math.round((1 - compressedBytes / rawBytes) * 100)) : 0;
+      const sizeInfo = isGzip
+        ? `حجم فشرده: ${formatBytesFa(compressedBytes)} (${ratioPct.toLocaleString('fa-IR')}٪ فشرده‌تر)`
+        : `حجم: ${formatBytesFa(rawBytes)}`;
+
+      setRestoreFeedback({
+        type: 'success',
+        message: `✅ بکاپ اختصاصی «${fiscalYear.title}» (${recordCount.toLocaleString('fa-IR')} رکورد - ${sizeInfo}) دانلود شد${tauriSavedNote}.`
+      });
+      recordUserActivity({
+        action: 'export',
+        module: 'settings',
+        entityType: 'backup',
+        referenceNumber: fileName,
+        title: `دریافت بکاپ اختصاصی ${fiscalYear.title}`,
+        details: `${recordCount.toLocaleString('fa-IR')} رکورد | ${sizeInfo}${tauriSavedNote}`,
+      });
+    } catch (err: any) {
+      setRestoreFeedback({
+        type: 'error',
+        message: `❌ خطا در تهیه بکاپ سال مالی: ${err?.message || err}`
+      });
+    } finally {
+      setIsExportingYearSql(false);
+    }
+  };
+
+  const handleYearFileChosen = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (yearFileInputRef.current) yearFileInputRef.current.value = '';
+    if (!file) return;
+    setRestoreFeedback(null);
+
+    try {
+      const sqlText = await decodeBackupFileContent(file);
+      const info = inspectSqlBackupScope(sqlText);
+      if (info.scope !== 'fiscal_year') {
+        setRestoreFeedback({
+          type: 'error',
+          message: 'فایل انتخابی یک بکاپ یکپارچه کل سیستم است. برای بازیابی بکاپ یکپارچه از دکمه «بازیابی از فایل» در بخش بکاپ کامل استفاده کنید.'
+        });
+        return;
+      }
+      setPendingYearRestore({
+        sqlText,
+        fileName: file.name,
+        scopeTitle: info.fiscalYearTitle || `سال مالی ${info.fiscalYearCode || ''}`,
+        fiscalYearCode: info.fiscalYearCode,
+        startDate: info.startDate,
+        endDate: info.endDate,
+        totalRecords: info.totalRecords
+      });
+    } catch (err: any) {
+      setRestoreFeedback({
+        type: 'error',
+        message: `❌ خطا در خواندن فایل بکاپ سال مالی: ${err?.message || err}`
+      });
+    }
+  };
+
+  const handleConfirmYearRestore = async () => {
+    if (!pendingYearRestore) return;
+    setIsRestoringYearBackup(true);
+    setRestoreFeedback(null);
+    try {
+      const stats = await importFiscalYearSqlBackup(pendingYearRestore.sqlText);
+      await refreshFiscalYears();
+      await refreshDbEngineStatus();
+      recordUserActivity({
+        action: 'restore',
+        module: 'settings',
+        entityType: 'backup',
+        referenceNumber: pendingYearRestore.fileName,
+        title: `بازیابی سال مالی ${pendingYearRestore.scopeTitle}`,
+        details: `${stats.totalRecords.toLocaleString('fa-IR')} رکورد با حفظ کامل سایر سال‌های مالی بازیابی شد.`,
+      });
+      setPendingYearRestore(null);
+      setRestoreFeedback({
+        type: 'success',
+        message: `✅ بازیابی سال مالی (${stats.fiscalYearCode || ''}) با ${stats.totalRecords.toLocaleString('fa-IR')} رکورد بدون تغییر در داده‌های سایر سال‌های مالی انجام شد.`
+      });
+    } catch (err: any) {
+      setRestoreFeedback({
+        type: 'error',
+        message: `❌ خطا در بازیابی بکاپ سال مالی: ${err?.message || err}`
+      });
+    } finally {
+      setIsRestoringYearBackup(false);
     }
   };
 
@@ -2378,7 +2639,7 @@ export default function SettingsScreen() {
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
           <h2 className="text-xl font-bold text-slate-800 mb-2">پشتیبان‌گیری و بازیابی کامل PostgreSQL (SQL Backup & Restore)</h2>
           <p className="text-slate-500 text-xs sm:text-sm mb-5 leading-relaxed">
-            تمامی بکاپ‌های سیستم (دستی، خودکار سرور و ربات‌های تلگرام و بله) به صورت انحصاری با فرمت رسمی و تراکنشی <strong>PostgreSQL (.sql)</strong> تهیه می‌شوند و شامل ۱۰۰٪ اطلاعات (کاربران، منوها، انبارها، موجودی، فرمولاسیون، فاکتورها، مشتریان، بانک و اسناد حسابداری) هستند. در بخش بازیابی، علاوه بر فایل‌های <code>.sql</code>، فایل‌های قدیمی <code>.json</code> نیز به صورت خودکار به PostgreSQL تبدیل و بازیابی می‌شوند.
+            تمامی بکاپ‌های سیستم (دستی، خودکار سرور و ربات‌های تلگرام و بله) به صورت انحصاری با فرمت رسمی و فشرده <strong>PostgreSQL (.sql.gz)</strong> تهیه می‌شوند تا با کمترین حجم (حدود ۹۰٪ فشرده‌تر)، شامل ۱۰۰٪ اطلاعات (کاربران، منوها، انبارها، موجودی، فرمولاسیون، فاکتورها، مشتریان، بانک و اسناد حسابداری) باشند. در بخش بازیابی، علاوه بر فایل‌های <code>.sql.gz</code> و <code>.sql</code>، فایل‌های قدیمی <code>.json</code> نیز به صورت خودکار به PostgreSQL تبدیل و بازیابی می‌شوند.
           </p>
 
           {restoreFeedback && (
@@ -2423,9 +2684,17 @@ export default function SettingsScreen() {
                 </div>
                 <p className="text-xs text-slate-600 mt-1">
                   {dbEngineStatus
-                    ? `تعداد کل رکوردها: ${(dbEngineStatus.totalRecords || 0).toLocaleString('fa-IR')} | نسخه دیتابیس: v${dbEngineStatus.version || 1}${dbEngineStatus.backupCount ? ` | اسنپ‌شات‌های ذخیره شده در دیتابیس: ${dbEngineStatus.backupCount.toLocaleString('fa-IR')}` : ''}`
+                    ? `تعداد کل رکوردها: ${(dbEngineStatus.totalRecords || 0).toLocaleString('fa-IR')} | نسخه دیتابیس: v${dbEngineStatus.version || 1}${dbEngineStatus.backupCount ? ` | اسنپ‌شات‌ها: ${dbEngineStatus.backupCount.toLocaleString('fa-IR')}` : ''}${typeof dbEngineStatus.dbSizeBytes === 'number' && dbEngineStatus.dbSizeBytes > 0 ? ` | حجم واقعی سرور: ${formatBytesFa(dbEngineStatus.dbSizeBytes)}` : ''}`
                     : 'در حال بررسی وضعیت موتور پایگاه داده سرور...'}
                 </p>
+                {localFootprint && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    حجم دیتابیس کلاینت (IndexedDB): <strong className="text-slate-700">{formatBytesFa(localFootprint.totalBytes)}</strong>
+                    {localFootprint.mediaBytes > 0 && (
+                      <span> (سهم تصاویر و فایل‌های منو/پیام‌ها: <strong className="text-slate-700">{formatBytesFa(localFootprint.mediaBytes)}</strong>)</span>
+                    )}
+                  </p>
+                )}
               </div>
             </div>
             <button
@@ -2439,23 +2708,33 @@ export default function SettingsScreen() {
             </button>
           </div>
 
-          <div className="flex flex-wrap gap-4">
+          <div className="flex flex-wrap gap-3">
             <button
               onClick={handleExportSql}
               disabled={isExportingSql || isRestoringBackup}
-              className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-6 py-3 rounded-lg font-medium transition-colors cursor-pointer"
+              className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-5 py-3 rounded-lg font-medium transition-colors cursor-pointer"
             >
               {isExportingSql ? <RefreshCw size={20} className="animate-spin" /> : <Download size={20} />}
-              {isExportingSql ? 'در حال تهیه دامپ PostgreSQL...' : 'دریافت بکاپ کامل PostgreSQL (.sql)'}
+              {isExportingSql ? 'در حال فشرده‌سازی و تهیه دامپ...' : 'دریافت بکاپ فشرده PostgreSQL (.sql.gz)'}
             </button>
 
             <button 
               onClick={() => fileInputRef.current?.click()}
               disabled={isRestoringBackup}
-              className="flex items-center gap-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white px-6 py-3 rounded-lg font-medium transition-colors cursor-pointer"
+              className="flex items-center gap-2 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white px-5 py-3 rounded-lg font-medium transition-colors cursor-pointer"
             >
               {isRestoringBackup ? <RefreshCw size={20} className="animate-spin" /> : <Upload size={20} />}
-              {isRestoringBackup ? 'در حال بازگردانی کامل در PostgreSQL...' : 'بازیابی از فایل (.sql بله/تلگرام یا تبدیل .json قدیمی)'}
+              {isRestoringBackup ? 'در حال بازگردانی کامل در PostgreSQL...' : 'بازیابی از فایل (.sql.gz / .sql بله/تلگرام یا .json)'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCompactDatabase}
+              disabled={isCompactingDb || isRestoringBackup}
+              className="flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-5 py-3 rounded-lg font-medium transition-colors cursor-pointer"
+            >
+              {isCompactingDb ? <RefreshCw size={20} className="animate-spin" /> : <Sparkles size={20} />}
+              {isCompactingDb ? 'در حال بهینه‌سازی و فشرده‌سازی...' : 'بهینه‌سازی و فشرده‌سازی دیتابیس (بدون حذف اسناد)'}
             </button>
 
             <button 
@@ -2470,7 +2749,7 @@ export default function SettingsScreen() {
                   window.location.href = window.location.pathname + '?raw_clean=1&t=' + Date.now();
                 }
               }}
-              className="flex items-center gap-2 bg-rose-600 hover:bg-rose-700 text-white px-6 py-3 rounded-lg font-medium transition-colors cursor-pointer disabled:opacity-50"
+              className="flex items-center gap-2 bg-rose-600 hover:bg-rose-700 text-white px-5 py-3 rounded-lg font-medium transition-colors cursor-pointer disabled:opacity-50"
             >
               <RefreshCw size={20} className={isResettingDb ? "animate-spin" : ""} />
               {isResettingDb ? 'در حال بازنشانی به حالت خام...' : 'بازنشانی داده‌ها به حالت خام اولیه'}
@@ -2484,7 +2763,7 @@ export default function SettingsScreen() {
                 await ensureDefaultChartOfAccounts(true);
                 window.location.reload();
               }}
-              className="flex items-center gap-2 bg-slate-700 hover:bg-slate-800 text-white px-6 py-3 rounded-lg font-medium transition-colors cursor-pointer"
+              className="flex items-center gap-2 bg-slate-700 hover:bg-slate-800 text-white px-5 py-3 rounded-lg font-medium transition-colors cursor-pointer"
             >
               <Database size={20} />
               بارگذاری داده‌های نمونه (دمو)
@@ -2492,11 +2771,115 @@ export default function SettingsScreen() {
 
             <input 
               type="file" 
-              accept=".sql,.json,application/sql,text/sql,text/plain,application/json" 
+              accept=".sql,.gz,.sql.gz,.json,application/sql,application/gzip,application/x-gzip,text/sql,text/plain,application/json" 
               className="hidden" 
               ref={fileInputRef}
               onChange={handleImport}
             />
+          </div>
+
+          {/* Per-Fiscal-Year Backup & Non-Destructive Restore Section */}
+          <div className="mt-6 pt-6 border-t border-slate-200 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                  <Calendar size={18} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">بکاپ‌گیری و بازیابی سال‌به‌سال (تفکیک‌شده بر اساس سال مالی)</h3>
+                  <p className="text-xs text-slate-500">
+                    دریافت فایل فشرده اختصاصی هر سال مالی به صورت جداگانه و بازیابی غیرتخریبی بدون حذف داده‌های سایر سال‌ها
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl border border-indigo-200/70 bg-indigo-50/40 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1">
+                <label className="text-xs font-bold text-slate-700 whitespace-nowrap">انتخاب سال مالی:</label>
+                <select
+                  value={selectedBackupYearId}
+                  onChange={(e) => setSelectedBackupYearId(e.target.value ? Number(e.target.value) : '')}
+                  className="min-h-[42px] px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 min-w-[200px]"
+                >
+                  {fiscalYears.map((fy) => (
+                    <option key={fy.id} value={fy.id}>
+                      {fy.title} ({fy.status === 'closed' ? 'بسته‌شده' : 'باز'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleExportYearSql}
+                  disabled={isExportingYearSql || isRestoringYearBackup || fiscalYears.length === 0}
+                  className="min-h-[42px] flex items-center gap-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                >
+                  {isExportingYearSql ? <RefreshCw size={16} className="animate-spin" /> : <Download size={16} />}
+                  <span>{isExportingYearSql ? 'در حال تهیه بکاپ سال مالی...' : 'دانلود بکاپ این سال مالی (.sql.gz)'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => yearFileInputRef.current?.click()}
+                  disabled={isRestoringYearBackup || isExportingYearSql}
+                  className="min-h-[42px] flex items-center gap-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <Upload size={16} />
+                  <span>آپلود و بازیابی بکاپ سال مالی</span>
+                </button>
+
+                <input
+                  ref={yearFileInputRef}
+                  type="file"
+                  accept=".sql,.gz,.sql.gz,application/sql,application/gzip,application/x-gzip,text/sql"
+                  className="hidden"
+                  onChange={handleYearFileChosen}
+                />
+              </div>
+            </div>
+
+            {pendingYearRestore && (
+              <div className="p-4 rounded-xl border border-amber-300 bg-amber-50 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-black text-amber-950">
+                      پیش‌نمایش بازیابی غیرتخریبی: {pendingYearRestore.scopeTitle}
+                    </h4>
+                    <p className="text-xs text-amber-800 mt-0.5 tabular-nums">
+                      فایل: {pendingYearRestore.fileName} • تعداد رکورد: {pendingYearRestore.totalRecords.toLocaleString('fa-IR')}
+                      {pendingYearRestore.startDate && pendingYearRestore.endDate
+                        ? ` • بازه: ${formatJalali(new Date(pendingYearRestore.startDate), 'yyyy/MM/dd')} تا ${formatJalali(new Date(pendingYearRestore.endDate), 'yyyy/MM/dd')}`
+                        : ''}
+                    </p>
+                    <p className="text-[11px] text-amber-900 mt-1">
+                      تنها رکوردهای همین سال مالی جایگزین می‌شوند و اطلاعات سایر سال‌های مالی دست‌نخورده باقی می‌مانند.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPendingYearRestore(null)}
+                      disabled={isRestoringYearBackup}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 text-xs font-bold cursor-pointer"
+                    >
+                      انصراف
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleConfirmYearRestore}
+                      disabled={isRestoringYearBackup}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {isRestoringYearBackup ? <RefreshCw size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                      <span>{isRestoringYearBackup ? 'در حال بازیابی...' : 'تایید و بازیابی همین سال'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
         )}

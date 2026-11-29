@@ -12,6 +12,7 @@ import {
   Building, User, Hash, DollarSign
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { compressImageFile } from '../../lib/dbCompression';
 
 interface ReceiptDesignerTabProps {
   settings: AppSettings | undefined;
@@ -211,23 +212,29 @@ export default function ReceiptDesignerTab({ settings, onSaved }: ReceiptDesigne
     }
   };
 
-  // Image upload handler
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Image upload handler (auto-compressed for minimal DB footprint)
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 2 * 1024 * 1024) {
-      alert('حجم تصویر لوگو نباید بیشتر از ۲ مگابایت باشد.');
+    if (file.size > 8 * 1024 * 1024) {
+      alert('حجم فایل ورودی لوگو نباید بیشتر از ۸ مگابایت باشد.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result as string;
-      updateConfig('logoUrl', result);
+    try {
+      const compressed = await compressImageFile(file, { maxSize: 280, quality: 0.78 });
+      updateConfig('logoUrl', compressed);
       updateConfig('showLogo', true);
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const result = event.target?.result as string;
+        updateConfig('logoUrl', result);
+        updateConfig('showLogo', true);
+      };
+      reader.readAsDataURL(file);
+    }
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 

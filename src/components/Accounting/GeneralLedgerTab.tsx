@@ -6,28 +6,37 @@ import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { format } from 'date-fns';
 import { 
   FileSpreadsheet, Printer, Search, Calendar, BookOpen, 
-  ArrowLeftRight, CheckCircle, Filter, Download, Building2
+  ArrowLeftRight, CheckCircle, Filter, Download, Building2, Lock
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { useFiscalYear } from '../../context/FiscalYearContext';
 
 export default function GeneralLedgerTab() {
   const accounts = useLiveQuery(() => db.chartOfAccounts.toArray(), []) || [];
   const settings = useLiveQuery(() => db.settings.toCollection().first());
+  const journalCount = useLiveQuery(() => db.journalEntries.count()) || 0;
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
 
   const [selectedAccountCode, setSelectedAccountCode] = useState<string>('1002');
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
+  const [includeClosingEntries, setIncludeClosingEntries] = useState<boolean>(false);
   const [ledgerData, setLedgerData] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(false);
+
+  useEffect(() => {
+    setFromDate('');
+    setToDate('');
+  }, [activeFiscalYear?.id]);
 
   // Print ref
   const printRef = useRef<HTMLDivElement>(null);
   const handlePrint = useReactToPrint({
     contentRef: printRef,
-    documentTitle: `دفتر_کل_${selectedAccountCode}`
+    documentTitle: `دفتر_کل_${selectedAccountCode}_${activeFiscalYear?.code || ''}`
   });
 
-  // Load ledger on account or date change
+  // Load ledger on account, date, or fiscal year change
   useEffect(() => {
     if (!selectedAccountCode) return;
     const fetchLedger = async () => {
@@ -36,7 +45,9 @@ export default function GeneralLedgerTab() {
         const data = await getGeneralLedger({
           accountCode: selectedAccountCode,
           fromDate: fromDate ? new Date(fromDate) : undefined,
-          toDate: toDate ? new Date(toDate) : undefined
+          toDate: toDate ? new Date(toDate) : undefined,
+          fiscalYearId: activeFiscalYear?.id,
+          includeClosingEntries
         });
         setLedgerData(data);
       } catch (err) {
@@ -46,7 +57,7 @@ export default function GeneralLedgerTab() {
       }
     };
     fetchLedger();
-  }, [selectedAccountCode, fromDate, toDate]);
+  }, [selectedAccountCode, fromDate, toDate, activeFiscalYear?.id, includeClosingEntries, journalCount]);
 
   // Excel Export
   const handleExportExcel = () => {
@@ -128,8 +139,17 @@ export default function GeneralLedgerTab() {
           </select>
         </div>
 
-        {/* Date Filter */}
-        <div className="flex items-center gap-2 text-xs">
+        {/* Date Filter + Closing entries toggle */}
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label className="flex items-center gap-2 font-bold text-slate-700 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includeClosingEntries}
+              onChange={e => setIncludeClosingEntries(e.target.checked)}
+              className="w-4 h-4 rounded accent-blue-600"
+            />
+            <span>نمایش اسناد اختتامیه</span>
+          </label>
           <span className="font-bold text-slate-600">از تاریخ:</span>
           <input
             type="date"
@@ -137,7 +157,7 @@ export default function GeneralLedgerTab() {
             onChange={e => setFromDate(e.target.value)}
             className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 font-mono text-xs outline-none"
           />
-          <span className="font-bold text-slate-600 mr-2">تا تاریخ:</span>
+          <span className="font-bold text-slate-600 mr-1">تا تاریخ:</span>
           <input
             type="date"
             value={toDate}
@@ -152,13 +172,21 @@ export default function GeneralLedgerTab() {
         {/* Printable Header */}
         <div className="p-6 border-b border-slate-100 bg-slate-50/50 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-xs font-bold px-2.5 py-0.5 rounded-md bg-blue-100 text-blue-800">
                 کد حساب: {selectedAccountCode}
               </span>
               <h3 className="font-black text-base text-slate-900">
                 {selectedAccount?.name || 'دفتر حساب'}
               </h3>
+              {activeFiscalYear && (
+                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                  isClosedYear ? 'bg-amber-100 text-amber-900' : 'bg-emerald-50 text-emerald-800'
+                }`}>
+                  {isClosedYear && <Lock size={11} />}
+                  <span>{activeFiscalYear.title}</span>
+                </span>
+              )}
             </div>
             <p className="text-xs text-slate-500 mt-1">
               ماهیت حساب: {selectedAccount?.nature === 'debtor' ? 'بدهکار' : selectedAccount?.nature === 'creditor' ? 'بستانکار' : 'دوگانه'}

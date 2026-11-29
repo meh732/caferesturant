@@ -1,14 +1,16 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { db, BankAccount, CashBox } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { 
   Building2, Wallet, Plus, ArrowLeftRight, CreditCard, 
   ArrowDownRight, ArrowUpRight, Edit2, Trash2, CheckCircle2,
-  Copy, Check, Sparkles, Wifi, FileText
+  Copy, Check, Sparkles, Wifi, FileText, Lock, AlertTriangle
 } from 'lucide-react';
 import { formatCurrency } from '../../lib/utils';
 import { getPosDriverLabel } from '../../lib/posTerminalService';
 import { useAuth } from '../../context/AuthContext';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { getTreasuryBalancesAsOfFiscalYear, assertActiveFiscalYearOpen } from '../../lib/fiscalYearService';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import BankAccountModal from './BankAccountModal';
 import CashBoxModal from './CashBoxModal';
@@ -21,9 +23,10 @@ interface BankingAndCashTabProps {
 
 export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndCashTabProps = {}) {
   const { can } = useAuth();
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
   const bankAccounts = useLiveQuery(() => db.bankAccounts.toArray()) || [];
   const cashBoxes = useLiveQuery(() => db.cashBoxes.toArray()) || [];
-  const chequeBooks = useLiveQuery(() => db.chequeBooks.toArray()) || [];
+  const txCount = useLiveQuery(() => db.financialTransactions.count()) || 0;
 
   // Modals state
   const [isBankModalOpen, setIsBankModalOpen] = useState(false);
@@ -42,6 +45,35 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
   const [manualAccountId, setManualAccountId] = useState<number | undefined>(undefined);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [periodSnapshot, setPeriodSnapshot] = useState<{
+    bankBalances: Map<number, number>;
+    cashBalances: Map<number, number>;
+    totalBankBalance: number;
+    totalCashBalance: number;
+    totalLiquidAssets: number;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!isClosedYear || !activeFiscalYear) {
+      setPeriodSnapshot(null);
+      return;
+    }
+    getTreasuryBalancesAsOfFiscalYear(activeFiscalYear)
+      .then(res => {
+        if (!active) return;
+        setPeriodSnapshot({
+          bankBalances: new Map(res.banks.map(b => [b.id!, b.periodBalance])),
+          cashBalances: new Map(res.cashBoxes.map(c => [c.id!, c.periodBalance])),
+          totalBankBalance: res.totalBankBalance,
+          totalCashBalance: res.totalCashBalance,
+          totalLiquidAssets: res.totalBankBalance + res.totalCashBalance
+        });
+      })
+      .catch(err => console.error('Failed to load period-end treasury balances:', err));
+    return () => { active = false; };
+  }, [isClosedYear, activeFiscalYear?.id, txCount, bankAccounts.length, cashBoxes.length]);
 
   const copyToClipboard = (text: string, id: string) => {
     navigator.clipboard.writeText(text);
@@ -49,31 +81,73 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
     setTimeout(() => setCopiedId(null), 2000);
   };
 
-  // Calculate totals
-  const totalBankBalance = bankAccounts
-    .filter(b => b.isActive)
-    .reduce((sum, b) => sum + (b.balance || 0), 0);
+  const getBankBalance = (b: BankAccount) => {
+    if (isClosedYear && periodSnapshot && b.id && periodSnapshot.bankBalances.has(b.id)) {
+      return periodSnapshot.bankBalances.get(b.id)!;
+    }
+    return b.balance || 0;
+  };
 
-  const totalCashBalance = cashBoxes
-    .filter(c => c.isActive)
-    .reduce((sum, c) => sum + (c.balance || 0), 0);
+  const getCashBalance = (c: CashBox) => {
+    if (isClosedYear && periodSnapshot && c.id && periodSnapshot.cashBalances.has(c.id)) {
+      return periodSnapshot.cashBalances.get(c.id)!;
+    }
+    return c.balance || 0;
+  };
+
+  // Calculate totals
+  const totalBankBalance = isClosedYear && periodSnapshot
+    ? periodSnapshot.totalBankBalance
+    : bankAccounts.filter(b => b.isActive).reduce((sum, b) => sum + (b.balance || 0), 0);
+
+  const totalCashBalance = isClosedYear && periodSnapshot
+    ? periodSnapshot.totalCashBalance
+    : cashBoxes.filter(c => c.isActive).reduce((sum, c) => sum + (c.balance || 0), 0);
 
   const totalLiquidAssets = totalBankBalance + totalCashBalance;
 
   const handleDeleteBank = async (id: number, bankName: string) => {
-    if (!confirm(`آیا از حذف حساب بانکی "${bankName}" اطمینان دارید؟`)) return;
-    await db.bankAccounts.delete(id);
-    triggerServerDbSync(100);
+    setActionError(null);
+    try {
+      await assertActiveFiscalYearOpen('حذف حساب بانکی');
+      if (!confirm(`آیا از حذف حساب بانکی "${bankName}" اطمینان دارید؟`)) return;
+      await db.bankAccounts.delete(id);
+      triggerServerDbSync(100);
+    } catch (err: any) {
+      setActionError(err?.message || 'خطا در حذف حساب بانکی');
+    }
   };
 
   const handleDeleteCash = async (id: number, cashName: string) => {
-    if (!confirm(`آیا از حذف صندوق "${cashName}" اطمینان دارید؟`)) return;
-    await db.cashBoxes.delete(id);
-    triggerServerDbSync(100);
+    setActionError(null);
+    try {
+      await assertActiveFiscalYearOpen('حذف صندوق نقدی');
+      if (!confirm(`آیا از حذف صندوق "${cashName}" اطمینان دارید؟`)) return;
+      await db.cashBoxes.delete(id);
+      triggerServerDbSync(100);
+    } catch (err: any) {
+      setActionError(err?.message || 'خطا در حذف صندوق نقدی');
+    }
   };
 
   return (
     <div className="space-y-6">
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2">
+          <AlertTriangle size={16} className="shrink-0 text-rose-600" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {isClosedYear && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold flex items-center gap-2">
+          <Lock size={16} className="shrink-0 text-amber-700" />
+          <span>
+            در حال مشاهده مانده حساب‌ها در پایان {activeFiscalYear?.title} هستید. ثبت واریز، برداشت، انتقال وجه یا ویرایش حساب‌ها در سال بسته غیرفعال است.
+          </span>
+        </div>
+      )}
+
       {/* Top Total Capital KPI Banner */}
       <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-3xl p-6 sm:p-8 text-white shadow-xl relative overflow-hidden">
         <div className="absolute -left-10 -bottom-10 w-60 h-60 bg-blue-500/10 rounded-full blur-3xl pointer-events-none" />
@@ -83,7 +157,7 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
           <div>
             <div className="flex items-center gap-2 text-indigo-300 text-xs font-bold mb-2">
               <Sparkles size={16} />
-              <span>موجودی زنده نقدینگی و خزانه‌داری</span>
+              <span>{isClosedYear ? `مانده پایان ${activeFiscalYear?.title} در خزانه‌داری` : 'موجودی زنده نقدینگی و خزانه‌داری'}</span>
             </div>
             <h2 className="text-2xl sm:text-3xl font-black font-mono tracking-tight text-white mb-2">
               {formatCurrency(totalLiquidAssets)}
@@ -118,7 +192,7 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
 
         {/* Action Toolbar */}
         <div className="relative z-10 flex flex-wrap items-center gap-2.5 pt-6 mt-6 border-t border-white/10">
-          {can('banking_manage') && (
+          {can('banking_manage') && !isClosedYear && (
             <>
               <button
                 onClick={() => { setEditingBank(null); setIsBankModalOpen(true); }}
@@ -228,7 +302,7 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
                       </div>
                     </div>
 
-                    {can('banking_manage') && (
+                    {can('banking_manage') && !isClosedYear && (
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => { setEditingBank(b); setIsBankModalOpen(true); }}
@@ -312,9 +386,11 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
                 {/* Balance footer */}
                 <div className="pt-3 border-t border-slate-100 flex flex-col gap-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs text-slate-500 font-medium">موجودی لحظه‌ای:</span>
+                    <span className="text-xs text-slate-500 font-medium">
+                      {isClosedYear ? 'مانده پایان سال مالی:' : 'موجودی لحظه‌ای:'}
+                    </span>
                     <span className="text-base font-bold font-mono text-blue-600">
-                      {formatCurrency(b.balance)}
+                      {formatCurrency(getBankBalance(b))}
                     </span>
                   </div>
                   {onNavigateToStatement && (
@@ -383,7 +459,7 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
                       </div>
                     </div>
 
-                    {can('banking_manage') && (
+                    {can('banking_manage') && !isClosedYear && (
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => { setEditingCash(c); setIsCashModalOpen(true); }}
@@ -413,9 +489,11 @@ export default function BankingAndCashTab({ onNavigateToStatement }: BankingAndC
                 {/* Balance footer */}
                 <div className="pt-3 border-t border-slate-100 flex flex-col gap-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs text-slate-500 font-medium">موجودی نقدی صندوق:</span>
+                    <span className="text-xs text-slate-500 font-medium">
+                      {isClosedYear ? 'مانده پایان سال مالی:' : 'موجودی نقدی صندوق:'}
+                    </span>
                     <span className="text-base font-bold font-mono text-emerald-600">
-                      {formatCurrency(c.balance)}
+                      {formatCurrency(getCashBalance(c))}
                     </span>
                   </div>
                   {onNavigateToStatement && (

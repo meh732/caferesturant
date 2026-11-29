@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   db, Customer, Expense, Order, Cheque, FinancialTransaction, BankAccount, CashBox 
 } from '../../lib/db';
@@ -8,7 +8,7 @@ import {
   Printer, Download, ArrowUpRight, ArrowDownRight, CheckCircle2, 
   AlertTriangle, Clock, RefreshCw, FileText, ShoppingBag, ShoppingCart, 
   CreditCard, Wallet, Banknote, ShieldCheck, Plus, Eye, Edit2, Trash2, X, Check,
-  ChevronDown, ExternalLink, ArrowRightLeft, FileSpreadsheet
+  ChevronDown, ExternalLink, ArrowRightLeft, FileSpreadsheet, Lock
 } from 'lucide-react';
 import { formatCurrency, numberToPersianWords, getCurrencyLabel, posToAccountingAmount } from '../../lib/utils';
 import { printReportPDF } from '../../lib/reportExporter';
@@ -22,8 +22,10 @@ import persian_fa from "react-date-object/locales/persian_fa";
 import DateObject from "react-date-object";
 import { recordPartySettlement, reverseFinancialTransaction, updateFinancialTransaction } from '../../lib/accountingServices';
 import { deleteChequeJournalEntries } from '../../lib/accountingJournalService';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 
-type DatePreset = 'all' | 'today' | 'last_7_days' | 'this_month' | 'last_month' | 'last_90_days' | 'this_year' | 'custom';
+type DatePreset = 'all' | 'fiscal_year' | 'today' | 'last_7_days' | 'this_month' | 'last_month' | 'last_90_days' | 'this_year' | 'custom';
 type PartyTypeFilter = 'all' | 'customers' | 'suppliers' | 'has_balance';
 
 export interface StatementItem {
@@ -85,14 +87,22 @@ export default function PartyStatementTab({
   const bankAccounts = useLiveQuery(() => db.bankAccounts.filter(b => b.isActive).toArray()) || [];
   const cashBoxes = useLiveQuery(() => db.cashBoxes.filter(c => c.isActive).toArray()) || [];
   const settings = useLiveQuery(() => db.settings.toCollection().first());
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
 
   // Filter states
   const [selectedPartyKey, setSelectedPartyKey] = useState<string>('');
   const [partyTypeFilter, setPartyTypeFilter] = useState<PartyTypeFilter>('all');
   const [partySearchQuery, setPartySearchQuery] = useState('');
-  const [datePreset, setDatePreset] = useState<DatePreset>('all');
+  const [datePreset, setDatePreset] = useState<DatePreset>('fiscal_year');
   const [docTypeFilter, setDocTypeFilter] = useState<string>('all');
   const [tableSearch, setTableSearch] = useState<string>('');
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isClosedYear) {
+      setDatePreset('fiscal_year');
+    }
+  }, [activeFiscalYear?.id, isClosedYear]);
 
   const [customRange, setCustomRange] = useState<[DateObject, DateObject]>([
     new DateObject({ calendar: persian }).subtract(30, "days"),
@@ -215,6 +225,12 @@ export default function PartyStatementTab({
   const activeDateInterval = useMemo(() => {
     const now = new Date();
     if (datePreset === 'all') return null;
+    if (datePreset === 'fiscal_year' && activeFiscalYear) {
+      return {
+        start: startOfDay(new Date(activeFiscalYear.startDate)),
+        end: endOfDay(new Date(activeFiscalYear.endDate))
+      };
+    }
     if (datePreset === 'today') {
       return { start: startOfDay(now), end: endOfDay(now) };
     }
@@ -241,7 +257,7 @@ export default function PartyStatementTab({
       };
     }
     return null;
-  }, [datePreset, customRange]);
+  }, [datePreset, customRange, activeFiscalYear]);
 
   // 3. Compile Raw Ledger Records for Selected Party
   const rawLedgerItems = useMemo<StatementItem[]>(() => {
@@ -790,6 +806,18 @@ export default function PartyStatementTab({
 
   return (
     <div className="space-y-6" dir="rtl">
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={16} className="text-rose-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-400 hover:text-rose-700 p-1 cursor-pointer">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* ===================== TOP HEADER & SELECTOR ===================== */}
       <div className="bg-white rounded-3xl p-5 md:p-6 border border-slate-200 shadow-xs flex flex-col lg:flex-row justify-between items-start lg:items-center gap-5">
         <div>
@@ -810,17 +838,25 @@ export default function PartyStatementTab({
         <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto justify-end">
           {selectedParty && (
             <>
-              <button
-                onClick={() => {
-                  setSettlementDirection(closingBalance > 0 ? 'receipt' : 'payment');
-                  setSettlementAmount(closingBalance !== 0 ? Math.abs(closingBalance) : '');
-                  setIsSettlementModalOpen(true);
-                }}
-                className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-md shadow-emerald-600/20 cursor-pointer active:scale-95"
-              >
-                <Plus size={16} />
-                <span>ثبت دریافت / پرداخت وجه</span>
-              </button>
+              {!isClosedYear ? (
+                <button
+                  onClick={() => {
+                    setActionError(null);
+                    setSettlementDirection(closingBalance > 0 ? 'receipt' : 'payment');
+                    setSettlementAmount(closingBalance !== 0 ? Math.abs(closingBalance) : '');
+                    setIsSettlementModalOpen(true);
+                  }}
+                  className="py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-md shadow-emerald-600/20 cursor-pointer active:scale-95"
+                >
+                  <Plus size={16} />
+                  <span>ثبت دریافت / پرداخت وجه</span>
+                </button>
+              ) : (
+                <span className="py-2 px-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs font-bold flex items-center gap-1.5">
+                  <Lock size={14} />
+                  <span>سال مالی بسته</span>
+                </span>
+              )}
 
               <button
                 onClick={handleExportCSV}
@@ -1031,6 +1067,7 @@ export default function PartyStatementTab({
           {/* Quick Date Presets */}
           <div className="flex flex-wrap items-center gap-1.5">
             {[
+              { id: 'fiscal_year', label: activeFiscalYear ? activeFiscalYear.title : 'سال مالی' },
               { id: 'all', label: 'کل دوره' },
               { id: 'today', label: 'امروز' },
               { id: 'last_7_days', label: '۷ روز اخیر' },
@@ -1268,25 +1305,31 @@ export default function PartyStatementTab({
                               <Eye size={14} />
                             </button>
 
-                            {canEdit && (row.id.startsWith('order_') || row.id.startsWith('expense_') || row.id.startsWith('tx_')) && (
+                            {canEdit && !isClosedYear && (row.id.startsWith('order_') || row.id.startsWith('expense_') || row.id.startsWith('tx_')) && (
                               <button
                                 onClick={async () => {
-                                  if (row.id.startsWith('order_') && row.originalData && onEditOrder) {
-                                    onEditOrder(row.originalData as Order);
-                                  } else if (row.id.startsWith('expense_') && row.originalData && onEditExpense) {
-                                    onEditExpense(row.originalData as Expense);
-                                  } else if (row.id.startsWith('tx_') && row.originalData?.id) {
-                                    const tx = row.originalData as FinancialTransaction;
-                                    const newAmtStr = window.prompt(`مبلغ جدید تسویه (${getCurrencyLabel()}):`, String(tx.amount || 0));
-                                    if (!newAmtStr) return;
-                                    const newAmt = Number(newAmtStr);
-                                    if (!newAmt || newAmt <= 0) return;
-                                    const newDesc = window.prompt('شرح سند:', tx.description || '') ?? tx.description;
-                                    await updateFinancialTransaction(tx.id!, {
-                                      amount: newAmt,
-                                      date: new Date(tx.date),
-                                      description: newDesc,
-                                    });
+                                  setActionError(null);
+                                  try {
+                                    await assertFiscalYearOpenForDate(row.date, 'ویرایش سند');
+                                    if (row.id.startsWith('order_') && row.originalData && onEditOrder) {
+                                      onEditOrder(row.originalData as Order);
+                                    } else if (row.id.startsWith('expense_') && row.originalData && onEditExpense) {
+                                      onEditExpense(row.originalData as Expense);
+                                    } else if (row.id.startsWith('tx_') && row.originalData?.id) {
+                                      const tx = row.originalData as FinancialTransaction;
+                                      const newAmtStr = window.prompt(`مبلغ جدید تسویه (${getCurrencyLabel()}):`, String(tx.amount || 0));
+                                      if (!newAmtStr) return;
+                                      const newAmt = Number(newAmtStr);
+                                      if (!newAmt || newAmt <= 0) return;
+                                      const newDesc = window.prompt('شرح سند:', tx.description || '') ?? tx.description;
+                                      await updateFinancialTransaction(tx.id!, {
+                                        amount: newAmt,
+                                        date: new Date(tx.date),
+                                        description: newDesc,
+                                      });
+                                    }
+                                  } catch (err: any) {
+                                    setActionError(err?.message || 'امکان ویرایش وجود ندارد.');
                                   }
                                 }}
                                 className="p-1 rounded-md text-slate-400 hover:text-amber-600 hover:bg-amber-50 transition-colors cursor-pointer"
@@ -1296,27 +1339,33 @@ export default function PartyStatementTab({
                               </button>
                             )}
 
-                            {canDelete && (
+                            {canDelete && !isClosedYear && (
                               <button
                                 onClick={async () => {
-                                  if (row.id.startsWith('order_') && row.originalData?.id && onDeleteOrder) {
-                                    onDeleteOrder(row.originalData.id);
-                                  } else if (row.id.startsWith('expense_') && row.originalData?.id && onDeleteExpense) {
-                                    onDeleteExpense(row.originalData.id);
-                                  } else if (row.id.startsWith('tx_') && row.originalData?.id) {
-                                    if (window.confirm(`آیا از حذف سند تسویه ${row.refNumber} و اصلاح مانده حساب اطمینان دارید؟`)) {
-                                      await reverseFinancialTransaction(row.originalData.id);
-                                    }
-                                  } else if (row.id.startsWith('cheque_') && row.originalData?.id) {
-                                    const chq = row.originalData as Cheque;
-                                    if (window.confirm(`آیا از حذف چک شماره ${chq.chequeNumber} اطمینان دارید؟`)) {
-                                      const chqTxs = await db.financialTransactions.where('chequeId').equals(chq.id!).toArray();
-                                      for (const ctx of chqTxs) {
-                                        if (ctx.id) await reverseFinancialTransaction(ctx.id);
+                                  setActionError(null);
+                                  try {
+                                    await assertFiscalYearOpenForDate(row.date, 'حذف سند');
+                                    if (row.id.startsWith('order_') && row.originalData?.id && onDeleteOrder) {
+                                      onDeleteOrder(row.originalData.id);
+                                    } else if (row.id.startsWith('expense_') && row.originalData?.id && onDeleteExpense) {
+                                      onDeleteExpense(row.originalData.id);
+                                    } else if (row.id.startsWith('tx_') && row.originalData?.id) {
+                                      if (window.confirm(`آیا از حذف سند تسویه ${row.refNumber} و اصلاح مانده حساب اطمینان دارید؟`)) {
+                                        await reverseFinancialTransaction(row.originalData.id);
                                       }
-                                      await deleteChequeJournalEntries(chq.id!);
-                                      await db.cheques.delete(chq.id!);
+                                    } else if (row.id.startsWith('cheque_') && row.originalData?.id) {
+                                      const chq = row.originalData as Cheque;
+                                      if (window.confirm(`آیا از حذف چک شماره ${chq.chequeNumber} اطمینان دارید؟`)) {
+                                        const chqTxs = await db.financialTransactions.where('chequeId').equals(chq.id!).toArray();
+                                        for (const ctx of chqTxs) {
+                                          if (ctx.id) await reverseFinancialTransaction(ctx.id);
+                                        }
+                                        await deleteChequeJournalEntries(chq.id!);
+                                        await db.cheques.delete(chq.id!);
+                                      }
                                     }
+                                  } catch (err: any) {
+                                    setActionError(err?.message || 'امکان حذف سند وجود ندارد.');
                                   }
                                 }}
                                 className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"

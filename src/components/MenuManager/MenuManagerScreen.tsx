@@ -4,6 +4,7 @@ import { db, Category, MenuItem, getMenuItemIngredients, updateMenuItemsOrder, u
 import { formatPosCurrency, getPosCurrencyLabel } from '../../lib/utils';
 import { useAuth } from '../../context/AuthContext';
 import { triggerServerDbSync } from '../../lib/serverSync';
+import { compressImageFile } from '../../lib/dbCompression';
 import { 
   Plus, Edit2, Trash2, CheckCircle2, Circle, UtensilsCrossed, 
   Lock, Upload, Image as ImageIcon, AlertCircle, X, Sparkles,
@@ -311,14 +312,19 @@ export default function MenuManagerScreen() {
     });
   };
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setEditingItem(prev => prev ? { ...prev, image: reader.result as string } : null);
-      };
-      reader.readAsDataURL(file);
+      try {
+        const compressedUrl = await compressImageFile(file, { maxSize: 360, quality: 0.72 });
+        setEditingItem(prev => prev ? { ...prev, image: compressedUrl } : null);
+      } catch {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          setEditingItem(prev => prev ? { ...prev, image: reader.result as string } : null);
+        };
+        reader.readAsDataURL(file);
+      }
     }
   };
 

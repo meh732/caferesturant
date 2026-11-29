@@ -1,15 +1,17 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { db, FinancialTransaction } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Building2, Calendar, Search, Printer,
   ArrowDownRight, ArrowUpRight, ArrowUpDown,
-  FileSpreadsheet, Sparkles, Edit2, Trash2, X, Save, AlertCircle, Landmark
+  FileSpreadsheet, Sparkles, Edit2, Trash2, X, Save, AlertCircle, Landmark, Lock
 } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { printReportPDF } from '../../lib/reportExporter';
 import { reverseFinancialTransaction, updateFinancialTransaction } from '../../lib/accountingServices';
 import { AppleSwitch } from '../Common/AppleSwitch';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 import {
   format, startOfDay, endOfDay, subDays,
   startOfMonth, endOfMonth, isWithinInterval
@@ -19,7 +21,7 @@ import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
 import DateObject from "react-date-object";
 
-type DatePreset = 'today' | 'yesterday' | 'last_7_days' | 'this_month' | 'last_month' | 'all' | 'custom';
+type DatePreset = 'fiscal_year' | 'today' | 'yesterday' | 'last_7_days' | 'this_month' | 'last_month' | 'all' | 'custom';
 
 interface BankStatementTabProps {
   defaultAccountFilter?: string;
@@ -51,6 +53,7 @@ export default function BankStatementTab({
   const cashBoxes = useLiveQuery(() => db.cashBoxes.toArray()) || [];
   const transactions = useLiveQuery(() => db.financialTransactions.orderBy('date').toArray()) || [];
   const settings = useLiveQuery(() => db.settings.toCollection().first());
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
 
   const [selectedAccountFilter, setSelectedAccountFilter] = useState<string>(defaultAccountFilter); // 'all' | 'bank_X' | 'cashbox_X'
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('all');
@@ -61,10 +64,26 @@ export default function BankStatementTab({
   const [startDateObj, setStartDateObj] = useState<DateObject>(() => toPersianDateObj(startOfMonth(new Date())));
   const [endDateObj, setEndDateObj] = useState<DateObject>(() => toPersianDateObj(endOfMonth(new Date())));
 
+  // Sync date bounds automatically when switching to a closed or specific fiscal year
+  useEffect(() => {
+    if (!activeFiscalYear) return;
+    if (isClosedYear) {
+      setDatePreset('fiscal_year');
+      setStartDateObj(toPersianDateObj(new Date(activeFiscalYear.startDate)));
+      setEndDateObj(toPersianDateObj(new Date(activeFiscalYear.endDate)));
+    } else if (datePreset === 'fiscal_year') {
+      setStartDateObj(toPersianDateObj(new Date(activeFiscalYear.startDate)));
+      setEndDateObj(toPersianDateObj(new Date(activeFiscalYear.endDate)));
+    }
+  }, [activeFiscalYear?.id, isClosedYear]);
+
   // Carried-forward / Opening balance toggle (default ON — matches official bank ledger)
   const [includeCarriedForward, setIncludeCarriedForward] = useState<boolean>(true);
   // Chronological order (asc = official bank statement from opening -> closing; desc = newest on top)
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+
+  // Action feedback error
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Edit transaction modal state
   const [editingTx, setEditingTx] = useState<FinancialTransaction | null>(null);
@@ -81,7 +100,10 @@ export default function BankStatementTab({
   const handleSelectDatePreset = (preset: DatePreset) => {
     setDatePreset(preset);
     const now = new Date();
-    if (preset === 'today') {
+    if (preset === 'fiscal_year' && activeFiscalYear) {
+      setStartDateObj(toPersianDateObj(new Date(activeFiscalYear.startDate)));
+      setEndDateObj(toPersianDateObj(new Date(activeFiscalYear.endDate)));
+    } else if (preset === 'today') {
       setStartDateObj(toPersianDateObj(startOfDay(now)));
       setEndDateObj(toPersianDateObj(endOfDay(now)));
     } else if (preset === 'yesterday') {
@@ -113,14 +135,20 @@ export default function BankStatementTab({
     setDatePreset('custom');
   };
 
-  const handleOpenEditTx = (tx: FinancialTransaction) => {
-    setEditingTx(tx);
-    setEditAmount(tx.amount || 0);
-    setEditDescription(tx.description || '');
-    setEditCategory(tx.category || '');
-    setEditTrackingCode(tx.trackingCode || '');
-    setEditDateObj(new DateObject({ date: new Date(tx.date), calendar: persian }));
-    setEditError(null);
+  const handleOpenEditTx = async (tx: FinancialTransaction) => {
+    setActionError(null);
+    try {
+      await assertFiscalYearOpenForDate(tx.date, 'ویرایش تراکنش مالی');
+      setEditingTx(tx);
+      setEditAmount(tx.amount || 0);
+      setEditDescription(tx.description || '');
+      setEditCategory(tx.category || '');
+      setEditTrackingCode(tx.trackingCode || '');
+      setEditDateObj(new DateObject({ date: new Date(tx.date), calendar: persian }));
+      setEditError(null);
+    } catch (err: any) {
+      setActionError(err?.message || 'امکان ویرایش در سال مالی بسته وجود ندارد.');
+    }
   };
 
   const handleSaveEditTx = async (e: React.FormEvent) => {
@@ -132,9 +160,12 @@ export default function BankStatementTab({
       return;
     }
     try {
+      const targetDate = editDateObj ? editDateObj.toDate() : new Date(editingTx.date);
+      await assertFiscalYearOpenForDate(editingTx.date, 'ویرایش تراکنش مالی');
+      await assertFiscalYearOpenForDate(targetDate, 'ویرایش تاریخ تراکنش');
       await updateFinancialTransaction(editingTx.id, {
         amount: Number(editAmount),
-        date: editDateObj ? editDateObj.toDate() : new Date(editingTx.date),
+        date: targetDate,
         description: editDescription,
         category: editCategory,
         trackingCode: editTrackingCode,
@@ -147,16 +178,28 @@ export default function BankStatementTab({
 
   const handleDeleteTx = async (tx: FinancialTransaction) => {
     if (!tx.id) return;
-    if (!window.confirm(`آیا از حذف سند مالی «${tx.transactionNumber}» به مبلغ ${formatCurrency(tx.amount)} و اصلاح مانده حساب اطمینان دارید؟`)) {
-      return;
+    setActionError(null);
+    try {
+      await assertFiscalYearOpenForDate(tx.date, 'حذف تراکنش مالی');
+      if (!window.confirm(`آیا از حذف سند مالی «${tx.transactionNumber}» به مبلغ ${formatCurrency(tx.amount)} و اصلاح مانده حساب اطمینان دارید؟`)) {
+        return;
+      }
+      await reverseFinancialTransaction(tx.id);
+    } catch (err: any) {
+      setActionError(err?.message || 'خطا در حذف سند مالی');
     }
-    await reverseFinancialTransaction(tx.id);
   };
 
   // Compute active date interval safely (even if user picks start > end, normalize automatically)
   const activeDateInterval = useMemo(() => {
     const now = new Date();
     if (datePreset === 'all') return null;
+    if (datePreset === 'fiscal_year' && activeFiscalYear) {
+      return {
+        start: startOfDay(new Date(activeFiscalYear.startDate)),
+        end: endOfDay(new Date(activeFiscalYear.endDate))
+      };
+    }
     if (datePreset === 'today') {
       return { start: startOfDay(now), end: endOfDay(now) };
     }
@@ -182,7 +225,7 @@ export default function BankStatementTab({
         : { start: startOfDay(endDateObj.toDate()), end: endOfDay(startDateObj.toDate()) };
     }
     return null;
-  }, [datePreset, startDateObj, endDateObj]);
+  }, [datePreset, startDateObj, endDateObj, activeFiscalYear]);
 
   // Human-readable date range label for header, print, and CSV
   const activeDateRangeLabel = useMemo(() => {
@@ -646,6 +689,18 @@ export default function BankStatementTab({
 
   return (
     <div className="space-y-5">
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center justify-between print:hidden">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={16} className="text-rose-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-400 hover:text-rose-700 p-1 cursor-pointer">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Printable official ledger wrapper */}
       <div className="hidden print:block mb-6 p-4 border-b-2 border-black" dir="rtl">
         <div className="flex justify-between items-center mb-4">
@@ -864,6 +919,7 @@ export default function BankStatementTab({
               onChange={e => handleSelectDatePreset(e.target.value as DatePreset)}
               className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 outline-none text-xs font-medium"
             >
+              <option value="fiscal_year">کل سال مالی ({activeFiscalYear?.title || 'جاری'})</option>
               <option value="this_month">این ماه (جاری)</option>
               <option value="today">امروز</option>
               <option value="yesterday">دیروز</option>
@@ -1045,7 +1101,7 @@ export default function BankStatementTab({
                       </td>
                       <td className="py-3 px-3 sm:px-4 text-center print:hidden">
                         <div className="flex items-center justify-center gap-1">
-                          {canEdit && (
+                          {canEdit && !isClosedYear && (
                             <button
                               type="button"
                               onClick={() => handleOpenEditTx(tx)}
@@ -1055,7 +1111,7 @@ export default function BankStatementTab({
                               <Edit2 size={14} />
                             </button>
                           )}
-                          {canDelete && (
+                          {canDelete && !isClosedYear && (
                             <button
                               type="button"
                               onClick={() => handleDeleteTx(tx)}
@@ -1064,6 +1120,12 @@ export default function BankStatementTab({
                             >
                               <Trash2 size={14} />
                             </button>
+                          )}
+                          {isClosedYear && (
+                            <span className="text-[10px] text-amber-700/80 font-bold inline-flex items-center gap-0.5">
+                              <Lock size={11} />
+                              <span>قفل</span>
+                            </span>
                           )}
                         </div>
                       </td>

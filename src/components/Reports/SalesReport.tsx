@@ -2,15 +2,17 @@ import React, { useState, useMemo, useRef } from 'react';
 import { Order, deleteOrderAndRestoreStock, db } from '../../lib/db';
 import { reverseOrderPayment } from '../../lib/accountingServices';
 import { deleteSaleJournalEntry } from '../../lib/accountingJournalService';
+import { assertFiscalYearOpenForDate, isDateInFiscalYear } from '../../lib/fiscalYearService';
 import { formatCurrency, getCurrencyLabel, toSafeMoney, toSafeQty, posToAccountingAmount } from '../../lib/utils';
 import { exportToExcel, printReportPDF } from '../../lib/reportExporter';
 import { format } from 'date-fns-jalali';
 import { 
   TrendingUp, Receipt as ReceiptIcon, Users, ShoppingBag, Download, Printer, 
   Search, Utensils, Bike, Layers, Clock, CreditCard, Edit3, Trash2, Eye, 
-  AlertTriangle, CheckCircle2, X
+  AlertTriangle, CheckCircle2, X, Lock
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useFiscalYear } from '../../context/FiscalYearContext';
 import EditOrderModal from '../POS/EditOrderModal';
 import { Receipt } from '../POS/Receipt';
 import { useReactToPrint } from 'react-to-print';
@@ -35,6 +37,7 @@ function safeFormatDate(dateVal: any, formatStr: string = 'yyyy/MM/dd HH:mm'): s
 export default function SalesReport({ filteredOrders = [], dateRangeText }: SalesReportProps) {
   const safeOrders = useMemo(() => Array.isArray(filteredOrders) ? filteredOrders : [], [filteredOrders]);
   const { can } = useAuth();
+  const { fiscalYears, activeFiscalYear } = useFiscalYear();
   const settings = useLiveQuery(() => db.settings.toCollection().first());
 
   const canEditInvoice = can('pos_edit_invoice');
@@ -50,6 +53,7 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
 
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteSuccess, setDeleteSuccess] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Single receipt print ref
   const singleReceiptRef = useRef<HTMLDivElement>(null);
@@ -79,7 +83,9 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
   const handleDeleteConfirm = async () => {
     if (!deletingOrder || !deletingOrder.id) return;
     setIsDeleting(true);
+    setDeleteError(null);
     try {
+      await assertFiscalYearOpenForDate(deletingOrder.createdAt, 'ابطال و حذف فاکتور فروش');
       await reverseOrderPayment(deletingOrder.id);
       await deleteSaleJournalEntry(deletingOrder.id);
       await deleteOrderAndRestoreStock(deletingOrder.id, 'ابطال دستی توسط کاربر');
@@ -88,7 +94,7 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
       setTimeout(() => setDeleteSuccess(null), 4000);
     } catch (err: any) {
       console.error('Failed to delete order', err);
-      alert('خطا در ابطال و حذف فاکتور');
+      setDeleteError(err?.message || 'خطا در ابطال و حذف فاکتور');
     } finally {
       setIsDeleting(false);
     }
@@ -252,7 +258,12 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
       }
     ];
 
-    printReportPDF('گزارش جامع فروش و درآمد', `بازه: ${dateRangeText}`, summaryCards, sections);
+    printReportPDF(
+      'گزارش جامع فروش و درآمد',
+      `بازه: ${dateRangeText}${activeFiscalYear ? ` | ${activeFiscalYear.title}` : ''}`,
+      summaryCards,
+      sections
+    );
   };
 
   return (
@@ -417,14 +428,25 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
 
       </div>
 
-      {/* Delete Success Alert */}
+      {/* Delete Success / Error Alerts */}
       {deleteSuccess && (
         <div className="p-4 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center justify-between shadow-sm animate-in fade-in">
           <div className="flex items-center gap-2">
             <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />
             <span>{deleteSuccess}</span>
           </div>
-          <button onClick={() => setDeleteSuccess(null)} className="text-emerald-600 hover:text-emerald-900">
+          <button onClick={() => setDeleteSuccess(null)} className="text-emerald-600 hover:text-emerald-900 cursor-pointer">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+      {deleteError && !deletingOrder && (
+        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl text-xs font-bold flex items-center justify-between shadow-sm animate-in fade-in">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={18} className="text-rose-600 shrink-0" />
+            <span>{deleteError}</span>
+          </div>
+          <button onClick={() => setDeleteError(null)} className="text-rose-600 hover:text-rose-900 cursor-pointer">
             <X size={16} />
           </button>
         </div>
@@ -513,26 +535,40 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
                         <Eye size={14} />
                       </button>
 
-                      {/* Edit Order Button */}
-                      {canEditInvoice && (
-                        <button
-                          onClick={() => setEditingOrder(order)}
-                          title="ویرایش فاکتور فروش"
-                          className="w-7 h-7 rounded-lg bg-[#007AFF]/10 hover:bg-[#007AFF]/20 text-[#007AFF] flex items-center justify-center transition-colors cursor-pointer"
+                      {fiscalYears.find(fy => isDateInFiscalYear(order.createdAt, fy))?.status === 'closed' ? (
+                        <span
+                          title="متعلق به سال مالی بسته‌شده (فقط مشاهده و چاپ)"
+                          className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center"
                         >
-                          <Edit3 size={14} />
-                        </button>
-                      )}
+                          <Lock size={13} />
+                        </span>
+                      ) : (
+                        <>
+                          {/* Edit Order Button */}
+                          {canEditInvoice && (
+                            <button
+                              onClick={() => setEditingOrder(order)}
+                              title="ویرایش فاکتور فروش"
+                              className="w-7 h-7 rounded-lg bg-[#007AFF]/10 hover:bg-[#007AFF]/20 text-[#007AFF] flex items-center justify-center transition-colors cursor-pointer"
+                            >
+                              <Edit3 size={14} />
+                            </button>
+                          )}
 
-                      {/* Delete Order Button */}
-                      {canDeleteInvoice && (
-                        <button
-                          onClick={() => setDeletingOrder(order)}
-                          title="ابطال و حذف فاکتور"
-                          className="w-7 h-7 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors cursor-pointer"
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                          {/* Delete Order Button */}
+                          {canDeleteInvoice && (
+                            <button
+                              onClick={() => {
+                                setDeleteError(null);
+                                setDeletingOrder(order);
+                              }}
+                              title="ابطال و حذف فاکتور"
+                              className="w-7 h-7 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors cursor-pointer"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
+                        </>
                       )}
 
                     </div>
@@ -581,9 +617,19 @@ export default function SalesReport({ filteredOrders = [], dateRangeText }: Sale
               </p>
             </div>
 
+            {deleteError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold flex items-center gap-2">
+                <AlertTriangle size={15} className="shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
-                onClick={() => setDeletingOrder(null)}
+                onClick={() => {
+                  setDeleteError(null);
+                  setDeletingOrder(null);
+                }}
                 disabled={isDeleting}
                 className="flex-1 py-2.5 bg-neutral-100 hover:bg-neutral-200 text-neutral-700 rounded-xl text-xs font-bold transition-colors cursor-pointer"
               >

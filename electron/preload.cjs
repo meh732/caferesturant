@@ -15,8 +15,8 @@ contextBridge.exposeInMainWorld('arkaElectron', {
   getBackgroundServerStatus: () => ipcRenderer.invoke('arka:get-bg-status'),
   restartBackgroundServer: (port) => ipcRenderer.invoke('arka:restart-bg-server', port),
 
-  saveLocalBackupFile: (fileName, content) =>
-    ipcRenderer.invoke('arka:save-local-backup', { fileName, content }),
+  saveLocalBackupFile: (fileName, content, contentBase64) =>
+    ipcRenderer.invoke('arka:save-local-backup', { fileName, content, contentBase64 }),
 
   openExternal: (url) => ipcRenderer.invoke('arka:open-external', url),
 

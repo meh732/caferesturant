@@ -3,10 +3,12 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, Order, OrderItem, MenuItem, updateOrderAndSyncStock } from '../../lib/db';
 import { reverseOrderPayment, processOrderPayment } from '../../lib/accountingServices';
 import { recordSaleJournalEntry } from '../../lib/accountingJournalService';
+import { assertFiscalYearOpenForDate, isDateInFiscalYear } from '../../lib/fiscalYearService';
+import { useFiscalYear } from '../../context/FiscalYearContext';
 import { formatCurrency, formatPosCurrency, getPosCurrencyLabel, posToAccountingAmount } from '../../lib/utils';
 import { 
   X, Save, Plus, Minus, Trash2, Search, Edit3, CheckCircle2, 
-  AlertTriangle, User, Phone, MapPin, Hash, ShoppingBag, CreditCard, DollarSign
+  AlertTriangle, User, Phone, MapPin, Hash, ShoppingBag, CreditCard, DollarSign, Lock
 } from 'lucide-react';
 
 interface EditOrderModalProps {
@@ -24,6 +26,7 @@ export default function EditOrderModal({
 }: EditOrderModalProps) {
   const menuItems = useLiveQuery(() => db.menuItems.filter(m => m.isActive).toArray()) || [];
   const settings = useLiveQuery(() => db.settings.toCollection().first());
+  const { fiscalYears } = useFiscalYear();
   
   const [items, setItems] = useState<OrderItem[]>([]);
   const [customerName, setCustomerName] = useState('');
@@ -59,6 +62,9 @@ export default function EditOrderModal({
   }, [order]);
 
   if (!isOpen || !order) return null;
+
+  const orderFiscalYear = fiscalYears.find(fy => isDateInFiscalYear(order.createdAt, fy)) || null;
+  const isOrderYearClosed = orderFiscalYear?.status === 'closed';
 
   // Calculation
   const subtotal = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
@@ -137,6 +143,8 @@ export default function EditOrderModal({
     setErrorMsg(null);
 
     try {
+      await assertFiscalYearOpenForDate(order.createdAt, 'ویرایش فاکتور فروش');
+
       // Resolve Customer Club member if phone or subscriptionCode matches
       let matchedCust = order.customerId ? await db.customers.get(order.customerId) : undefined;
       if (customerPhone.trim()) {
@@ -239,6 +247,13 @@ export default function EditOrderModal({
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
           
+          {isOrderYearClosed && orderFiscalYear && (
+            <div className="p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl text-xs font-bold flex items-center gap-2">
+              <Lock size={16} className="shrink-0 text-amber-600" />
+              <span>این فاکتور متعلق به سال مالی بسته‌شده ({orderFiscalYear.title}) است و امکان ویرایش آن وجود ندارد.</span>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="p-4 bg-red-50 border border-red-200 text-red-700 rounded-2xl text-xs font-semibold flex items-center gap-2">
               <AlertTriangle size={16} className="shrink-0 text-red-500" />
@@ -549,7 +564,7 @@ export default function EditOrderModal({
             type="button"
             data-kbd-submit="true"
             onClick={handleSave}
-            disabled={isSaving}
+            disabled={isSaving || isOrderYearClosed}
             className="px-5 py-2 bg-[#007AFF] hover:bg-[#0062cc] text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shadow-md disabled:opacity-50"
           >
             {isSaving ? (

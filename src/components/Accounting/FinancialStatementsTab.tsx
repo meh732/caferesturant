@@ -8,17 +8,21 @@ import {
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { 
   FileSpreadsheet, Printer, Scale, TrendingUp, PieChart, 
-  Calendar, CheckCircle, AlertTriangle, Layers, Building2, Download
+  Calendar, CheckCircle, AlertTriangle, Layers, Building2, Download, Lock
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { useFiscalYear } from '../../context/FiscalYearContext';
 
 type StatementType = 'balance_sheet' | 'trial_balance' | 'profit_loss';
 
 export default function FinancialStatementsTab() {
   const settings = useLiveQuery(() => db.settings.toCollection().first());
+  const journalCount = useLiveQuery(() => db.journalEntries.count()) || 0;
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
 
   const [activeStatement, setActiveStatement] = useState<StatementType>('balance_sheet');
   const [trialColumnCount, setTrialColumnCount] = useState<4 | 6>(4);
+  const [includeClosingEntries, setIncludeClosingEntries] = useState<boolean>(false);
   const [fromDate, setFromDate] = useState<string>('');
   const [toDate, setToDate] = useState<string>('');
 
@@ -27,11 +31,17 @@ export default function FinancialStatementsTab() {
   const [profitAndLossData, setProfitAndLossData] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(false);
 
+  // Reset custom date bounds cleanly when active fiscal year switches
+  useEffect(() => {
+    setFromDate('');
+    setToDate('');
+  }, [activeFiscalYear?.id]);
+
   // Print ref
   const printRef = useRef<HTMLDivElement>(null);
   const handlePrint = useReactToPrint({
     contentRef: printRef,
-    documentTitle: `گزارش_مالی_${activeStatement}`
+    documentTitle: `گزارش_مالی_${activeStatement}_${activeFiscalYear?.code || ''}`
   });
 
   // Fetch statement data
@@ -41,15 +51,26 @@ export default function FinancialStatementsTab() {
       try {
         const fromD = fromDate ? new Date(fromDate) : undefined;
         const toD = toDate ? new Date(toDate) : undefined;
+        const fyId = activeFiscalYear?.id;
 
         if (activeStatement === 'balance_sheet') {
-          const bs = await getBalanceSheet(toD);
+          const bs = await getBalanceSheet({ asOfDate: toD, fiscalYearId: fyId });
           setBalanceSheetData(bs);
         } else if (activeStatement === 'trial_balance') {
-          const tb = await getTrialBalance({ fromDate: fromD, toDate: toD, level: 'subsidiary' });
+          const tb = await getTrialBalance({
+            fromDate: fromD,
+            toDate: toD,
+            level: 'subsidiary',
+            fiscalYearId: fyId,
+            includeClosingEntries
+          });
           setTrialBalanceData(tb);
         } else if (activeStatement === 'profit_loss') {
-          const pl = await getProfitAndLossStatement({ fromDate: fromD, toDate: toD });
+          const pl = await getProfitAndLossStatement({
+            fromDate: fromD,
+            toDate: toD,
+            fiscalYearId: fyId
+          });
           setProfitAndLossData(pl);
         }
       } catch (err) {
@@ -60,7 +81,7 @@ export default function FinancialStatementsTab() {
     };
 
     fetchData();
-  }, [activeStatement, fromDate, toDate, trialColumnCount]);
+  }, [activeStatement, fromDate, toDate, trialColumnCount, activeFiscalYear?.id, includeClosingEntries, journalCount]);
 
   // Excel Export
   const handleExportExcel = () => {
@@ -214,30 +235,42 @@ export default function FinancialStatementsTab() {
           </button>
         </div>
 
-        {/* Column count toggle for Trial balance */}
+        {/* Column count toggle + audit closing toggle for Trial balance */}
         {activeStatement === 'trial_balance' && (
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-bold text-slate-600">
-            <button
-              onClick={() => setTrialColumnCount(4)}
-              className={`py-1.5 px-2.5 rounded-lg transition-all cursor-pointer ${
-                trialColumnCount === 4 ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
-              }`}
-            >
-              تراز ۴ ستونی
-            </button>
-            <button
-              onClick={() => setTrialColumnCount(6)}
-              className={`py-1.5 px-2.5 rounded-lg transition-all cursor-pointer ${
-                trialColumnCount === 6 ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
-              }`}
-            >
-              تراز ۶ ستونی (با ابتدای دوره)
-            </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs font-bold text-slate-600">
+              <button
+                onClick={() => setTrialColumnCount(4)}
+                className={`py-1.5 px-2.5 rounded-lg transition-all cursor-pointer ${
+                  trialColumnCount === 4 ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                تراز ۴ ستونی
+              </button>
+              <button
+                onClick={() => setTrialColumnCount(6)}
+                className={`py-1.5 px-2.5 rounded-lg transition-all cursor-pointer ${
+                  trialColumnCount === 6 ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                تراز ۶ ستونی (با ابتدای دوره)
+              </button>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs font-bold text-slate-700 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeClosingEntries}
+                onChange={e => setIncludeClosingEntries(e.target.checked)}
+                className="w-4 h-4 rounded accent-blue-600"
+              />
+              <span>نمایش اسناد بستن حساب‌ها (حسابرسی)</span>
+            </label>
           </div>
         )}
 
         {/* Date Filter */}
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
           {activeStatement !== 'balance_sheet' && (
             <>
               <span className="font-bold text-slate-600">از تاریخ:</span>
@@ -269,10 +302,20 @@ export default function FinancialStatementsTab() {
             <h1 className="text-lg font-black text-slate-900">
               {settings?.restaurantName || 'سامانه حسابداری آرکا'}
             </h1>
-            <p className="text-xs text-slate-600 mt-1 font-bold">
-              {activeStatement === 'balance_sheet' ? 'ترازنامه مالی پایان دوره (Balance Sheet)' :
-               activeStatement === 'trial_balance' ? `تراز آزمایشی ${trialColumnCount} ستونی حساب‌ها (Trial Balance)` :
-               'صورت سود و زیان تفصیلی (Income Statement)'}
+            <p className="text-xs text-slate-600 mt-1 font-bold flex flex-wrap items-center gap-2">
+              <span>
+                {activeStatement === 'balance_sheet' ? 'ترازنامه مالی پایان دوره (Balance Sheet)' :
+                 activeStatement === 'trial_balance' ? `تراز آزمایشی ${trialColumnCount} ستونی حساب‌ها (Trial Balance)` :
+                 'صورت سود و زیان تفصیلی (Income Statement)'}
+              </span>
+              {activeFiscalYear && (
+                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold ${
+                  isClosedYear ? 'bg-amber-100 text-amber-900' : 'bg-blue-100 text-blue-800'
+                }`}>
+                  {isClosedYear && <Lock size={11} />}
+                  <span>{activeFiscalYear.title}</span>
+                </span>
+              )}
             </p>
           </div>
 

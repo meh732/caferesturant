@@ -967,18 +967,68 @@ async fn replace_central_db_direct(json_payload: String) -> Result<u64, String> 
     Ok(new_ver)
 }
 
+fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+    let val = |c: u8| -> Result<u8, String> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Invalid base64 char".to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks(4) {
+        let b0 = val(chunk[0])?;
+        let b1 = val(chunk[1])?;
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+        let b2 = if p2 { 0 } else { val(chunk[2])? };
+        let b3 = if p3 { 0 } else { val(chunk[3])? };
+        out.push((b0 << 2) | (b1 >> 4));
+        if !p2 {
+            out.push(((b1 & 0x0f) << 4) | (b2 >> 2));
+        }
+        if !p3 {
+            out.push(((b2 & 0x03) << 6) | b3);
+        }
+    }
+    Ok(out)
+}
+
 #[tauri::command]
-async fn save_local_backup_file(file_name: String, content: String) -> Result<String, String> {
+async fn save_local_backup_file(
+    file_name: String,
+    content: String,
+    is_base64: Option<bool>,
+) -> Result<String, String> {
     let clean_name = file_name
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
         .collect::<String>();
-    let final_name = if clean_name.to_ascii_lowercase().ends_with(".sql") {
-        clean_name
-    } else if clean_name.to_ascii_lowercase().ends_with(".json") {
+    let lower = clean_name.to_ascii_lowercase();
+    let final_name = if lower.ends_with(".sql.gz")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".sql")
+        || lower.ends_with(".json")
+    {
         clean_name
     } else {
         format!("{}.sql", clean_name)
+    };
+
+    let bytes_to_write: Vec<u8> = if is_base64.unwrap_or(false) {
+        decode_base64_bytes(&content)?
+    } else {
+        content.into_bytes()
     };
 
     let mut saved_paths: Vec<String> = Vec::new();
@@ -987,11 +1037,11 @@ async fn save_local_backup_file(file_name: String, content: String) -> Result<St
     {
         if let Ok(user_profile) = std::env::var("USERPROFILE") {
             let desktop_path = PathBuf::from(&user_profile).join("Desktop").join(&final_name);
-            if fs::write(&desktop_path, content.as_bytes()).is_ok() {
+            if fs::write(&desktop_path, &bytes_to_write).is_ok() {
                 saved_paths.push(desktop_path.to_string_lossy().to_string());
             }
             let downloads_path = PathBuf::from(&user_profile).join("Downloads").join(&final_name);
-            if fs::write(&downloads_path, content.as_bytes()).is_ok() {
+            if fs::write(&downloads_path, &bytes_to_write).is_ok() {
                 saved_paths.push(downloads_path.to_string_lossy().to_string());
             }
         }
@@ -1000,7 +1050,7 @@ async fn save_local_backup_file(file_name: String, content: String) -> Result<St
     let app_backup_dir = get_app_data_dir().join("backups");
     let _ = fs::create_dir_all(&app_backup_dir);
     let app_backup_file = app_backup_dir.join(&final_name);
-    if fs::write(&app_backup_file, content.as_bytes()).is_ok() {
+    if fs::write(&app_backup_file, &bytes_to_write).is_ok() {
         saved_paths.push(app_backup_file.to_string_lossy().to_string());
     }
 
@@ -1590,6 +1640,70 @@ fn handle_lan_http_client(mut stream: TcpStream, port: u16) {
                 send_json_response(&mut stream, "400 Bad Request", &resp.to_string());
             }
         }
+        return;
+    }
+
+    if clean_path == "/api/db/compact" && method == "POST" {
+        let mut compacted_records: usize = 0;
+        let mut purged_snapshots: u64 = 0;
+        let mut before_bytes: i64 = 0;
+        let mut after_bytes: i64 = 0;
+        let mut engine = "json-fallback";
+
+        #[cfg(feature = "server-edition")]
+        {
+            if pg_store::is_pg_active() {
+                engine = "postgresql";
+                let mutex = get_central_db_mutex();
+                let snapshot = {
+                    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(data) = guard.get_mut("data").and_then(|d| d.as_object_mut()) {
+                        for (_tbl, rows_val) in data.iter_mut() {
+                            if let Some(arr) = rows_val.as_array_mut() {
+                                for item in arr.iter_mut() {
+                                    *item = pg_store::compact_json_value(item);
+                                }
+                            }
+                        }
+                    }
+                    let ver = guard.get("version").and_then(|v| v.as_u64()).unwrap_or(1) + 1;
+                    guard["version"] = serde_json::json!(ver);
+                    guard["lastUpdated"] = serde_json::json!(now_millis());
+                    guard.clone()
+                };
+                let _ = pg_store::save_state_to_pg(&snapshot, None);
+                if let Ok(pg_res) = pg_store::compact_pg_storage() {
+                    before_bytes = pg_res.get("beforeBytes").and_then(|v| v.as_i64()).unwrap_or(0);
+                    after_bytes = pg_res.get("afterBytes").and_then(|v| v.as_i64()).unwrap_or(0);
+                    compacted_records = pg_res.get("compactedRecords").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    purged_snapshots = pg_res.get("purgedSnapshots").and_then(|v| v.as_u64()).unwrap_or(0);
+                }
+            }
+        }
+
+        if engine != "postgresql" {
+            let mutex = get_central_db_mutex();
+            let snapshot = {
+                let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                before_bytes = guard.to_string().len() as i64;
+                let ver = guard.get("version").and_then(|v| v.as_u64()).unwrap_or(1) + 1;
+                guard["version"] = serde_json::json!(ver);
+                guard["lastUpdated"] = serde_json::json!(now_millis());
+                after_bytes = guard.to_string().len() as i64;
+                guard.clone()
+            };
+            persist_central_db(&snapshot);
+        }
+
+        let resp = serde_json::json!({
+            "ok": true,
+            "engine": engine,
+            "beforeBytes": before_bytes,
+            "afterBytes": after_bytes,
+            "compactedRecords": compacted_records,
+            "purgedSnapshots": purged_snapshots
+        });
+        send_json_response(&mut stream, "200 OK", &resp.to_string());
         return;
     }
 

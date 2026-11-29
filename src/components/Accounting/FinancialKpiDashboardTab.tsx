@@ -9,9 +9,11 @@ import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { 
   TrendingUp, TrendingDown, DollarSign, Wallet, ArrowUpRight, ArrowDownRight, 
   Scale, FileSpreadsheet, Printer, Activity, CheckCircle2, AlertTriangle, 
-  Calendar, Layers, ShieldCheck, PieChart, BarChart3, HelpCircle, ArrowRight
+  Calendar, Layers, ShieldCheck, PieChart, BarChart3, HelpCircle, ArrowRight, Lock
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { doesChequeBelongToFiscalYear, getTreasuryBalancesAsOfFiscalYear } from '../../lib/fiscalYearService';
 
 interface FinancialKpiDashboardTabProps {
   onNavigateToTab?: (tabKey: any) => void;
@@ -22,52 +24,70 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
   const bankAccounts = useLiveQuery(() => db.bankAccounts.toArray()) || [];
   const cashBoxes = useLiveQuery(() => db.cashBoxes.toArray()) || [];
   const cheques = useLiveQuery(() => db.cheques.toArray()) || [];
-  const expenses = useLiveQuery(() => db.expenses.toArray()) || [];
-  const orders = useLiveQuery(() => db.orders.toArray()) || [];
+  const journalCount = useLiveQuery(() => db.journalEntries.count()) || 0;
+  const txCount = useLiveQuery(() => db.financialTransactions.count()) || 0;
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
 
   const [timeRange, setTimeRange] = useState<'month' | 'quarter' | 'year' | 'all'>('month');
   const [balanceSheet, setBalanceSheet] = useState<any>(null);
   const [pnl, setPnl] = useState<any>(null);
+  const [periodTreasury, setPeriodTreasury] = useState<{
+    totalBankBalance: number;
+    totalCashBalance: number;
+    totalLiquidAssets: number;
+  } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+
+  useEffect(() => {
+    if (isClosedYear) {
+      setTimeRange('year');
+    }
+  }, [activeFiscalYear?.id, isClosedYear]);
 
   // Print ref
   const printRef = useRef<HTMLDivElement>(null);
   const handlePrint = useReactToPrint({
     contentRef: printRef,
-    documentTitle: 'داشبورد_مدیریتی_شاخص‌های_مالی_آرکا'
+    documentTitle: `داشبورد_مدیریتی_شاخص‌های_مالی_آرکا_${activeFiscalYear?.code || ''}`
   });
 
-  // Calculate dates based on range
+  // Calculate dates bounded cleanly to the active fiscal year
   const { fromDate, toDate } = useMemo(() => {
     const now = new Date();
-    const to = now;
-    let from = new Date();
+    const fyStart = activeFiscalYear ? new Date(activeFiscalYear.startDate) : new Date(now.getFullYear(), 0, 1);
+    const fyEnd = activeFiscalYear ? new Date(activeFiscalYear.endDate) : now;
+    const anchorEnd = isClosedYear || now.getTime() > fyEnd.getTime() ? fyEnd : now;
+    const to = anchorEnd;
+    let from = fyStart;
 
     if (timeRange === 'month') {
-      from = new Date(now.getFullYear(), now.getMonth(), 1);
+      const mStart = new Date(anchorEnd.getFullYear(), anchorEnd.getMonth(), 1);
+      from = mStart.getTime() < fyStart.getTime() ? fyStart : mStart;
     } else if (timeRange === 'quarter') {
-      from = new Date(now.getFullYear(), now.getMonth() - 3, 1);
-    } else if (timeRange === 'year') {
-      from = new Date(now.getFullYear(), 0, 1);
+      const qStart = new Date(anchorEnd.getFullYear(), anchorEnd.getMonth() - 3, 1);
+      from = qStart.getTime() < fyStart.getTime() ? fyStart : qStart;
     } else {
-      from = new Date(2020, 0, 1);
+      from = fyStart;
     }
     return { fromDate: from, toDate: to };
-  }, [timeRange]);
+  }, [timeRange, activeFiscalYear, isClosedYear]);
 
-  // Fetch financial statements
+  // Fetch financial statements & closed-year treasury balances
   useEffect(() => {
     let isMounted = true;
     const loadData = async () => {
       setIsLoading(true);
       try {
-        const [bs, pl] = await Promise.all([
-          getBalanceSheet(toDate),
-          getProfitAndLossStatement({ fromDate, toDate })
+        const fyId = activeFiscalYear?.id;
+        const [bs, pl, treasurySnapshot] = await Promise.all([
+          getBalanceSheet({ asOfDate: toDate, fiscalYearId: fyId }),
+          getProfitAndLossStatement({ fromDate, toDate, fiscalYearId: fyId }),
+          isClosedYear && activeFiscalYear ? getTreasuryBalancesAsOfFiscalYear(activeFiscalYear) : Promise.resolve(null)
         ]);
         if (isMounted) {
           setBalanceSheet(bs);
           setPnl(pl);
+          setPeriodTreasury(treasurySnapshot);
         }
       } catch (err) {
         console.error('Failed to load KPI metrics:', err);
@@ -77,7 +97,7 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
     };
     loadData();
     return () => { isMounted = false; };
-  }, [fromDate, toDate]);
+  }, [fromDate, toDate, activeFiscalYear?.id, isClosedYear, journalCount, txCount]);
 
   // Derived financial KPIs
   const currentAssets = balanceSheet?.totalCurrentAssets || 0;
@@ -94,27 +114,33 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
   const grossMarginPercent = netRevenue > 0 ? Math.round((grossProfit / netRevenue) * 100) : 0;
   const netMarginPercent = netRevenue > 0 ? Math.round((netProfit / netRevenue) * 100) : 0;
 
-  // Real-time cash & liquid assets
+  // Cash & liquid assets (period-end snapshot for closed years, live balances for open year)
   const totalBankBalance = useMemo(() => {
+    if (isClosedYear && periodTreasury) return periodTreasury.totalBankBalance;
     return bankAccounts.filter(b => b.isActive).reduce((s, b) => s + (b.balance || 0), 0);
-  }, [bankAccounts]);
+  }, [bankAccounts, isClosedYear, periodTreasury]);
 
   const totalCashBalance = useMemo(() => {
+    if (isClosedYear && periodTreasury) return periodTreasury.totalCashBalance;
     return cashBoxes.filter(c => c.isActive).reduce((s, c) => s + (c.balance || 0), 0);
-  }, [cashBoxes]);
+  }, [cashBoxes, isClosedYear, periodTreasury]);
 
   const totalLiquidity = totalBankBalance + totalCashBalance;
 
-  // Cheque stats
+  // Cheque stats scoped to active fiscal year
+  const scopedCheques = useMemo(() => {
+    return cheques.filter(c => doesChequeBelongToFiscalYear(c, activeFiscalYear));
+  }, [cheques, activeFiscalYear]);
+
   const pendingReceivedCheques = useMemo(() => {
-    return cheques.filter(c => c.type === 'received' && c.status === 'pending');
-  }, [cheques]);
+    return scopedCheques.filter(c => c.type === 'received' && c.status === 'pending');
+  }, [scopedCheques]);
 
   const totalPendingReceivedCheques = pendingReceivedCheques.reduce((s, c) => s + c.amount, 0);
 
   const pendingPayableCheques = useMemo(() => {
-    return cheques.filter(c => c.type === 'paid' && c.status === 'pending');
-  }, [cheques]);
+    return scopedCheques.filter(c => c.type === 'paid' && c.status === 'pending');
+  }, [scopedCheques]);
 
   const totalPendingPayableCheques = pendingPayableCheques.reduce((s, c) => s + c.amount, 0);
 
@@ -171,7 +197,17 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
             <Activity size={24} />
           </div>
           <div>
-            <h2 className="text-xl font-bold text-slate-800">داشبورد شاخص‌های کلیدی مالی و سودآوری (Financial KPIs)</h2>
+            <h2 className="text-xl font-bold text-slate-800 flex flex-wrap items-center gap-2">
+              <span>داشبورد شاخص‌های کلیدی مالی و سودآوری (Financial KPIs)</span>
+              {activeFiscalYear && (
+                <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-bold ${
+                  isClosedYear ? 'bg-amber-100 text-amber-900' : 'bg-blue-50 text-blue-700'
+                }`}>
+                  {isClosedYear && <Lock size={11} />}
+                  <span>{activeFiscalYear.title}</span>
+                </span>
+              )}
+            </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               نمای جامع و هوشمند سلامت اقتصادی، سرمایه در گردش، ساختار هزینه‌ها و بازدهی کسب‌وکار
             </p>
@@ -185,7 +221,7 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
               onClick={() => setTimeRange('month')}
               className={`px-3 py-1.5 rounded-lg transition-all ${timeRange === 'month' ? 'bg-white shadow-xs text-blue-600 font-bold' : 'text-slate-600 hover:text-slate-900'}`}
             >
-              ماه جاری
+              ماه دوره
             </button>
             <button
               onClick={() => setTimeRange('quarter')}
@@ -197,7 +233,7 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
               onClick={() => setTimeRange('year')}
               className={`px-3 py-1.5 rounded-lg transition-all ${timeRange === 'year' ? 'bg-white shadow-xs text-blue-600 font-bold' : 'text-slate-600 hover:text-slate-900'}`}
             >
-              امسال
+              کل سال مالی
             </button>
             <button
               onClick={() => setTimeRange('all')}
@@ -251,7 +287,9 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
         {/* 2. Total Liquidity */}
         <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs relative overflow-hidden group hover:border-emerald-400 transition-all">
           <div className="flex items-center justify-between mb-3">
-            <span className="text-xs font-bold text-slate-500">نقدینگی زنده (بانک و صندوق)</span>
+            <span className="text-xs font-bold text-slate-500">
+              {isClosedYear ? 'نقدینگی پایان سال مالی (بانک و صندوق)' : 'نقدینگی زنده (بانک و صندوق)'}
+            </span>
             <div className="p-2 rounded-xl bg-blue-50 text-blue-600">
               <Wallet size={18} />
             </div>

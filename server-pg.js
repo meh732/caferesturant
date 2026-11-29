@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import pg from 'pg';
@@ -37,7 +38,8 @@ export const ALLOWED_TABLES = new Set([
   'journalEntries',
   'customerWalletTransactions',
   'waiterCalls',
-  'activityLogs'
+  'activityLogs',
+  'fiscalYears'
 ]);
 
 function isValidTableName(name) {
@@ -169,10 +171,45 @@ async function ensureSchema(client) {
       backup_type TEXT NOT NULL,
       db_version BIGINT NOT NULL,
       stats JSONB NOT NULL DEFAULT '{}'::jsonb,
-      payload JSONB NOT NULL,
+      payload JSONB,
+      payload_gz BYTEA,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE arka_backups ADD COLUMN IF NOT EXISTS payload_gz BYTEA;
+    ALTER TABLE arka_backups ALTER COLUMN payload DROP NOT NULL;
   `);
+}
+
+const PRESERVE_ARRAY_KEYS = new Set(['items', 'lines', 'ingredients', 'permissions', 'attachments', 'changes']);
+
+export function compactRecordPayload(val) {
+  if (val === null || val === undefined) return val;
+  if (val instanceof Date) return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => compactRecordPayload(item));
+  }
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v === null || v === undefined) continue;
+      if (typeof v === 'string' && v === '' && !PRESERVE_ARRAY_KEYS.has(k)) continue;
+      if (Array.isArray(v)) {
+        if (v.length === 0 && !PRESERVE_ARRAY_KEYS.has(k)) continue;
+        out[k] = v.map((item) => compactRecordPayload(item));
+        continue;
+      }
+      if (typeof v === 'object' && !(v instanceof Date)) {
+        const nested = compactRecordPayload(v);
+        if (Object.keys(nested).length > 0 || k === 'receiptSettings' || k === 'permissions') {
+          out[k] = nested;
+        }
+        continue;
+      }
+      out[k] = v;
+    }
+    return out;
+  }
+  return val;
 }
 
 function readJsonCandidate(filePath) {
@@ -253,13 +290,14 @@ async function writeFullStateTx(client, state, { recordSnapshotType = null } = {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (!row || typeof row !== 'object') continue;
-      const recordId = extractRecordId(tableName, row, i);
+      const compactedRow = compactRecordPayload(row);
+      const recordId = extractRecordId(tableName, compactedRow, i);
       await client.query(
         `INSERT INTO arka_records (table_name, record_id, payload, updated_at)
          VALUES ($1, $2, $3::jsonb, NOW())
          ON CONFLICT (table_name, record_id)
          DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-        [tableName, recordId, JSON.stringify(row)]
+        [tableName, recordId, JSON.stringify(compactedRow)]
       );
     }
   }
@@ -276,20 +314,23 @@ async function writeFullStateTx(client, state, { recordSnapshotType = null } = {
 
   if (recordSnapshotType) {
     const stats = computeStats(data);
+    const snapshotJson = JSON.stringify({
+      version,
+      lastUpdated,
+      exportedAt: new Date().toISOString(),
+      storageEngine: 'postgresql',
+      data
+    });
+    const gzBuffer = zlib.gzipSync(Buffer.from(snapshotJson, 'utf-8'), { level: 9 });
     await client.query(
-      `INSERT INTO arka_backups (backup_type, db_version, stats, payload)
-       VALUES ($1, $2, $3::jsonb, $4::jsonb)`,
-      [
-        String(recordSnapshotType),
-        version,
-        JSON.stringify(stats),
-        JSON.stringify({ version, lastUpdated, exportedAt: new Date().toISOString(), storageEngine: 'postgresql', data })
-      ]
+      `INSERT INTO arka_backups (backup_type, db_version, stats, payload, payload_gz)
+       VALUES ($1, $2, $3::jsonb, NULL, $4)`,
+      [String(recordSnapshotType), version, JSON.stringify(stats), gzBuffer]
     );
-    // Retain latest 30 snapshots inside PG table to prevent unbounded disk bloat
+    // Retain latest 3 compressed snapshots inside PG table to prevent unbounded disk bloat
     await client.query(
       `DELETE FROM arka_backups
-       WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 30)`
+       WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 3)`
     );
   }
 }
@@ -367,13 +408,14 @@ export async function upsertTablesToPg(tablesObj, deletedMap = {}, meta = {}) {
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i];
           if (!row || typeof row !== 'object') continue;
-          const recordId = extractRecordId(tableName, row, i);
+          const compactedRow = compactRecordPayload(row);
+          const recordId = extractRecordId(tableName, compactedRow, i);
           await client.query(
             `INSERT INTO arka_records (table_name, record_id, payload, updated_at)
              VALUES ($1, $2, $3::jsonb, NOW())
              ON CONFLICT (table_name, record_id)
              DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-            [tableName, recordId, JSON.stringify(row)]
+            [tableName, recordId, JSON.stringify(compactedRow)]
           );
         }
       }
@@ -432,26 +474,23 @@ export async function recordPgBackupSnapshot(backupType, state) {
   const data = state?.data || {};
   const version = Number(state?.version || 1);
   const stats = computeStats(data);
+  const snapshotJson = JSON.stringify({
+    version,
+    lastUpdated: Number(state?.lastUpdated || Date.now()),
+    exportedAt: new Date().toISOString(),
+    storageEngine: 'postgresql',
+    data
+  });
+  const gzBuffer = zlib.gzipSync(Buffer.from(snapshotJson, 'utf-8'), { level: 9 });
   const res = await pool.query(
-    `INSERT INTO arka_backups (backup_type, db_version, stats, payload)
-     VALUES ($1, $2, $3::jsonb, $4::jsonb)
+    `INSERT INTO arka_backups (backup_type, db_version, stats, payload, payload_gz)
+     VALUES ($1, $2, $3::jsonb, NULL, $4)
      RETURNING id, created_at`,
-    [
-      String(backupType || 'manual'),
-      version,
-      JSON.stringify(stats),
-      JSON.stringify({
-        version,
-        lastUpdated: Number(state?.lastUpdated || Date.now()),
-        exportedAt: new Date().toISOString(),
-        storageEngine: 'postgresql',
-        data
-      })
-    ]
+    [String(backupType || 'manual'), version, JSON.stringify(stats), gzBuffer]
   );
   await pool.query(
     `DELETE FROM arka_backups
-     WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 30)`
+     WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 3)`
   );
   return res.rows[0] || null;
 }
@@ -476,6 +515,15 @@ function sqlLiteral(val) {
   return `'${String(val).replace(/'/g, "''")}'`;
 }
 
+function escapePgCopyField(val) {
+  if (val === null || val === undefined) return '\\N';
+  return String(val)
+    .replace(/\\/g, '\\\\')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+}
+
 function buildPortableSqlDumpFromRows(metaRows, recordRows, dbLabel = 'arka_pos') {
   const tableCounts = {};
   for (const tbl of ALLOWED_TABLES) tableCounts[tbl] = 0;
@@ -488,8 +536,8 @@ function buildPortableSqlDumpFromRows(metaRows, recordRows, dbLabel = 'arka_pos'
 
   const exportedAt = new Date().toISOString();
   const lines = [
-    '-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - All Tables & Details)',
-    '-- Format Version: 3 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)',
+    '-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - Compact COPY Format)',
+    '-- Format Version: 4 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)',
     `-- Exported At: ${exportedAt}`,
     `-- Database: ${dbLabel}`,
     `-- Total Tables Covered: ${Object.keys(tableCounts).length} | Total Records: ${recordRows.length}`,
@@ -501,8 +549,9 @@ function buildPortableSqlDumpFromRows(metaRows, recordRows, dbLabel = 'arka_pos'
     'CREATE TABLE IF NOT EXISTS arka_meta (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());',
     'CREATE TABLE IF NOT EXISTS arka_records (table_name TEXT NOT NULL, record_id TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, record_id));',
     'CREATE INDEX IF NOT EXISTS idx_arka_records_table ON arka_records (table_name);',
-    "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
+    "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB, payload_gz BYTEA, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
     '',
+    'TRUNCATE TABLE arka_meta;',
     'TRUNCATE TABLE arka_records;'
   ];
 
@@ -511,7 +560,7 @@ function buildPortableSqlDumpFromRows(metaRows, recordRows, dbLabel = 'arka_pos'
     {
       key: 'backup_manifest',
       value: {
-        formatVersion: 3,
+        formatVersion: 4,
         exportedAt,
         totalTables: Object.keys(tableCounts).length,
         totalRecords: recordRows.length,
@@ -520,18 +569,21 @@ function buildPortableSqlDumpFromRows(metaRows, recordRows, dbLabel = 'arka_pos'
     }
   ];
 
+  lines.push('COPY arka_meta (key, value) FROM stdin;');
   for (const row of metaWithManifest) {
-    lines.push(
-      `INSERT INTO arka_meta (key, value, updated_at) VALUES (${sqlLiteral(row.key)}, ${sqlLiteral(JSON.stringify(row.value))}::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`
-    );
+    lines.push(`${escapePgCopyField(row.key)}\t${escapePgCopyField(JSON.stringify(row.value))}`);
   }
+  lines.push('\\.');
+  lines.push('');
 
+  lines.push('COPY arka_records (table_name, record_id, payload) FROM stdin;');
   for (const row of recordRows) {
+    const compacted = compactRecordPayload(row.payload);
     lines.push(
-      `INSERT INTO arka_records (table_name, record_id, payload, updated_at) VALUES (${sqlLiteral(row.table_name)}, ${sqlLiteral(row.record_id)}, ${sqlLiteral(JSON.stringify(row.payload))}::jsonb, NOW()) ON CONFLICT (table_name, record_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW();`
+      `${escapePgCopyField(row.table_name)}\t${escapePgCopyField(row.record_id)}\t${escapePgCopyField(JSON.stringify(compacted))}`
     );
   }
-
+  lines.push('\\.');
   lines.push('COMMIT;');
   lines.push('');
   return lines.join('\n');
@@ -812,19 +864,131 @@ export function parseArkaSqlDump(sqlText) {
   return {
     version: Number(meta.db_version || 1),
     lastUpdated: Number(meta.last_updated || Date.now()),
+    meta,
     data,
     restoredTables: restoredTableNames.length,
     totalRecords: parsedRecordCount
   };
 }
 
-export async function restoreSqlDumpToPg(sqlText, { currentVersion = 1, ensureDefaultSeedData = null } = {}) {
+function mergeFiscalYearIntoLiveData(existingData = {}, importedData = {}, fyMeta = {}) {
+  const startMs = fyMeta.startDate ? new Date(fyMeta.startDate).getTime() : 0;
+  const endMs = fyMeta.endDate ? new Date(fyMeta.endDate).getTime() : Number.MAX_SAFE_INTEGER;
+  const fyId = fyMeta.id !== undefined && fyMeta.id !== null ? Number(fyMeta.id) : null;
+  const fyCode = fyMeta.code ? String(fyMeta.code) : '';
+
+  const inRange = (rawDate) => {
+    if (!rawDate) return false;
+    const ms = new Date(rawDate).getTime();
+    return Number.isFinite(ms) && ms >= startMs && ms <= endMs;
+  };
+
+  const merged = {};
+  const MASTER_TABLES = [
+    'categories', 'menuItems', 'settings', 'customers', 'users', 'employees',
+    'restaurantTables', 'warehouses', 'rawMaterials', 'warehouseStocks', 'recipes',
+    'bankAccounts', 'cashBoxes', 'chequeBooks', 'chartOfAccounts', 'rawMaterialCategories',
+    'chatMessages', 'systemNotifications', 'waiterCalls'
+  ];
+
+  for (const tbl of MASTER_TABLES) {
+    const baseRows = Array.isArray(existingData[tbl]) ? existingData[tbl] : [];
+    const incomingRows = Array.isArray(importedData[tbl]) ? importedData[tbl] : [];
+    const byId = new Map();
+    baseRows.forEach((row, idx) => {
+      if (row && typeof row === 'object') byId.set(extractRecordId(tbl, row, idx), row);
+    });
+    incomingRows.forEach((row, idx) => {
+      if (row && typeof row === 'object') byId.set(extractRecordId(tbl, row, idx), row);
+    });
+    merged[tbl] = Array.from(byId.values());
+  }
+
+  // Merge fiscalYears metadata: replace matching id/code while preserving all other years
+  const baseFys = Array.isArray(existingData.fiscalYears) ? existingData.fiscalYears : [];
+  const incomingFys = Array.isArray(importedData.fiscalYears) ? importedData.fiscalYears : [];
+  const keptFys = baseFys.filter((fy) => {
+    if (!fy || typeof fy !== 'object') return false;
+    if (fyId !== null && Number(fy.id) === fyId) return false;
+    if (fyCode && String(fy.code) === fyCode) return false;
+    return true;
+  });
+  merged.fiscalYears = [...keptFys, ...incomingFys];
+
+  // Replace only records inside target fiscal year date bounds for transactional tables
+  const DATE_SCOPED_TABLES = {
+    orders: 'createdAt',
+    expenses: 'date',
+    salaryPayments: 'paymentDate',
+    financialTransactions: 'date',
+    stockTransactions: 'date',
+    warehouseTransfers: 'transferDate',
+    customerWalletTransactions: 'date',
+    activityLogs: 'createdAt',
+    networkOrders: 'createdAt'
+  };
+
+  for (const [tbl, dateField] of Object.entries(DATE_SCOPED_TABLES)) {
+    const baseRows = Array.isArray(existingData[tbl]) ? existingData[tbl] : [];
+    const incomingRows = Array.isArray(importedData[tbl]) ? importedData[tbl] : [];
+    const preserved = baseRows.filter((row) => !inRange(row?.[dateField] || row?.createdAt));
+    merged[tbl] = [...preserved, ...incomingRows];
+  }
+
+  // Journal entries: scope by fiscalYearId first, else date window
+  const baseJournals = Array.isArray(existingData.journalEntries) ? existingData.journalEntries : [];
+  const incomingJournals = Array.isArray(importedData.journalEntries) ? importedData.journalEntries : [];
+  const keptJournals = baseJournals.filter((je) => {
+    if (fyId !== null && je?.fiscalYearId !== undefined && je?.fiscalYearId !== null) {
+      return Number(je.fiscalYearId) !== fyId;
+    }
+    return !inRange(je?.date);
+  });
+  merged.journalEntries = [...keptJournals, ...incomingJournals];
+
+  // Cheques: merge cleanly so carried-forward cheques from other years aren't dropped
+  const baseCheques = Array.isArray(existingData.cheques) ? existingData.cheques : [];
+  const incomingCheques = Array.isArray(importedData.cheques) ? importedData.cheques : [];
+  const incomingChequeIds = new Set(incomingCheques.map((c) => c?.id).filter((id) => id !== undefined && id !== null));
+  const keptCheques = baseCheques.filter((ch) => {
+    if (!ch || typeof ch !== 'object') return false;
+    if (ch.id !== undefined && ch.id !== null && incomingChequeIds.has(ch.id)) return false;
+    const ownedByTargetFy =
+      (fyId !== null && Number(ch.fiscalYearId) === fyId) ||
+      (!ch.fiscalYearId && inRange(ch.issueDate || ch.dueDate));
+    return !ownedByTargetFy;
+  });
+  merged.cheques = [...keptCheques, ...incomingCheques];
+
+  return merged;
+}
+
+export async function restoreSqlDumpToPg(sqlText, { currentVersion = 1, ensureDefaultSeedData = null, fallbackData = null } = {}) {
   const parsed = parseArkaSqlDump(sqlText);
   const nextVersion = Math.max(Number(currentVersion || 1), Number(parsed.version || 1)) + 100;
+
+  const isFiscalYearScope = parsed.meta?.backup_scope === 'fiscal_year' && parsed.meta?.fiscal_year_meta;
+  let finalData = parsed.data;
+  let scope = 'full';
+  let fiscalYearCode = null;
+
+  if (isFiscalYearScope) {
+    scope = 'fiscal_year';
+    fiscalYearCode = parsed.meta.fiscal_year_meta?.code ? String(parsed.meta.fiscal_year_meta.code) : null;
+    let liveData = fallbackData;
+    if (isPostgresActive()) {
+      const currentLiveState = await loadStateFromPg().catch(() => null);
+      if (currentLiveState?.data) {
+        liveData = currentLiveState.data;
+      }
+    }
+    finalData = mergeFiscalYearIntoLiveData(liveData || {}, parsed.data, parsed.meta.fiscal_year_meta);
+  }
+
   const restoredState = {
     version: nextVersion,
     lastUpdated: Date.now(),
-    data: parsed.data
+    data: finalData
   };
 
   if (typeof ensureDefaultSeedData === 'function') {
@@ -835,17 +999,19 @@ export async function restoreSqlDumpToPg(sqlText, { currentVersion = 1, ensureDe
     // Take mandatory safety snapshot of current live PostgreSQL state BEFORE replacing it
     const currentLiveState = await loadStateFromPg().catch(() => null);
     if (currentLiveState) {
-      await recordPgBackupSnapshot('pre_sql_restore_safety', currentLiveState).catch(() => {});
+      await recordPgBackupSnapshot(isFiscalYearScope ? 'pre_fy_restore_safety' : 'pre_sql_restore_safety', currentLiveState).catch(() => {});
     }
-    await saveFullStateToPg(restoredState, { recordSnapshotType: 'sql_restore_commit' });
+    await saveFullStateToPg(restoredState, { recordSnapshotType: isFiscalYearScope ? 'fy_sql_restore_commit' : 'sql_restore_commit' });
   }
 
   const stats = computeStats(restoredState.data);
   return {
     state: restoredState,
     stats,
+    scope,
+    fiscalYearCode,
     restoredTables: Object.keys(stats.tableCounts || {}).length,
-    totalRecords: stats.totalRecords,
+    totalRecords: isFiscalYearScope ? parsed.totalRecords : stats.totalRecords,
     storageEngine: isPostgresActive() ? 'postgresql' : 'memory-fallback'
   };
 }
@@ -891,6 +1057,14 @@ export async function getPgStatus(fallbackState = null) {
       'SELECT COUNT(*)::int AS cnt, MAX(created_at) AS last_at FROM arka_backups'
     );
 
+    const sizeRes = await pool.query(
+      `SELECT pg_database_size(current_database())::bigint AS db_bytes,
+              pg_total_relation_size('arka_records')::bigint AS records_bytes,
+              pg_total_relation_size('arka_backups')::bigint AS backups_bytes`
+    ).catch(() => ({ rows: [{}] }));
+
+    const sizeRow = sizeRes.rows[0] || {};
+
     return {
       engine: 'postgresql',
       connected: true,
@@ -901,6 +1075,9 @@ export async function getPgStatus(fallbackState = null) {
       tables,
       lastBackupAt: bkRes.rows[0]?.last_at || null,
       backupCount: bkRes.rows[0]?.cnt || 0,
+      dbSizeBytes: Number(sizeRow.db_bytes || 0),
+      recordsSizeBytes: Number(sizeRow.records_bytes || 0),
+      backupsSizeBytes: Number(sizeRow.backups_bytes || 0),
       migrationInfo
     };
   } catch (err) {
@@ -911,6 +1088,73 @@ export async function getPgStatus(fallbackState = null) {
       error: err.message
     };
   }
+}
+
+export async function compactPgStorage() {
+  if (!isPostgresActive()) {
+    return { active: false, beforeBytes: 0, afterBytes: 0, compactedRecords: 0, purgedSnapshots: 0 };
+  }
+
+  const beforeSizeRes = await pool.query(
+    `SELECT pg_total_relation_size('arka_records')::bigint + pg_total_relation_size('arka_backups')::bigint AS total_bytes`
+  ).catch(() => ({ rows: [{ total_bytes: 0 }] }));
+  const beforeBytes = Number(beforeSizeRes.rows[0]?.total_bytes || 0);
+
+  let compactedRecords = 0;
+  let purgedSnapshots = 0;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // 1. Keep at most 3 snapshots and gzip any legacy uncompressed snapshots
+    const delRes = await client.query(
+      `DELETE FROM arka_backups WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 3)`
+    );
+    purgedSnapshots = delRes.rowCount || 0;
+
+    const legacyBackups = await client.query(
+      `SELECT id, payload FROM arka_backups WHERE payload IS NOT NULL AND payload_gz IS NULL`
+    );
+    for (const bk of legacyBackups.rows) {
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify(bk.payload), 'utf-8'), { level: 9 });
+      await client.query(`UPDATE arka_backups SET payload = NULL, payload_gz = $2 WHERE id = $1`, [bk.id, gz]);
+    }
+
+    // 2. Compact arka_records payloads (strip redundant null/empty strings without losing any field data)
+    const recRes = await client.query(`SELECT table_name, record_id, payload FROM arka_records`);
+    for (const r of recRes.rows) {
+      const origStr = JSON.stringify(r.payload);
+      const compacted = compactRecordPayload(r.payload);
+      const nextStr = JSON.stringify(compacted);
+      if (nextStr.length < origStr.length) {
+        await client.query(
+          `UPDATE arka_records SET payload = $3::jsonb, updated_at = NOW() WHERE table_name = $1 AND record_id = $2`,
+          [r.table_name, r.record_id, nextStr]
+        );
+        compactedRecords++;
+      }
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  // Reclaim dead tuple & TOAST disk pages outside transaction
+  await pool.query('VACUUM ANALYZE arka_records').catch(() => {});
+  await pool.query('VACUUM ANALYZE arka_backups').catch(() => {});
+  await pool.query('VACUUM ANALYZE arka_meta').catch(() => {});
+
+  const afterSizeRes = await pool.query(
+    `SELECT pg_total_relation_size('arka_records')::bigint + pg_total_relation_size('arka_backups')::bigint AS total_bytes`
+  ).catch(() => ({ rows: [{ total_bytes: 0 }] }));
+  const afterBytes = Number(afterSizeRes.rows[0]?.total_bytes || 0);
+
+  return { active: true, beforeBytes, afterBytes, compactedRecords, purgedSnapshots };
 }
 
 function retireLegacyJsonFile(dbFilePath) {

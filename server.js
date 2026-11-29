@@ -17,6 +17,8 @@ import {
   generatePgSqlDump,
   restoreSqlDumpToPg,
   getPgStatus,
+  compactPgStorage,
+  compactRecordPayload,
   closePostgresPool
 } from './server-pg.js';
 import {
@@ -505,7 +507,7 @@ function saveServerDbJsonFallback() {
   try {
     const tempPath = `${dbFilePath}.tmp`;
     const bakPath = `${dbFilePath}.bak`;
-    const jsonStr = JSON.stringify(serverDbState, null, 2);
+    const jsonStr = JSON.stringify(serverDbState);
 
     // 1. Atomic write to temporary file first
     fs.writeFileSync(tempPath, jsonStr, 'utf-8');
@@ -563,6 +565,35 @@ async function initializeDatabase() {
   }
 }
 
+function capEphemeralTableRows(tableName, rows) {
+  if (!Array.isArray(rows)) return rows;
+  if (tableName === 'systemNotifications' && rows.length > 300) {
+    const unread = rows.filter((r) => !r?.isRead);
+    const read = rows
+      .filter((r) => Boolean(r?.isRead))
+      .sort((a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime());
+    const keepReadCount = Math.max(0, 300 - unread.length);
+    return [...unread, ...read.slice(0, keepReadCount)];
+  }
+  if (tableName === 'waiterCalls' && rows.length > 150) {
+    const pending = rows.filter((r) => r?.status === 'pending');
+    const resolved = rows
+      .filter((r) => r?.status !== 'pending')
+      .sort((a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime());
+    const keepResolvedCount = Math.max(0, 150 - pending.length);
+    return [...pending, ...resolved.slice(0, keepResolvedCount)];
+  }
+  if (tableName === 'networkOrders' && rows.length > 250) {
+    const active = rows.filter((r) => r?.status === 'pending' || r?.status === 'accepted');
+    const finished = rows
+      .filter((r) => r?.status !== 'pending' && r?.status !== 'accepted')
+      .sort((a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime());
+    const keepFinishedCount = Math.max(0, 250 - active.length);
+    return [...active, ...finished.slice(0, keepFinishedCount)];
+  }
+  return rows;
+}
+
 // Smart merge table records by ID (with singleton & natural-key deduplication where appropriate)
 function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tableName = '') {
   if (tableName === 'settings') {
@@ -573,7 +604,7 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
     if (combined.length === 0) return [];
     const merged = combined.reduce((acc, item) => ({ ...acc, ...item }), {});
     merged.id = 1;
-    return [merged];
+    return [compactRecordPayload(merged)];
   }
 
   const deletedSet = new Set((deletedIds || []).map(String));
@@ -588,11 +619,11 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
         if (idStr && deletedSet.has(idStr)) continue;
         const codeStr = String(item.code);
         const prev = byCode.get(codeStr);
-        byCode.set(codeStr, {
+        byCode.set(codeStr, compactRecordPayload({
           ...prev,
           ...item,
           id: item.id || prev?.id || Number(codeStr)
-        });
+        }));
       }
     };
     processList(existingArr);
@@ -612,7 +643,7 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
         const naturalKey = item.tempId ? `temp:${String(item.tempId)}` : `id:${idStr || JSON.stringify(item)}`;
         const prev = byKey.get(naturalKey);
         if (!prev) {
-          byKey.set(naturalKey, item);
+          byKey.set(naturalKey, compactRecordPayload(item));
         } else {
           const prevRank = statusRank[prev.status] || 0;
           const nextRank = statusRank[item.status] || 0;
@@ -623,13 +654,13 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
             winner.completedOrderId = item.completedOrderId || prev.completedOrderId;
             winner.completedInvoiceNumber = item.completedInvoiceNumber || prev.completedInvoiceNumber;
           }
-          byKey.set(naturalKey, winner);
+          byKey.set(naturalKey, compactRecordPayload(winner));
         }
       }
     };
     processOrders(existingArr);
     processOrders(incomingArr);
-    return Array.from(byKey.values());
+    return capEphemeralTableRows('networkOrders', Array.from(byKey.values()));
   }
 
   if (tableName === 'systemNotifications') {
@@ -653,19 +684,19 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
         }
         const prev = byKey.get(naturalKey);
         if (!prev) {
-          byKey.set(naturalKey, item);
+          byKey.set(naturalKey, compactRecordPayload(item));
         } else {
-          byKey.set(naturalKey, {
+          byKey.set(naturalKey, compactRecordPayload({
             ...prev,
             ...item,
             isRead: Boolean(prev.isRead || item.isRead)
-          });
+          }));
         }
       }
     };
     processNotifs(existingArr);
     processNotifs(incomingArr);
-    return Array.from(byKey.values());
+    return capEphemeralTableRows('systemNotifications', Array.from(byKey.values()));
   }
 
   const map = new Map();
@@ -675,7 +706,7 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
       if (!item) continue;
       const key = item.id !== undefined ? String(item.id) : (item.tempId ? String(item.tempId) : JSON.stringify(item));
       if (!deletedSet.has(key)) {
-        map.set(key, item);
+        map.set(key, compactRecordPayload(item));
       }
     }
   }
@@ -685,12 +716,12 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
       if (!item) continue;
       const key = item.id !== undefined ? String(item.id) : (item.tempId ? String(item.tempId) : JSON.stringify(item));
       if (!deletedSet.has(key)) {
-        map.set(key, item);
+        map.set(key, compactRecordPayload(item));
       }
     }
   }
 
-  return Array.from(map.values());
+  return capEphemeralTableRows(tableName, Array.from(map.values()));
 }
 
 // -----------------------------------------------------------------------------
@@ -748,12 +779,26 @@ app.get('/api/db/backup/sql', async (req, res) => {
     }
     const d = new Date();
     const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}-${String(d.getMinutes()).padStart(2, '0')}`;
-    const filename = `ArkaPos_PostgreSQL_Backup_${stamp}.sql`;
-    res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+    const rawBuffer = Buffer.from(sql, 'utf-8');
     res.setHeader('X-Arka-Dump-Method', method);
     res.setHeader('X-Arka-Record-Count', String(recordCount || 0));
+    res.setHeader('X-Arka-Raw-Size', String(rawBuffer.length));
+
+    const wantGzip = String(req.query?.format || '').toLowerCase() === 'gz' || String(req.query?.gzip || '') === '1';
+    if (wantGzip) {
+      const gzBuffer = zlib.gzipSync(rawBuffer, { level: 9 });
+      const gzFilename = `ArkaPos_PostgreSQL_Backup_${stamp}.sql.gz`;
+      res.setHeader('Content-Type', 'application/gzip');
+      res.setHeader('X-Arka-Compressed-Size', String(gzBuffer.length));
+      res.setHeader('Content-Disposition', `attachment; filename="${gzFilename}"`);
+      res.send(gzBuffer);
+      return;
+    }
+
+    const filename = `ArkaPos_PostgreSQL_Backup_${stamp}.sql`;
+    res.setHeader('Content-Type', 'application/sql; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.send(sql);
+    res.send(rawBuffer);
   } catch (err) {
     res.status(500).json({ error: 'Failed to export PostgreSQL SQL dump', details: err.message });
   }
@@ -761,12 +806,15 @@ app.get('/api/db/backup/sql', async (req, res) => {
 
 app.post('/api/db/restore/sql', async (req, res) => {
   try {
-    const sqlText =
-      typeof req.body === 'string'
-        ? req.body
-        : typeof req.body?.sql === 'string'
-        ? req.body.sql
-        : '';
+    let sqlText = '';
+    if (typeof req.body === 'string') {
+      sqlText = req.body;
+    } else if (typeof req.body?.sqlGzipBase64 === 'string' && req.body.sqlGzipBase64.trim()) {
+      const gzBuf = Buffer.from(req.body.sqlGzipBase64.trim(), 'base64');
+      sqlText = zlib.gunzipSync(gzBuf).toString('utf-8');
+    } else if (typeof req.body?.sql === 'string') {
+      sqlText = req.body.sql;
+    }
 
     if (!sqlText || !sqlText.trim()) {
       return res.status(400).json({
@@ -777,7 +825,8 @@ app.post('/api/db/restore/sql', async (req, res) => {
 
     const result = await restoreSqlDumpToPg(sqlText, {
       currentVersion: serverDbState.version || 1,
-      ensureDefaultSeedData
+      ensureDefaultSeedData,
+      fallbackData: serverDbState.data
     });
 
     serverDbState = result.state;
@@ -790,6 +839,8 @@ app.post('/api/db/restore/sql', async (req, res) => {
       status: 'ok',
       version: serverDbState.version,
       lastUpdated: serverDbState.lastUpdated,
+      scope: result.scope || 'full',
+      fiscalYearCode: result.fiscalYearCode || null,
       restoredTables: result.restoredTables,
       totalRecords: result.totalRecords,
       stats: result.stats,
@@ -801,6 +852,66 @@ app.post('/api/db/restore/sql', async (req, res) => {
       status: 'error',
       error: err.message || 'خطا در بازیابی فایل SQL پستگرس'
     });
+  }
+});
+
+app.post('/api/db/compact', async (req, res) => {
+  try {
+    const beforeMemBytes = Buffer.byteLength(JSON.stringify(serverDbState.data || {}), 'utf-8');
+    let compactedRecords = 0;
+    let prunedEphemeral = 0;
+    let totalRecords = 0;
+
+    if (serverDbState.data && typeof serverDbState.data === 'object') {
+      for (const [tableName, rows] of Object.entries(serverDbState.data)) {
+        if (!Array.isArray(rows)) continue;
+        const origCount = rows.length;
+        const capped = capEphemeralTableRows(tableName, rows);
+        if (capped.length < origCount) {
+          prunedEphemeral += origCount - capped.length;
+        }
+        const compactedArr = capped.map((row) => {
+          const origStr = JSON.stringify(row);
+          const nextRow = compactRecordPayload(row);
+          if (JSON.stringify(nextRow).length < origStr.length) {
+            compactedRecords++;
+          }
+          return nextRow;
+        });
+        serverDbState.data[tableName] = compactedArr;
+        totalRecords += compactedArr.length;
+      }
+    }
+
+    serverDbState.version = (serverDbState.version || 1) + 1;
+    serverDbState.lastUpdated = Date.now();
+
+    let pgResult = { active: false, beforeBytes: beforeMemBytes, afterBytes: 0, compactedRecords: 0, purgedSnapshots: 0 };
+    if (isPostgresActive()) {
+      await saveServerDb({ fullReplace: true });
+      pgResult = await compactPgStorage();
+    } else {
+      saveServerDbJsonFallback();
+    }
+
+    const afterMemBytes = Buffer.byteLength(JSON.stringify(serverDbState.data || {}), 'utf-8');
+    broadcastDbChange();
+
+    res.json({
+      ok: true,
+      engine: isPostgresActive() ? 'postgresql' : 'json-fallback',
+      beforeBytes: pgResult.active ? pgResult.beforeBytes : beforeMemBytes,
+      afterBytes: pgResult.active ? pgResult.afterBytes : afterMemBytes,
+      beforePayloadBytes: beforeMemBytes,
+      afterPayloadBytes: afterMemBytes,
+      compactedRecords: Math.max(compactedRecords, pgResult.compactedRecords || 0),
+      purgedSnapshots: pgResult.purgedSnapshots || 0,
+      prunedEphemeral,
+      totalRecords
+    });
+  } catch (err) {
+    console.error('[DB Compact Error]', err.message);
+    res.status(500).json({ ok: false, error: err.message || 'خطا در فشرده‌سازی دیتابیس' });
   }
 });
 
@@ -948,7 +1059,8 @@ app.post('/api/db/reset', async (req, res) => {
         rawMaterialCategories: (Array.isArray(serverDbState?.data?.rawMaterialCategories) && serverDbState.data.rawMaterialCategories.length > 0) ? serverDbState.data.rawMaterialCategories : DEFAULT_RAW_MATERIAL_CATEGORIES,
         journalEntries: [],
         customerWalletTransactions: [],
-        activityLogs: []
+        activityLogs: [],
+        fiscalYears: []
       }
     };
     await saveServerDb({ fullReplace: true, recordSnapshotType: 'post_reset' });
@@ -1242,18 +1354,24 @@ app.post('/api/bot/bale/send', async (req, res) => {
 // Bale - Send Document (Backup File)
 app.post('/api/bot/bale/document', async (req, res) => {
   try {
-    const { token, chatId, fileContent, fileName, caption } = req.body || {};
-    if (!token || !chatId || !fileContent) {
-      return res.status(400).json({ ok: false, error: 'فیلدهای token، chatId و fileContent الزامی هستند.' });
+    const { token, chatId, fileContent, fileContentBase64, fileName, caption } = req.body || {};
+    if (!token || !chatId || (!fileContent && !fileContentBase64)) {
+      return res.status(400).json({ ok: false, error: 'فیلدهای token، chatId و محتوای فایل الزامی هستند.' });
     }
     const cleanToken = String(token).trim();
     const cleanChatId = String(chatId).trim();
 
-    const safeName = String(fileName || 'ArkaPos_PostgreSQL_Backup.sql');
-    const mimeType = safeName.toLowerCase().endsWith('.sql')
+    const safeName = String(fileName || 'ArkaPos_PostgreSQL_Backup.sql.gz');
+    const lowerName = safeName.toLowerCase();
+    const mimeType = lowerName.endsWith('.gz')
+      ? 'application/gzip'
+      : lowerName.endsWith('.sql')
       ? 'application/sql; charset=utf-8'
       : 'application/octet-stream';
-    const blob = new Blob([fileContent], { type: mimeType });
+    const filePayload = fileContentBase64
+      ? Buffer.from(String(fileContentBase64), 'base64')
+      : String(fileContent);
+    const blob = new Blob([filePayload], { type: mimeType });
     const formData = new FormData();
     formData.append('chat_id', cleanChatId);
     formData.append('document', blob, safeName);
@@ -1350,18 +1468,24 @@ app.post('/api/bot/telegram/send', async (req, res) => {
 // Telegram - Send Document (Backup File)
 app.post('/api/bot/telegram/document', async (req, res) => {
   try {
-    const { token, chatId, fileContent, fileName, caption } = req.body || {};
-    if (!token || !chatId || !fileContent) {
-      return res.status(400).json({ ok: false, error: 'فیلدهای token، chatId و fileContent الزامی هستند.' });
+    const { token, chatId, fileContent, fileContentBase64, fileName, caption } = req.body || {};
+    if (!token || !chatId || (!fileContent && !fileContentBase64)) {
+      return res.status(400).json({ ok: false, error: 'فیلدهای token، chatId و محتوای فایل الزامی هستند.' });
     }
     const cleanToken = String(token).trim();
     const cleanChatId = String(chatId).trim();
 
-    const safeName = String(fileName || 'ArkaPos_PostgreSQL_Backup.sql');
-    const mimeType = safeName.toLowerCase().endsWith('.sql')
+    const safeName = String(fileName || 'ArkaPos_PostgreSQL_Backup.sql.gz');
+    const lowerName = safeName.toLowerCase();
+    const mimeType = lowerName.endsWith('.gz')
+      ? 'application/gzip'
+      : lowerName.endsWith('.sql')
       ? 'application/sql; charset=utf-8'
       : 'application/octet-stream';
-    const blob = new Blob([fileContent], { type: mimeType });
+    const filePayload = fileContentBase64
+      ? Buffer.from(String(fileContentBase64), 'base64')
+      : String(fileContent);
+    const blob = new Blob([filePayload], { type: mimeType });
     const formData = new FormData();
     formData.append('chat_id', cleanChatId);
     formData.append('document', blob, safeName);
@@ -1882,8 +2006,11 @@ async function answerCallbackQuery(token, platform, queryId) {
 
 async function sendTelegramDocDirect(token, chatId, caption, buffer, filename) {
   try {
-    const safeName = filename || 'ArkaPos_PostgreSQL_Backup.sql';
-    const mimeType = safeName.toLowerCase().endsWith('.sql')
+    const safeName = filename || 'ArkaPos_PostgreSQL_Backup.sql.gz';
+    const lowerName = safeName.toLowerCase();
+    const mimeType = lowerName.endsWith('.gz')
+      ? 'application/gzip'
+      : lowerName.endsWith('.sql')
       ? 'application/sql; charset=utf-8'
       : 'application/octet-stream';
     const formData = new FormData();
@@ -1904,8 +2031,11 @@ async function sendTelegramDocDirect(token, chatId, caption, buffer, filename) {
 
 async function sendBaleDocDirect(token, chatId, caption, buffer, filename) {
   try {
-    const safeName = filename || 'ArkaPos_PostgreSQL_Backup.sql';
-    const mimeType = safeName.toLowerCase().endsWith('.sql')
+    const safeName = filename || 'ArkaPos_PostgreSQL_Backup.sql.gz';
+    const lowerName = safeName.toLowerCase();
+    const mimeType = lowerName.endsWith('.gz')
+      ? 'application/gzip'
+      : lowerName.endsWith('.sql')
       ? 'application/sql; charset=utf-8'
       : 'application/octet-stream';
     const formData = new FormData();
@@ -1924,7 +2054,7 @@ async function sendBaleDocDirect(token, chatId, caption, buffer, filename) {
 }
 
 // ------------------------------------------------------------------------------
-// 7. 24/7 AUTONOMOUS POSTGRESQL (.SQL) BACKUP DISPATCHER
+// 7. 24/7 AUTONOMOUS POSTGRESQL (.SQL.GZ) BACKUP DISPATCHER
 // ------------------------------------------------------------------------------
 async function dispatchServerAutoBackup(isManual = false, targetChatId = null, targetPlatform = null) {
   const activeSettings = (serverDbState.data.settings || [])[0];
@@ -1942,24 +2072,25 @@ async function dispatchServerAutoBackup(isManual = false, targetChatId = null, t
   const warehouses = liveData.warehouses || [];
   const recipes = liveData.recipes || [];
 
-  const buffer = Buffer.from(sql, 'utf-8');
+  const rawBuffer = Buffer.from(sql, 'utf-8');
+  const buffer = zlib.gzipSync(rawBuffer, { level: 9 });
   const d = new Date();
   const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}-${String(d.getMinutes()).padStart(2, '0')}`;
-  const filename = `ArkaPos_PostgreSQL_Backup_${dateStr}.sql`;
+  const filename = `ArkaPos_PostgreSQL_Backup_${dateStr}.sql.gz`;
   const restaurantName = activeSettings.restaurantName || 'آرکا پوز';
   const jalaliStr = getJalaliDateTimeString(d);
   const modeText = isManual ? '⚡️ درخواست دستی / بات' : '⏱ پشتیبان‌گیری دوره‌ای خودکار ۲۴/۷';
   const engineLabel = pgActive ? '🐘 PostgreSQL (تراکنشی ACID)' : '🐘 PostgreSQL SQL Dump';
 
-  const caption = `💾 <b>فایل پشتیبان رسمی PostgreSQL آرکا (.sql)</b>\n\n` +
+  const caption = `💾 <b>فایل پشتیبان فشرده PostgreSQL آرکا (.sql.gz)</b>\n\n` +
     `🏢 مجموعه: <b>${restaurantName}</b>\n` +
     `🗄 موتور دیتابیس: <b>${engineLabel}</b>\n` +
-    `📄 فرمت فایل: <code>PostgreSQL SQL (.sql)</code>\n` +
+    `📄 فرمت فایل: <code>PostgreSQL SQL Gzip (.sql.gz)</code>\n` +
     `📅 زمان تهیه: <code>${jalaliStr}</code>\n` +
     `🔖 نوع: ${modeText}\n` +
     `📊 آمار: <b>${orders.length}</b> فاکتور | <b>${menuItems.length}</b> محصول | <b>${recipes.length}</b> فرمول | <b>${warehouses.length}</b> انبار | کل رکوردها: <b>${recordCount}</b>\n` +
-    `💾 حجم فایل: ${(buffer.length / 1024).toFixed(1)} کیلوبایت\n\n` +
-    `🔒 <i>این فایل دامپ کامل و تراکنشی PostgreSQL است و مستقیماً در تنظیمات آرکا (بخش بازیابی) و دستور psql قابل بازگردانی می‌باشد.</i>`;
+    `🗜 حجم فایل فشرده: <b>${(buffer.length / 1024).toFixed(1)} کیلوبایت</b> (حجم خام SQL: ${(rawBuffer.length / 1024).toFixed(1)} KB)\n\n` +
+    `🔒 <i>این فایل دامپ کامل و فشرده PostgreSQL است و مستقیماً در تنظیمات آرکا (بخش بازیابی) قابل بازگردانی می‌باشد.</i>`;
 
   let telegramSent = 0;
   let baleSent = 0;

@@ -12,7 +12,7 @@ import {
   Edit3, Check, ArrowLeft, ArrowRight, UtensilsCrossed, 
   BellRing, Tablet, Lock, GripVertical, ArrowUpToLine, ArrowUp, 
   ArrowDown, Move, Layers, Edit2, Trash2, Phone, Wallet,
-  ChefHat, ClipboardList, Keyboard, CheckCircle2, XCircle, Clock, ShieldCheck, Percent
+  ChefHat, ClipboardList, Keyboard, CheckCircle2, XCircle, Clock, ShieldCheck, Percent, AlertTriangle
 } from 'lucide-react';
 import {
   useWorkspaceFormKeyboardNav,
@@ -28,6 +28,8 @@ import { processOrderPayment } from '../../lib/accountingServices';
 import { recordSaleJournalEntry } from '../../lib/accountingJournalService';
 import { updateNetworkOrderStatus } from '../../lib/networkSync';
 import { useAuth } from '../../context/AuthContext';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import {
   findFinalizedOrderForNetwork,
@@ -81,6 +83,8 @@ const DEFAULT_EMPTY_TAB: OpenTab = {
 
 export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOrder }: POSScreenProps = {}) {
   const { can } = useAuth();
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
+  const [posActionError, setPosActionError] = useState<string | null>(null);
   const categories = useLiveQuery(() => db.categories.toArray());
   const allMenuItems = useLiveQuery(() => db.menuItems.toArray());
   const allRecipes = useLiveQuery(() => db.recipes.toArray()) || [];
@@ -668,19 +672,29 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
     }
 
     if (settings?.requireCustomerPhone && !activeTab.customerPhone.trim()) {
-      alert('لطفا شماره موبایل مشتری را وارد کنید.');
+      setPosActionError('لطفا شماره موبایل مشتری را وارد کنید.');
       return;
     }
 
-    setIsPaymentModalOpen(true);
+    try {
+      setPosActionError(null);
+      await assertFiscalYearOpenForDate(new Date(), 'ثبت فاکتور فروش جدید در صندوق');
+      setIsPaymentModalOpen(true);
+    } catch (err: any) {
+      setPosActionError(err?.message || 'سال مالی جاری بسته است و امکان ثبت فاکتور جدید وجود ندارد.');
+    }
   };
 
   const handleConfirmPayment = async (paymentData: POSPaymentData) => {
     if (isFinalizingOrderRef.current) return;
     isFinalizingOrderRef.current = true;
     setIsPaymentModalOpen(false);
+    setPosActionError(null);
 
     try {
+      const orderCreatedAt = new Date();
+      await assertFiscalYearOpenForDate(orderCreatedAt, 'ثبت فاکتور فروش جدید در صندوق');
+
       // Final authoritative anti-double-invoicing check right before persisting Order
       if (activeTab.networkOrderTempId || activeTab.networkOrderId) {
         const check = await checkNetworkOrderInvoicedInDb(activeTab.networkOrderTempId, activeTab.networkOrderId);
@@ -738,7 +752,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
 
       const newOrder: Order = {
         invoiceNumber: nextInvoiceNum,
-        createdAt: new Date(),
+        createdAt: orderCreatedAt,
         customerId,
         customerPhone: phone,
         customerName: name,
@@ -860,9 +874,9 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
       });
       setShowCartOnMobile(false);
       
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error saving order', err);
-      alert('خطا در ثبت سفارش');
+      setPosActionError(err?.message || 'خطا در ثبت سفارش');
     } finally {
       isFinalizingOrderRef.current = false;
     }
@@ -1324,6 +1338,35 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
               <span>تایید و انتقال به تب فاکتور</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Closed Fiscal Year Notice or Inline POS Error */}
+      {isClosedYear && activeFiscalYear && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-amber-900 text-xs font-bold flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <Lock size={14} className="text-amber-600 shrink-0" />
+            <span>
+              سال مالی انتخاب‌شده ({activeFiscalYear.title}) بسته شده است. برای ثبت سفارش جدید، از نوار بالا سال مالی باز را انتخاب کنید.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {posActionError && (
+        <div className="bg-rose-50 border-b border-rose-200 px-4 py-2.5 text-rose-800 text-xs font-bold flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={15} className="text-rose-600 shrink-0" />
+            <span>{posActionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPosActionError(null)}
+            className="p-1 rounded-lg hover:bg-rose-100 text-rose-700 cursor-pointer"
+            aria-label="بستن پیام خطا"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
 

@@ -1,6 +1,8 @@
 import { db, BankAccount, CashBox, Cheque, FinancialTransaction, Order, Expense, SalaryPayment } from './db';
 import { triggerServerDbSync } from './serverSync';
 import { getCurrencyUnit, posToAccountingAmount } from './utils';
+import { assertFiscalYearOpenForDate, findFiscalYearForDate } from './fiscalYearService';
+import { recordChequeJournalEntry } from './accountingJournalService';
 
 /**
  * Generate a sequential or unique transaction number: TX-1001, TX-1002, ...
@@ -155,6 +157,7 @@ export async function processOrderPayment(order: Order): Promise<void> {
 
     // 4. Payment via Cheque (چک دریافتی)
     else if (order.paymentMethod === 'cheque' && order.chequeNumber) {
+      const fy = await findFiscalYearForDate(now);
       const chequeId = await db.cheques.add({
         type: 'received',
         chequeNumber: order.chequeNumber,
@@ -167,6 +170,7 @@ export async function processOrderPayment(order: Order): Promise<void> {
         recipientName: 'فروشگاه من',
         orderId: order.id,
         bankAccountId: order.bankAccountId,
+        fiscalYearId: fy?.id,
         status: 'pending',
         notes: `چک دریافتی بابت تسویه فاکتور فروش شماره ${order.invoiceNumber}`,
         createdAt: now,
@@ -375,6 +379,7 @@ export async function processExpensePayment(expense: Expense): Promise<void> {
 
     // If paid via Cheque (چک پرداختی)
     else if (expense.paymentMethod === 'cheque' && expense.chequeNumber) {
+      const fy = await findFiscalYearForDate(now);
       const chequeId = await db.cheques.add({
         type: 'paid',
         chequeNumber: expense.chequeNumber,
@@ -387,6 +392,7 @@ export async function processExpensePayment(expense: Expense): Promise<void> {
         drawerName: 'فروشگاه من',
         recipientName: expense.supplierOrPerson || 'تأمین‌کننده',
         expenseId: expense.id,
+        fiscalYearId: fy?.id,
         status: 'pending',
         notes: `چک صادره بابت فاکتور ${expense.title}`,
         createdAt: now,
@@ -488,6 +494,7 @@ export async function transferFunds(params: {
   const { sourceType, sourceId, targetType, targetId, amount, date, trackingCode, description } = params;
   if (amount <= 0) throw new Error('مبلغ انتقال باید بیشتر از صفر باشد.');
   if (sourceType === targetType && sourceId === targetId) throw new Error('حساب مبدأ و مقصد نمی‌توانند یکسان باشند.');
+  await assertFiscalYearOpenForDate(date, 'انتقال وجه بین حساب‌ها');
 
   // Fetch source
   let sourceName = '';
@@ -562,6 +569,7 @@ export async function manualDepositOrWithdrawal(params: {
 }): Promise<void> {
   const { action, accountType, accountId, amount, category, date, trackingCode, description } = params;
   if (amount <= 0) throw new Error('مبلغ باید بیشتر از صفر باشد.');
+  await assertFiscalYearOpenForDate(date, 'ثبت واریز یا برداشت دستی');
 
   let accountName = '';
   let newBalance = 0;
@@ -608,7 +616,8 @@ export async function manualDepositOrWithdrawal(params: {
 export async function updateChequeStatus(
   chequeId: number,
   newStatus: Cheque['status'],
-  targetBankAccountId?: number
+  targetBankAccountId?: number,
+  actionDate?: Date
 ): Promise<void> {
   const cheque = await db.cheques.get(chequeId);
   if (!cheque) throw new Error('چک مورد نظر یافت نشد.');
@@ -616,14 +625,17 @@ export async function updateChequeStatus(
   const prevStatus = cheque.status;
   if (prevStatus === newStatus) return;
 
-  const now = new Date();
+  const now = actionDate ? new Date(actionDate) : new Date();
+  const actionFy = await assertFiscalYearOpenForDate(now, 'تغییر وضعیت چک');
   const bankId = targetBankAccountId || cheque.bankAccountId;
+  let bankNameForJournal = cheque.bankName;
 
   // Case 1: Received cheque changed to CLEARED (وصول چک دریافتی به حساب بانکی)
   if (cheque.type === 'received' && newStatus === 'cleared' && prevStatus !== 'cleared') {
     if (!bankId) throw new Error('لطفا حساب بانکی مقصد جهت واریز وجه چک را انتخاب کنید.');
     const bank = await db.bankAccounts.get(bankId);
     if (!bank) throw new Error('حساب بانکی مقصد یافت نشد.');
+    bankNameForJournal = bank.bankName;
 
     const newBal = (bank.balance || 0) + cheque.amount;
     await db.bankAccounts.update(bank.id!, { balance: newBal });
@@ -652,6 +664,7 @@ export async function updateChequeStatus(
     if (!bankId) throw new Error('لطفا حساب بانکی جهت کسر وجه چک را مشخص کنید.');
     const bank = await db.bankAccounts.get(bankId);
     if (!bank) throw new Error('حساب بانکی یافت نشد.');
+    bankNameForJournal = bank.bankName;
 
     const newBal = (bank.balance || 0) - cheque.amount;
     await db.bankAccounts.update(bank.id!, { balance: newBal });
@@ -675,11 +688,29 @@ export async function updateChequeStatus(
     });
   }
 
+  const prevCarried = Array.isArray(cheque.carriedFiscalYearIds) ? cheque.carriedFiscalYearIds : [];
+  const nextCarried =
+    actionFy?.id && cheque.fiscalYearId && Number(cheque.fiscalYearId) !== Number(actionFy.id) && !prevCarried.includes(actionFy.id)
+      ? [...prevCarried, actionFy.id]
+      : cheque.carriedFiscalYearIds;
+
   await db.cheques.update(chequeId, {
     status: newStatus,
     clearedDate: newStatus === 'cleared' ? now : undefined,
     bankAccountId: bankId,
+    carriedFiscalYearIds: nextCarried,
   });
+
+  if (newStatus === 'cleared') {
+    const updated = await db.cheques.get(chequeId);
+    if (updated) {
+      await recordChequeJournalEntry(
+        { ...updated, bankName: bankNameForJournal || updated.bankName },
+        'cleared',
+        { fromStatus: prevStatus, eventDate: now }
+      );
+    }
+  }
 
   triggerServerDbSync(100);
 }
@@ -699,6 +730,8 @@ export async function transferReceivedCheque(params: {
   if (cheque.status !== 'pending') throw new Error('تنها چک‌های در جریان وصول (نزد صندوق) قابل واگذاری هستند.');
   if (!params.transferredTo.trim()) throw new Error('لطفاً نام شخص یا تأمین‌کننده دریافت‌کننده چک را مشخص کنید.');
 
+  const prevStatus = cheque.status;
+  const actionFy = await assertFiscalYearOpenForDate(params.transferredDate, 'خرج و واگذاری چک');
   const txNum = await generateTransactionNumber();
 
   await db.financialTransactions.add({
@@ -717,12 +750,27 @@ export async function transferReceivedCheque(params: {
     createdAt: new Date(),
   });
 
+  const prevCarried = Array.isArray(cheque.carriedFiscalYearIds) ? cheque.carriedFiscalYearIds : [];
+  const nextCarried =
+    actionFy?.id && cheque.fiscalYearId && Number(cheque.fiscalYearId) !== Number(actionFy.id) && !prevCarried.includes(actionFy.id)
+      ? [...prevCarried, actionFy.id]
+      : cheque.carriedFiscalYearIds;
+
   await db.cheques.update(params.chequeId, {
     status: 'transferred',
     transferredTo: params.transferredTo.trim(),
     transferredDate: params.transferredDate,
+    carriedFiscalYearIds: nextCarried,
     notes: params.notes ? `${cheque.notes || ''} | واگذار شد به ${params.transferredTo.trim()}: ${params.notes}`.trim() : cheque.notes,
   });
+
+  const updated = await db.cheques.get(params.chequeId);
+  if (updated) {
+    await recordChequeJournalEntry(updated, 'transferred', {
+      fromStatus: prevStatus,
+      eventDate: params.transferredDate
+    });
+  }
 
   triggerServerDbSync(100);
 }
@@ -742,6 +790,7 @@ export async function bounceCheque(params: {
 
   const prevStatus = cheque.status;
   const now = params.bounceDate || new Date();
+  const actionFy = await assertFiscalYearOpenForDate(now, 'ثبت برگشت چک');
 
   // If this cheque was previously marked as cleared in a bank, reverse the balance!
   if (prevStatus === 'cleared') {
@@ -778,12 +827,27 @@ export async function bounceCheque(params: {
     createdAt: new Date(),
   });
 
+  const prevCarried = Array.isArray(cheque.carriedFiscalYearIds) ? cheque.carriedFiscalYearIds : [];
+  const nextCarried =
+    actionFy?.id && cheque.fiscalYearId && Number(cheque.fiscalYearId) !== Number(actionFy.id) && !prevCarried.includes(actionFy.id)
+      ? [...prevCarried, actionFy.id]
+      : cheque.carriedFiscalYearIds;
+
   await db.cheques.update(params.chequeId, {
     status: 'bounced',
     bounceReason: params.bounceReason,
     bounceDate: now,
     certificateNumber: params.certificateNumber,
+    carriedFiscalYearIds: nextCarried,
   });
+
+  const updated = await db.cheques.get(params.chequeId);
+  if (updated) {
+    await recordChequeJournalEntry(updated, 'bounced', {
+      fromStatus: prevStatus,
+      eventDate: now
+    });
+  }
 
   triggerServerDbSync(100);
 }
@@ -805,6 +869,7 @@ export async function recordPartySettlement(params: {
   const { direction, partyName, amount, paymentMethod, bankAccountId, cashBoxId, date, trackingCode, description } = params;
   if (amount <= 0) throw new Error('مبلغ باید بیشتر از صفر باشد.');
   if (!partyName.trim()) throw new Error('نام طرف‌حساب الزامی است.');
+  await assertFiscalYearOpenForDate(date, 'ثبت تسویه طرف‌حساب');
 
   let accountName = '';
   let balanceAfter = 0;
@@ -1015,6 +1080,7 @@ export async function reverseSalaryPayment(salaryPaymentId: number): Promise<voi
 export async function reverseFinancialTransaction(txId: number): Promise<void> {
   const tx = await db.financialTransactions.get(txId);
   if (!tx) return;
+  await assertFiscalYearOpenForDate(tx.date, 'حذف و برگشت تراکنش بانکی/صندوق');
 
   const amt = tx.amount || 0;
 
@@ -1062,6 +1128,8 @@ export async function updateFinancialTransaction(
   const tx = await db.financialTransactions.get(txId);
   if (!tx) throw new Error('تراکنش مورد نظر یافت نشد.');
   if (updates.amount <= 0) throw new Error('مبلغ تراکنش باید بیشتر از صفر باشد.');
+  await assertFiscalYearOpenForDate(tx.date, 'ویرایش تراکنش بانکی/صندوق');
+  await assertFiscalYearOpenForDate(updates.date, 'انتقال تاریخ تراکنش');
 
   const diff = updates.amount - (tx.amount || 0);
   let newBalanceAfter = tx.balanceAfter;
@@ -1133,6 +1201,7 @@ export async function topUpCustomerWallet(params: {
   if (!customer || !customer.id) throw new Error('مشتری مورد نظر در باشگاه مشتریان یافت نشد.');
 
   const now = params.date || new Date();
+  const topupFy = await assertFiscalYearOpenForDate(now, 'شارژ کیف پول باشگاه مشتریان');
   let targetAccountName = '';
   let bankOrCashBalanceAfter = 0;
 
@@ -1208,6 +1277,8 @@ export async function topUpCustomerWallet(params: {
       status: 'permanent',
       referenceType: 'settlement',
       referenceId: customer.id,
+      fiscalYearId: topupFy?.id,
+      entryNature: 'normal',
       createdBy: 'باشگاه مشتریان',
       totalDebit: amount,
       totalCredit: amount,
@@ -1261,6 +1332,7 @@ export async function settleCustomerCreditDebt(params: {
   if (!customer || !customer.id) throw new Error('مشتری یافت نشد.');
 
   const now = params.date || new Date();
+  const settleFy = await assertFiscalYearOpenForDate(now, 'تسویه بدهی نسیه مشتری');
   const txNum = await generateTransactionNumber();
   let targetAccountName = '';
   let newWalletBalance = customer.walletBalance || 0;
@@ -1340,6 +1412,8 @@ export async function settleCustomerCreditDebt(params: {
       status: 'permanent',
       referenceType: 'settlement',
       referenceId: customer.id,
+      fiscalYearId: settleFy?.id,
+      entryNature: 'normal',
       createdBy: 'باشگاه مشتریان',
       totalDebit: amount,
       totalCredit: amount,

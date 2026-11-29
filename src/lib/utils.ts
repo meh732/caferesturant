@@ -6,6 +6,14 @@ import {
   serverFetch,
   safeTimeoutSignal
 } from './serverSync';
+import {
+  compactRecordForStorage,
+  compressTextToGzipBytes,
+  decompressGzipBytesToText,
+  isGzipBytes,
+  supportsNativeGzip,
+  uint8ArrayToBase64
+} from './dbCompression';
 
 export type CurrencyUnit = 'toman' | 'rial';
 
@@ -192,7 +200,8 @@ const MONEY_FIELDS_BY_TABLE: Record<string, string[]> = {
   cashBoxes: ['initialBalance', 'balance'],
   cheques: ['amount'],
   financialTransactions: ['amount', 'balanceAfter'],
-  journalEntries: ['totalDebit', 'totalCredit']
+  journalEntries: ['totalDebit', 'totalCredit'],
+  fiscalYears: ['netProfitOrLoss']
 };
 
 const QTY_FIELDS_BY_TABLE: Record<string, string[]> = {
@@ -287,6 +296,19 @@ export function sanitizeDbRecord<T = any>(tableName: string, record: T): T {
   return record;
 }
 
+export function compactObjectInPlace(obj: any): void {
+  if (!obj || typeof obj !== 'object' || obj instanceof Date) return;
+  const compacted = compactRecordForStorage(obj);
+  if (!compacted || typeof compacted !== 'object') return;
+  for (const key of Object.keys(obj)) {
+    if (!(key in compacted)) {
+      delete obj[key];
+    } else {
+      obj[key] = (compacted as Record<string, any>)[key];
+    }
+  }
+}
+
 export const formatCurrency = (amount: unknown, unitOverride?: CurrencyUnit): string => {
   const label = getCurrencyLabel(unitOverride);
   const cleanInt = toSafeMoney(amount);
@@ -361,7 +383,8 @@ const ALL_DB_TABLES = [
   'journalEntries',
   'rawMaterialCategories',
   'customerWalletTransactions',
-  'activityLogs'
+  'activityLogs',
+  'fiscalYears'
 ] as const;
 
 function reviveBackupDates(obj: any): any {
@@ -402,15 +425,24 @@ function extractClientRecordId(tableName: string, row: any, idx: number): string
   return `row_${idx}`;
 }
 
+function escapeClientCopyField(val: unknown): string {
+  if (val === null || val === undefined) return '\\N';
+  return String(val)
+    .replace(/\\/g, '\\\\')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+}
+
 /**
- * Exports a complete, cross-version PostgreSQL transactional backup (.sql).
+ * Exports a complete, cross-version PostgreSQL transactional backup (.sql) in compact COPY format.
  * Always prefers live PostgreSQL dump from the central server; generates identical portable SQL from local DB if offline.
  */
 export const exportPostgreSqlDump = async (): Promise<string> => {
   if (typeof window !== 'undefined') {
     try {
       const res = await serverFetch('/api/db/backup/sql', {
-        signal: safeTimeoutSignal(20000)
+        signal: safeTimeoutSignal(25000)
       });
       if (res.ok) {
         const sqlText = await res.text();
@@ -424,8 +456,8 @@ export const exportPostgreSqlDump = async (): Promise<string> => {
   }
 
   const lines: string[] = [
-    '-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - All Tables & Details)',
-    '-- Format Version: 3 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)',
+    '-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - Compact COPY Format)',
+    '-- Format Version: 4 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)',
     `-- Exported At: ${new Date().toISOString()}`,
     '-- Database: arka_pos',
     "SET client_encoding = 'UTF8';",
@@ -435,12 +467,17 @@ export const exportPostgreSqlDump = async (): Promise<string> => {
     'CREATE TABLE IF NOT EXISTS arka_meta (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());',
     'CREATE TABLE IF NOT EXISTS arka_records (table_name TEXT NOT NULL, record_id TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, record_id));',
     'CREATE INDEX IF NOT EXISTS idx_arka_records_table ON arka_records (table_name);',
-    "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
+    "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
     '',
+    'TRUNCATE TABLE arka_meta;',
     'TRUNCATE TABLE arka_records;',
-    `INSERT INTO arka_meta (key, value, updated_at) VALUES ('db_version', '1'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`,
-    `INSERT INTO arka_meta (key, value, updated_at) VALUES ('last_updated', '${Date.now()}'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`,
-    `INSERT INTO arka_meta (key, value, updated_at) VALUES ('is_raw_clean', 'false'::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();`
+    'COPY arka_meta (key, value) FROM stdin;',
+    `db_version\t1`,
+    `last_updated\t${Date.now()}`,
+    `is_raw_clean\tfalse`,
+    '\\.',
+    '',
+    'COPY arka_records (table_name, record_id, payload) FROM stdin;'
   ];
 
   for (const tableName of ALL_DB_TABLES) {
@@ -451,9 +488,10 @@ export const exportPostgreSqlDump = async (): Promise<string> => {
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         if (!row || typeof row !== 'object') continue;
-        const recId = extractClientRecordId(tableName, row, i);
+        const compacted = compactRecordForStorage(row, tableName);
+        const recId = extractClientRecordId(tableName, compacted, i);
         lines.push(
-          `INSERT INTO arka_records (table_name, record_id, payload, updated_at) VALUES (${sqlEscapeLiteral(tableName)}, ${sqlEscapeLiteral(recId)}, ${sqlEscapeLiteral(JSON.stringify(row))}::jsonb, NOW()) ON CONFLICT (table_name, record_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW();`
+          `${escapeClientCopyField(tableName)}\t${escapeClientCopyField(recId)}\t${escapeClientCopyField(JSON.stringify(compacted))}`
         );
       }
     } catch (e) {
@@ -461,9 +499,258 @@ export const exportPostgreSqlDump = async (): Promise<string> => {
     }
   }
 
+  lines.push('\\.');
   lines.push('COMMIT;');
   lines.push('');
   return lines.join('\n');
+};
+
+export interface CompressedBackupExport {
+  blob: Blob;
+  fileName: string;
+  base64: string;
+  isGzip: boolean;
+  rawBytes: number;
+  compressedBytes: number;
+  sqlText: string;
+}
+
+export const exportCompressedSqlBackup = async (): Promise<CompressedBackupExport> => {
+  const sqlText = await exportPostgreSqlDump();
+  const rawBytesArr = new TextEncoder().encode(sqlText);
+  const stamp = new Date().toISOString().split('T')[0];
+
+  if (supportsNativeGzip()) {
+    const gzBytes = await compressTextToGzipBytes(sqlText);
+    const cleanBytes = new Uint8Array(gzBytes);
+    const blob = new Blob([cleanBytes], { type: 'application/gzip' });
+    return {
+      blob,
+      fileName: `ArkaPos_PostgreSQL_Backup_${stamp}.sql.gz`,
+      base64: uint8ArrayToBase64(cleanBytes),
+      isGzip: true,
+      rawBytes: rawBytesArr.length,
+      compressedBytes: cleanBytes.length,
+      sqlText
+    };
+  }
+
+  const blob = new Blob([sqlText], { type: 'application/sql;charset=utf-8' });
+  return {
+    blob,
+    fileName: `ArkaPos_PostgreSQL_Backup_${stamp}.sql`,
+    base64: '',
+    isGzip: false,
+    rawBytes: rawBytesArr.length,
+    compressedBytes: rawBytesArr.length,
+    sqlText
+  };
+};
+
+export interface SqlBackupScopeInfo {
+  scope: 'full' | 'fiscal_year';
+  fiscalYearId?: number;
+  fiscalYearCode?: string;
+  fiscalYearTitle?: string;
+  startDate?: string;
+  endDate?: string;
+  totalRecords: number;
+}
+
+const FISCAL_YEAR_MASTER_TABLES = [
+  'settings',
+  'users',
+  'chartOfAccounts',
+  'categories',
+  'menuItems',
+  'rawMaterialCategories',
+  'rawMaterials',
+  'warehouses',
+  'warehouseStocks',
+  'recipes',
+  'customers',
+  'employees',
+  'bankAccounts',
+  'cashBoxes',
+  'chequeBooks',
+  'restaurantTables'
+] as const;
+
+const FISCAL_YEAR_DATE_TABLE_FIELDS: Record<string, string> = {
+  orders: 'createdAt',
+  expenses: 'date',
+  salaryPayments: 'paymentDate',
+  financialTransactions: 'date',
+  stockTransactions: 'date',
+  warehouseTransfers: 'transferDate',
+  customerWalletTransactions: 'date',
+  activityLogs: 'createdAt',
+  networkOrders: 'createdAt'
+};
+
+export const exportFiscalYearPostgreSqlDump = async (fiscalYearId: number): Promise<{ sqlText: string; fiscalYear: any; recordCount: number }> => {
+  const fy = await db.fiscalYears.get(fiscalYearId);
+  if (!fy) {
+    throw new Error('سال مالی انتخاب‌شده در پایگاه داده یافت نشد.');
+  }
+  const startMs = new Date(fy.startDate).getTime();
+  const endMs = new Date(fy.endDate).getTime();
+  const inFyWindow = (rawDate: any) => {
+    if (!rawDate) return false;
+    const ms = new Date(rawDate).getTime();
+    return Number.isFinite(ms) && ms >= startMs && ms <= endMs;
+  };
+
+  const fyMetaPayload = {
+    id: fy.id,
+    code: fy.code,
+    title: fy.title,
+    startDate: new Date(fy.startDate).toISOString(),
+    endDate: new Date(fy.endDate).toISOString(),
+    status: fy.status
+  };
+
+  const lines: string[] = [
+    `-- Arka POS PostgreSQL Fiscal Year Backup (${fy.title} - ${fy.code})`,
+    '-- Format Version: 4 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)',
+    `-- Backup Scope: fiscal_year (${fy.code})`,
+    `-- Exported At: ${new Date().toISOString()}`,
+    '-- Database: arka_pos',
+    "SET client_encoding = 'UTF8';",
+    'SET standard_conforming_strings = on;',
+    'BEGIN;',
+    '',
+    'CREATE TABLE IF NOT EXISTS arka_meta (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());',
+    'CREATE TABLE IF NOT EXISTS arka_records (table_name TEXT NOT NULL, record_id TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, record_id));',
+    'CREATE INDEX IF NOT EXISTS idx_arka_records_table ON arka_records (table_name);',
+    '',
+    'COPY arka_meta (key, value) FROM stdin;',
+    `db_version\t1`,
+    `last_updated\t${Date.now()}`,
+    `is_raw_clean\tfalse`,
+    `backup_scope\t"fiscal_year"`,
+    `fiscal_year_meta\t${escapeClientCopyField(JSON.stringify(fyMetaPayload))}`,
+    '\\.',
+    '',
+    'COPY arka_records (table_name, record_id, payload) FROM stdin;'
+  ];
+
+  let recordCount = 0;
+  const pushRow = (tableName: string, row: any, idx: number) => {
+    const compacted = compactRecordForStorage(row, tableName);
+    const recId = extractClientRecordId(tableName, compacted, idx);
+    lines.push(
+      `${escapeClientCopyField(tableName)}\t${escapeClientCopyField(recId)}\t${escapeClientCopyField(JSON.stringify(compacted))}`
+    );
+    recordCount++;
+  };
+
+  // 1. Selected Fiscal Year row
+  pushRow('fiscalYears', fy, 0);
+
+  // 2. Shared catalog/master tables
+  for (const tbl of FISCAL_YEAR_MASTER_TABLES) {
+    try {
+      const rows = await (db as any)[tbl].toArray();
+      rows.forEach((row: any, idx: number) => {
+        if (row && typeof row === 'object') pushRow(tbl, row, idx);
+      });
+    } catch {}
+  }
+
+  // 3. Date-scoped transactional tables strictly inside [fy.startDate .. fy.endDate]
+  for (const [tbl, dateField] of Object.entries(FISCAL_YEAR_DATE_TABLE_FIELDS)) {
+    try {
+      const rows = await (db as any)[tbl].toArray();
+      let idx = 0;
+      for (const row of rows) {
+        if (row && typeof row === 'object' && inFyWindow(row[dateField] || row.createdAt)) {
+          pushRow(tbl, row, idx++);
+        }
+      }
+    } catch {}
+  }
+
+  // 4. Journal entries belonging to this fiscal year
+  try {
+    const journals = await db.journalEntries.toArray();
+    let idx = 0;
+    for (const je of journals) {
+      const belongs =
+        je.fiscalYearId !== undefined && je.fiscalYearId !== null
+          ? Number(je.fiscalYearId) === Number(fy.id)
+          : inFyWindow(je.date);
+      if (belongs) pushRow('journalEntries', je, idx++);
+    }
+  } catch {}
+
+  // 5. Cheques belonging to or carried into this fiscal year
+  try {
+    const cheques = await db.cheques.toArray();
+    let idx = 0;
+    for (const ch of cheques) {
+      const belongs =
+        Number(ch.fiscalYearId) === Number(fy.id) ||
+        (Array.isArray(ch.carriedFiscalYearIds) && ch.carriedFiscalYearIds.includes(Number(fy.id))) ||
+        inFyWindow(ch.issueDate) ||
+        inFyWindow(ch.dueDate) ||
+        inFyWindow(ch.clearedDate) ||
+        inFyWindow(ch.bounceDate) ||
+        inFyWindow(ch.transferredDate);
+      if (belongs) pushRow('cheques', ch, idx++);
+    }
+  } catch {}
+
+  lines.push('\\.');
+  lines.push('COMMIT;');
+  lines.push('');
+  return { sqlText: lines.join('\n'), fiscalYear: fy, recordCount };
+};
+
+export const exportFiscalYearCompressedBackup = async (fiscalYearId: number): Promise<CompressedBackupExport & { fiscalYear: any; recordCount: number }> => {
+  const { sqlText, fiscalYear, recordCount } = await exportFiscalYearPostgreSqlDump(fiscalYearId);
+  const rawBytesArr = new TextEncoder().encode(sqlText);
+  const stamp = new Date().toISOString().split('T')[0];
+  const safeCode = String(fiscalYear.code || 'FY').replace(/[^a-zA-Z0-9_-]/g, '');
+
+  if (supportsNativeGzip()) {
+    const gzBytes = await compressTextToGzipBytes(sqlText);
+    const cleanBytes = new Uint8Array(gzBytes);
+    const blob = new Blob([cleanBytes], { type: 'application/gzip' });
+    return {
+      blob,
+      fileName: `ArkaPos_FY_${safeCode}_Backup_${stamp}.sql.gz`,
+      base64: uint8ArrayToBase64(cleanBytes),
+      isGzip: true,
+      rawBytes: rawBytesArr.length,
+      compressedBytes: cleanBytes.length,
+      sqlText,
+      fiscalYear,
+      recordCount
+    };
+  }
+
+  const blob = new Blob([sqlText], { type: 'application/sql;charset=utf-8' });
+  return {
+    blob,
+    fileName: `ArkaPos_FY_${safeCode}_Backup_${stamp}.sql`,
+    base64: '',
+    isGzip: false,
+    rawBytes: rawBytesArr.length,
+    compressedBytes: rawBytesArr.length,
+    sqlText,
+    fiscalYear,
+    recordCount
+  };
+};
+
+export const decodeBackupFileContent = async (file: File): Promise<string> => {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (isGzipBytes(bytes)) {
+    return decompressGzipBytesToText(bytes);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
 };
 
 function parseClientSqlValuesFromInsertLine(line: string): string[] {
@@ -548,31 +835,281 @@ function unescapeClientCopyField(field: string): string | null {
   return out;
 }
 
-/**
- * Restores a PostgreSQL .sql backup file directly into the central PostgreSQL server
- * and refreshes local IndexedDB cache immediately. Falls back to safe offline SQL parsing if no server is reachable.
- */
-export const importSqlBackup = async (
+function parseArkaSqlClient(sqlText: string): { meta: Record<string, any>; tablesData: Record<string, any[]>; parsedRowsCount: number } {
+  const cleanSql = (sqlText || '').replace(/^\uFEFF/, '');
+  const lines = cleanSql.split(/\r?\n/);
+  const tablesData: Record<string, any[]> = {};
+  for (const tbl of ALL_DB_TABLES) {
+    tablesData[tbl] = [];
+  }
+  const meta: Record<string, any> = {};
+  let parsedRowsCount = 0;
+  let copyMode: null | 'meta' | 'records' = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (copyMode) {
+      if (trimmed === '\\.') {
+        copyMode = null;
+        continue;
+      }
+      const cols = rawLine.split('\t');
+      if (copyMode === 'meta' && cols.length >= 2) {
+        const key = unescapeClientCopyField(cols[0]);
+        const valRaw = unescapeClientCopyField(cols[1]);
+        if (key && valRaw !== null) {
+          try {
+            meta[key] = JSON.parse(valRaw);
+          } catch {
+            meta[key] = valRaw;
+          }
+        }
+      } else if (copyMode === 'records' && cols.length >= 3) {
+        const tableName = unescapeClientCopyField(cols[0]);
+        const payloadRaw = unescapeClientCopyField(cols[2]);
+        if (tableName && payloadRaw && (ALL_DB_TABLES as readonly string[]).includes(tableName)) {
+          try {
+            const obj = JSON.parse(payloadRaw);
+            if (obj && typeof obj === 'object') {
+              if (!tablesData[tableName]) tablesData[tableName] = [];
+              tablesData[tableName].push(obj);
+              parsedRowsCount++;
+            }
+          } catch {}
+        }
+      }
+      continue;
+    }
+
+    if (!trimmed || trimmed.startsWith('--')) continue;
+    if (/^COPY\s+(?:public\.)?"?arka_meta"?\s*\(/i.test(trimmed) && /\bFROM\s+stdin\s*;$/i.test(trimmed)) {
+      copyMode = 'meta';
+      continue;
+    }
+    if (/^COPY\s+(?:public\.)?"?arka_records"?\s*\(/i.test(trimmed) && /\bFROM\s+stdin\s*;$/i.test(trimmed)) {
+      copyMode = 'records';
+      continue;
+    }
+    if (/^INSERT\s+INTO\s+(?:public\.)?"?arka_meta"?\s*\([^)]*\)\s*VALUES\s*\(/i.test(trimmed)) {
+      const vals = parseClientSqlValuesFromInsertLine(trimmed);
+      if (vals.length >= 2) {
+        try {
+          meta[vals[0]] = JSON.parse(vals[1]);
+        } catch {
+          meta[vals[0]] = vals[1];
+        }
+      }
+      continue;
+    }
+    if (/^INSERT\s+INTO\s+(?:public\.)?"?arka_records"?\s*\([^)]*\)\s*VALUES\s*\(/i.test(trimmed)) {
+      const vals = parseClientSqlValuesFromInsertLine(trimmed);
+      if (vals.length >= 3 && (ALL_DB_TABLES as readonly string[]).includes(vals[0])) {
+        try {
+          const obj = JSON.parse(vals[2]);
+          if (obj && typeof obj === 'object') {
+            if (!tablesData[vals[0]]) tablesData[vals[0]] = [];
+            tablesData[vals[0]].push(obj);
+            parsedRowsCount++;
+          }
+        } catch {}
+      }
+    }
+  }
+
+  return { meta, tablesData, parsedRowsCount };
+}
+
+export const inspectSqlBackupScope = (sqlText: string): SqlBackupScopeInfo => {
+  const { meta, parsedRowsCount } = parseArkaSqlClient(sqlText);
+  if (meta?.backup_scope === 'fiscal_year' && meta?.fiscal_year_meta) {
+    const fm = meta.fiscal_year_meta;
+    return {
+      scope: 'fiscal_year',
+      fiscalYearId: fm.id !== undefined ? Number(fm.id) : undefined,
+      fiscalYearCode: fm.code ? String(fm.code) : undefined,
+      fiscalYearTitle: fm.title ? String(fm.title) : undefined,
+      startDate: fm.startDate ? String(fm.startDate) : undefined,
+      endDate: fm.endDate ? String(fm.endDate) : undefined,
+      totalRecords: parsedRowsCount
+    };
+  }
+  return { scope: 'full', totalRecords: parsedRowsCount };
+};
+
+export const importFiscalYearSqlBackup = async (
   sqlText: string
-): Promise<{ restoredTables: number; totalRecords: number; storageEngine: string }> => {
+): Promise<{ restoredTables: number; totalRecords: number; storageEngine: string; scope: 'fiscal_year'; fiscalYearCode?: string }> => {
   const cleanSql = (sqlText || '').replace(/^\uFEFF/, '');
   if (!cleanSql.trim()) {
     throw new Error('فایل بکاپ SQL خالی است.');
   }
 
-  // 1. Primary path: Restore atomically on the PostgreSQL server via POST /api/db/restore/sql
+  const { meta, tablesData, parsedRowsCount } = parseArkaSqlClient(cleanSql);
+  if (parsedRowsCount === 0) {
+    throw new Error('هیچ رکورد معتبر آرکا در فایل بکاپ یافت نشد.');
+  }
+  const fyMeta = meta?.fiscal_year_meta || tablesData.fiscalYears?.[0];
+  if (!fyMeta?.startDate || !fyMeta?.endDate) {
+    throw new Error('اطلاعات محدوده سال مالی در فایل بکاپ یافت نشد.');
+  }
+
+  const startMs = new Date(fyMeta.startDate).getTime();
+  const endMs = new Date(fyMeta.endDate).getTime();
+  const fyId = fyMeta.id !== undefined && fyMeta.id !== null ? Number(fyMeta.id) : null;
+  const fyCode = fyMeta.code ? String(fyMeta.code) : '';
+  const inRange = (rawDate: any) => {
+    if (!rawDate) return false;
+    const ms = new Date(rawDate).getTime();
+    return Number.isFinite(ms) && ms >= startMs && ms <= endMs;
+  };
+
+  setImportingServerData(true);
+  let restoredTables = 0;
+  try {
+    // 1. Upsert shared catalogs cleanly without wiping other years
+    for (const tbl of FISCAL_YEAR_MASTER_TABLES) {
+      const rawRows = tablesData[tbl];
+      if (!Array.isArray(rawRows) || rawRows.length === 0) continue;
+      const prepared = rawRows.map((item) => sanitizeDbRecord(tbl, reviveBackupDates(item)));
+      await (db as any)[tbl].bulkPut(prepared);
+      restoredTables++;
+    }
+
+    // 2. Replace fiscalYear row matching id or code
+    const existingFys = await db.fiscalYears.toArray();
+    for (const ef of existingFys) {
+      if ((fyId !== null && Number(ef.id) === fyId) || (fyCode && String(ef.code) === fyCode)) {
+        if (ef.id !== undefined) await db.fiscalYears.delete(ef.id);
+      }
+    }
+    const incomingFys = (tablesData.fiscalYears || []).map((item) => sanitizeDbRecord('fiscalYears', reviveBackupDates(item)));
+    if (incomingFys.length > 0) {
+      await db.fiscalYears.bulkPut(incomingFys);
+      restoredTables++;
+    }
+
+    // 3. Replace ONLY records in [startMs..endMs] for date-scoped tables
+    for (const [tbl, dateField] of Object.entries(FISCAL_YEAR_DATE_TABLE_FIELDS)) {
+      const table = (db as any)[tbl];
+      if (!table) continue;
+      const existing = await table.toArray();
+      const idsToDelete = existing
+        .filter((row: any) => inRange(row?.[dateField] || row?.createdAt))
+        .map((row: any) => row.id)
+        .filter((id: any) => id !== undefined && id !== null);
+      if (idsToDelete.length > 0) {
+        await table.bulkDelete(idsToDelete);
+      }
+      const incoming = (tablesData[tbl] || []).map((item) => sanitizeDbRecord(tbl, reviveBackupDates(item)));
+      if (incoming.length > 0) {
+        await table.bulkPut(incoming);
+      }
+      restoredTables++;
+    }
+
+    // 4. Replace journal entries belonging strictly to this fiscal year
+    const existingJournals = await db.journalEntries.toArray();
+    const journalIdsToDelete = existingJournals
+      .filter((je) => (fyId !== null && je.fiscalYearId !== undefined && je.fiscalYearId !== null ? Number(je.fiscalYearId) === fyId : inRange(je.date)))
+      .map((je) => je.id)
+      .filter((id): id is number => id !== undefined);
+    if (journalIdsToDelete.length > 0) await db.journalEntries.bulkDelete(journalIdsToDelete);
+    const incomingJournals = (tablesData.journalEntries || []).map((item) => sanitizeDbRecord('journalEntries', reviveBackupDates(item)));
+    if (incomingJournals.length > 0) await db.journalEntries.bulkPut(incomingJournals);
+    restoredTables++;
+
+    // 5. Merge cheques cleanly
+    const incomingCheques = (tablesData.cheques || []).map((item) => sanitizeDbRecord('cheques', reviveBackupDates(item)));
+    const incomingChequeIds = new Set(incomingCheques.map((c) => c.id).filter((id) => id !== undefined && id !== null));
+    const existingCheques = await db.cheques.toArray();
+    const chequeIdsToDelete = existingCheques
+      .filter((ch) => {
+        if (ch.id !== undefined && incomingChequeIds.has(ch.id)) return true;
+        return (fyId !== null && Number(ch.fiscalYearId) === fyId) || (!ch.fiscalYearId && inRange(ch.issueDate || ch.dueDate));
+      })
+      .map((ch) => ch.id)
+      .filter((id): id is number => id !== undefined);
+    if (chequeIdsToDelete.length > 0) await db.cheques.bulkDelete(chequeIdsToDelete);
+    if (incomingCheques.length > 0) await db.cheques.bulkPut(incomingCheques);
+    restoredTables++;
+  } finally {
+    setImportingServerData(false);
+  }
+
+  // Push merged state atomically to PostgreSQL server
+  if (typeof window !== 'undefined') {
+    await pushFullRestoreToServer().catch(() => {});
+    window.dispatchEvent(new CustomEvent('arka_db_synced', { detail: { timestamp: Date.now(), restored: true } }));
+  }
+
+  return {
+    restoredTables,
+    totalRecords: parsedRowsCount,
+    storageEngine: 'postgresql',
+    scope: 'fiscal_year',
+    fiscalYearCode: fyCode || undefined
+  };
+};
+
+/**
+ * Restores a PostgreSQL .sql backup file directly into the central PostgreSQL server
+ * and refreshes local IndexedDB cache immediately. Automatically supports both full backups
+ * and single fiscal-year backups (non-destructive merge preserving other years).
+ */
+export const importSqlBackup = async (
+  sqlText: string
+): Promise<{ restoredTables: number; totalRecords: number; storageEngine: string; scope?: 'full' | 'fiscal_year'; fiscalYearCode?: string }> => {
+  const cleanSql = (sqlText || '').replace(/^\uFEFF/, '');
+  if (!cleanSql.trim()) {
+    throw new Error('فایل بکاپ SQL خالی است.');
+  }
+
+  const scopeInfo = inspectSqlBackupScope(cleanSql);
+
+  // Per-year backups ALWAYS perform a non-destructive date/year-scoped merge preserving other fiscal years
+  if (scopeInfo.scope === 'fiscal_year') {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem('user_wants_raw_clean');
+    }
+    return importFiscalYearSqlBackup(cleanSql);
+  }
+
+  // 1. Primary path: Restore full PostgreSQL dump atomically via POST /api/db/restore/sql
   if (typeof window !== 'undefined') {
     try {
-      const res = await serverFetch('/api/db/restore/sql', {
+      let bodyPayload: Record<string, string> = { sql: cleanSql };
+      if (supportsNativeGzip() && cleanSql.length > 4096) {
+        try {
+          const gzBytes = await compressTextToGzipBytes(cleanSql);
+          bodyPayload = { sqlGzipBase64: uint8ArrayToBase64(gzBytes) };
+        } catch {
+          bodyPayload = { sql: cleanSql };
+        }
+      }
+
+      let res = await serverFetch('/api/db/restore/sql', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sql: cleanSql }),
+        body: JSON.stringify(bodyPayload),
         signal: safeTimeoutSignal(45000)
       });
 
-      const payload = await res.json().catch(() => null);
+      let payload = await res.json().catch(() => null);
+
+      // Compatibility fallback if embedded Tauri HTTP server expects plain { sql }
+      if (!res.ok && bodyPayload.sqlGzipBase64 && res.status === 400) {
+        res = await serverFetch('/api/db/restore/sql', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sql: cleanSql }),
+          signal: safeTimeoutSignal(45000)
+        });
+        payload = await res.json().catch(() => null);
+      }
+
       if (res.ok && payload?.status === 'ok') {
-        // Force immediate local cache refresh from the authoritative restored PostgreSQL database
+        // If Tauri Rust HTTP server overwrote full state because it doesn't inspect fiscal_year scope,
+        // wait: Node Express server handles scope properly. Let's sync cache cleanly.
         localStorage.removeItem('user_wants_raw_clean');
         updateKnownServerVersion(0);
         await pullServerDbIfNewer().catch(() => {});
@@ -594,7 +1131,9 @@ export const importSqlBackup = async (
         return {
           restoredTables: Number(payload.restoredTables || 0),
           totalRecords: Number(payload.totalRecords || 0),
-          storageEngine: String(payload.storageEngine || 'postgresql')
+          storageEngine: String(payload.storageEngine || 'postgresql'),
+          scope: payload.scope || scopeInfo.scope,
+          fiscalYearCode: payload.fiscalYearCode || scopeInfo.fiscalYearCode
         };
       }
 
@@ -610,61 +1149,9 @@ export const importSqlBackup = async (
     }
   }
 
-  // 2. Offline fallback: safely parse Arka PostgreSQL SQL dump into structured tables and restore locally
-  const lines = cleanSql.split(/\r?\n/);
-  const tablesData: Record<string, any[]> = {};
-  for (const tbl of ALL_DB_TABLES) {
-    tablesData[tbl] = [];
-  }
-  let parsedRowsCount = 0;
-  let copyMode = false;
+  // 2. Offline / fallback full-backup restore path
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (copyMode) {
-      if (trimmed === '\\.') {
-        copyMode = false;
-        continue;
-      }
-      const cols = rawLine.split('\t');
-      if (cols.length >= 3) {
-        const tableName = unescapeClientCopyField(cols[0]);
-        const payloadRaw = unescapeClientCopyField(cols[2]);
-        if (tableName && payloadRaw && (ALL_DB_TABLES as readonly string[]).includes(tableName)) {
-          try {
-            const obj = JSON.parse(payloadRaw);
-            if (obj && typeof obj === 'object') {
-              if (!tablesData[tableName]) tablesData[tableName] = [];
-              tablesData[tableName].push(obj);
-              parsedRowsCount++;
-            }
-          } catch {}
-        }
-      }
-      continue;
-    }
-
-    if (!trimmed || trimmed.startsWith('--')) continue;
-    if (/^COPY\s+(?:public\.)?"?arka_records"?\s*\(/i.test(trimmed) && /\bFROM\s+stdin\s*;$/i.test(trimmed)) {
-      copyMode = true;
-      continue;
-    }
-
-    if (/^INSERT\s+INTO\s+(?:public\.)?"?arka_records"?\s*\([^)]*\)\s*VALUES\s*\(/i.test(trimmed)) {
-      const vals = parseClientSqlValuesFromInsertLine(trimmed);
-      if (vals.length >= 3 && (ALL_DB_TABLES as readonly string[]).includes(vals[0])) {
-        try {
-          const obj = JSON.parse(vals[2]);
-          if (obj && typeof obj === 'object') {
-            if (!tablesData[vals[0]]) tablesData[vals[0]] = [];
-            tablesData[vals[0]].push(obj);
-            parsedRowsCount++;
-          }
-        } catch {}
-      }
-    }
-  }
-
+  const { tablesData, parsedRowsCount } = parseArkaSqlClient(cleanSql);
   if (parsedRowsCount === 0) {
     throw new Error('هیچ رکورد معتبر PostgreSQL آرکا در فایل SQL یافت نشد.');
   }
@@ -672,7 +1159,8 @@ export const importSqlBackup = async (
   const localRes = await importDB(JSON.stringify({ data: tablesData }));
   return {
     ...localRes,
-    storageEngine: 'postgresql'
+    storageEngine: 'postgresql',
+    scope: 'full'
   };
 };
 

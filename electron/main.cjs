@@ -66,6 +66,8 @@ let forceExitGui = false;
 
 function resolveAppIconPath() {
   const candidates = [
+    path.join(APP_ROOT, 'electron', 'resources', 'icon.ico'),
+    path.join(APP_ROOT, 'electron', 'resources', 'icon.png'),
     path.join(APP_ROOT, 'src-tauri', 'icons', 'icon.ico'),
     path.join(APP_ROOT, 'src-tauri', 'icons', 'icon.png'),
     path.join(APP_ROOT, 'dist', 'arka_logo.png'),
@@ -370,9 +372,20 @@ function registerIpcHandlers() {
     const rawName = String(payload?.fileName || 'ArkaPos_PostgreSQL_Backup.sql');
     // Strict filename sanitization to prevent path traversal
     const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const finalName = safeName.toLowerCase().endsWith('.sql') ? safeName : `${safeName}.sql`;
+    const lowerSafe = safeName.toLowerCase();
+    const finalName =
+      lowerSafe.endsWith('.sql.gz') || lowerSafe.endsWith('.sql') || lowerSafe.endsWith('.json') || lowerSafe.endsWith('.gz')
+        ? safeName
+        : `${safeName}.sql`;
+
+    const contentBase64 = typeof payload?.contentBase64 === 'string' ? payload.contentBase64 : '';
     const content = typeof payload?.content === 'string' ? payload.content : '';
-    if (!content.trim()) {
+    let dataBuffer;
+    if (contentBase64) {
+      dataBuffer = Buffer.from(contentBase64, 'base64');
+    } else if (content.trim()) {
+      dataBuffer = Buffer.from(content, 'utf8');
+    } else {
       throw new Error('محتوای فایل بکاپ خالی است.');
     }
 
@@ -382,10 +395,10 @@ function registerIpcHandlers() {
     fs.mkdirSync(backupDir, { recursive: true });
 
     const primaryPath = path.join(backupDir, finalName);
-    fs.writeFileSync(primaryPath, content, 'utf8');
+    fs.writeFileSync(primaryPath, dataBuffer);
 
     try {
-      fs.writeFileSync(path.join(desktopDir, finalName), content, 'utf8');
+      fs.writeFileSync(path.join(desktopDir, finalName), dataBuffer);
     } catch {}
 
     return primaryPath;

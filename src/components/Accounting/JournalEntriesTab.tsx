@@ -10,9 +10,11 @@ import { format } from 'date-fns';
 import { 
   BookOpen, Plus, Search, Trash2, Edit2, Printer, FileSpreadsheet, 
   CheckCircle, AlertTriangle, X, RefreshCw, Eye, ShieldCheck, 
-  Calendar, Layers, FileText
+  Calendar, Layers, FileText, Lock
 } from 'lucide-react';
 import { useReactToPrint } from 'react-to-print';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { isDateInFiscalYear } from '../../lib/fiscalYearService';
 
 interface JournalEntriesTabProps {
   canEdit?: boolean;
@@ -26,12 +28,14 @@ export default function JournalEntriesTab({
   const entries = useLiveQuery(() => db.journalEntries.orderBy('entryNumber').reverse().toArray(), []) || [];
   const accounts = useLiveQuery(() => db.chartOfAccounts.toArray(), []) || [];
   const settings = useLiveQuery(() => db.settings.toCollection().first());
+  const { fiscalYears, activeFiscalYear, isClosedYear } = useFiscalYear();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedEntryForView, setSelectedEntryForView] = useState<JournalEntry | null>(null);
   const [editingEntry, setEditingEntry] = useState<JournalEntry | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // New Journal Entry Modal State
   const [isNewEntryModalOpen, setIsNewEntryModalOpen] = useState(false);
@@ -74,7 +78,7 @@ export default function JournalEntriesTab({
   // Remove line from new entry
   const handleRemoveLine = (idx: number) => {
     if (entryLines.length <= 2) {
-      alert('سند حسابداری باید حداقل دارای ۲ آرتیکل باشد.');
+      setFormError('سند حسابداری باید حداقل دارای ۲ آرتیکل باشد.');
       return;
     }
     setEntryLines(prev => prev.filter((_, i) => i !== idx));
@@ -97,8 +101,16 @@ export default function JournalEntriesTab({
     });
   };
 
+  const isSystemYearEntry = (entry: JournalEntry) =>
+    entry.entryNature === 'opening' || entry.entryNature === 'closing' || entry.entryNature === 'profit_closing';
+
   // Open New Entry modal
   const handleOpenNewEntryModal = () => {
+    setActionError(null);
+    if (isClosedYear) {
+      setActionError(`سال مالی "${activeFiscalYear?.title}" بسته است و ثبت سند جدید مجاز نیست.`);
+      return;
+    }
     setEditingEntry(null);
     setEntryDate(new Date().toISOString().slice(0, 10));
     setEntryDescription('');
@@ -112,6 +124,15 @@ export default function JournalEntriesTab({
 
   // Open Edit Entry modal
   const handleOpenEditEntryModal = (entry: JournalEntry) => {
+    setActionError(null);
+    if (isClosedYear) {
+      setActionError(`سال مالی "${activeFiscalYear?.title}" بسته است و ویرایش سند مجاز نیست.`);
+      return;
+    }
+    if (isSystemYearEntry(entry)) {
+      setActionError('اسناد افتتاحیه، اختتامیه و بستن سود و زیان سیستمی هستند و قابل ویرایش دستی نیستند.');
+      return;
+    }
     setEditingEntry(entry);
     try {
       setEntryDate(new Date(entry.date).toISOString().slice(0, 10));
@@ -172,21 +193,40 @@ export default function JournalEntriesTab({
   };
 
   // Delete entry
-  const handleDeleteEntry = async (id: number, num: number) => {
-    if (!window.confirm(`آیا از حذف سند حسابداری شماره ${num} اطمینان دارید؟`)) {
+  const handleDeleteEntry = async (entry: JournalEntry) => {
+    setActionError(null);
+    if (!entry.id) return;
+    if (isClosedYear) {
+      setActionError(`سال مالی "${activeFiscalYear?.title}" بسته است و حذف سند مجاز نیست.`);
       return;
     }
-    await deleteJournalEntry(id);
-    if (selectedEntryForView?.id === id) {
-      setSelectedEntryForView(null);
+    if (isSystemYearEntry(entry)) {
+      setActionError('اسناد افتتاحیه و اختتامیه سیستمی را تنها از طریق بازگشایی سال مالی می‌توان لغو کرد.');
+      return;
+    }
+    if (!window.confirm(`آیا از حذف سند حسابداری شماره ${entry.entryNumber} اطمینان دارید؟`)) {
+      return;
+    }
+    try {
+      await deleteJournalEntry(entry.id);
+      if (selectedEntryForView?.id === entry.id) {
+        setSelectedEntryForView(null);
+      }
+    } catch (err: any) {
+      setActionError(err?.message || 'خطا در حذف سند حسابداری');
     }
   };
 
   // Sync historical
   const handleSyncHistorical = async () => {
+    if (isClosedYear) {
+      setActionError(`سال مالی "${activeFiscalYear?.title}" بسته است.`);
+      return;
+    }
     try {
       setIsSyncing(true);
       setSyncNotice(null);
+      setActionError(null);
       const res = await syncHistoricalJournalEntries();
       setSyncNotice(`${res.generatedCount} سند حسابداری از روی فاکتورها، هزینه‌ها و چک‌ها با موفقیت صادر و همگام‌سازی شد.`);
     } catch (err: any) {
@@ -196,12 +236,22 @@ export default function JournalEntriesTab({
     }
   };
 
-  // Excel export of all journal entries
+  // Filter entries by active fiscal year + search query
+  const fyEntries = useMemo(() => {
+    if (!activeFiscalYear) return entries;
+    return entries.filter(e => {
+      if (e.fiscalYearId && Number(e.fiscalYearId) === Number(activeFiscalYear.id)) return true;
+      if (!e.fiscalYearId && isDateInFiscalYear(e.date, activeFiscalYear, fiscalYears)) return true;
+      return false;
+    });
+  }, [entries, activeFiscalYear, fiscalYears]);
+
+  // Excel export of scoped journal entries
   const handleExportExcel = () => {
     const headers = ['شماره سند', 'تاریخ سند', 'کد حساب', 'نام سرفصل حساب', 'شرح آرتیکل', `بدهکار (${getCurrencyLabel()})`, `بستانکار (${getCurrencyLabel()})`, 'تفصیلی / شخص'];
     const rows: (string | number)[][] = [];
 
-    entries.forEach(e => {
+    filteredEntries.forEach(e => {
       e.lines.forEach(l => {
         rows.push([
           e.entryNumber,
@@ -217,17 +267,16 @@ export default function JournalEntriesTab({
     });
 
     exportFinancialStatementToExcel({
-      reportTitle: 'دفتر روزنامه و ریز اسناد دوبل حسابداری',
+      reportTitle: `دفتر روزنامه و ریز اسناد دوبل حسابداری (${activeFiscalYear?.title || 'کل دوره'})`,
       headers,
       rows,
-      fileName: 'دفتر_روزنامه_آرکا',
+      fileName: `دفتر_روزنامه_${activeFiscalYear?.code || 'آرکا'}`,
       sheetName: 'دفتر روزنامه'
     });
   };
 
-  // Filter entries
   const filteredEntries = useMemo(() => {
-    return entries.filter(e => {
+    return fyEntries.filter(e => {
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
         const numMatch = String(e.entryNumber).includes(q);
@@ -241,7 +290,7 @@ export default function JournalEntriesTab({
       }
       return true;
     });
-  }, [entries, searchQuery]);
+  }, [fyEntries, searchQuery]);
 
   return (
     <div className="space-y-6" dir="rtl">
@@ -260,15 +309,17 @@ export default function JournalEntriesTab({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleSyncHistorical}
-            disabled={isSyncing}
-            className="py-2.5 px-3.5 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
-            title="صدور خودکار سند برای کلیه فاکتورها و چک‌های بدون سند"
-          >
-            <RefreshCw size={14} className={isSyncing ? 'animate-spin text-blue-600' : ''} />
-            <span>همگام‌سازی اسناد</span>
-          </button>
+          {!isClosedYear && (
+            <button
+              onClick={handleSyncHistorical}
+              disabled={isSyncing}
+              className="py-2.5 px-3.5 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+              title="صدور خودکار سند برای کلیه فاکتورها و چک‌های بدون سند"
+            >
+              <RefreshCw size={14} className={isSyncing ? 'animate-spin text-blue-600' : ''} />
+              <span>همگام‌سازی اسناد</span>
+            </button>
+          )}
 
           <button
             onClick={handleExportExcel}
@@ -278,15 +329,34 @@ export default function JournalEntriesTab({
             <span>اکسل دفتر روزنامه</span>
           </button>
 
-          <button
-            onClick={handleOpenNewEntryModal}
-            className="py-2.5 px-4 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-md shadow-blue-600/20 cursor-pointer"
-          >
-            <Plus size={16} />
-            <span>ثبت سند دستی جدید</span>
-          </button>
+          {!isClosedYear ? (
+            <button
+              onClick={handleOpenNewEntryModal}
+              className="py-2.5 px-4 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-md shadow-blue-600/20 cursor-pointer"
+            >
+              <Plus size={16} />
+              <span>ثبت سند دستی جدید</span>
+            </button>
+          ) : (
+            <div className="py-2 px-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs font-bold flex items-center gap-1.5">
+              <Lock size={14} />
+              <span>سال مالی بسته (فقط مشاهده)</span>
+            </div>
+          )}
         </div>
       </div>
+
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={16} className="text-rose-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-400 hover:text-rose-700 p-1 cursor-pointer">
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {syncNotice && (
         <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-blue-800 text-xs flex items-center justify-between">
@@ -294,7 +364,7 @@ export default function JournalEntriesTab({
             <CheckCircle size={16} className="text-blue-600 shrink-0" />
             <span>{syncNotice}</span>
           </div>
-          <button onClick={() => setSyncNotice(null)} className="text-blue-400 hover:text-blue-700 p-1">
+          <button onClick={() => setSyncNotice(null)} className="text-blue-400 hover:text-blue-700 p-1 cursor-pointer">
             <X size={14} />
           </button>
         </div>
@@ -343,12 +413,22 @@ export default function JournalEntriesTab({
               ) : (
                 filteredEntries.map(entry => {
                   const isBalanced = Math.abs(entry.totalDebit - entry.totalCredit) < 1;
+                  const isSys = isSystemYearEntry(entry);
 
-                  const refBadge = 
+                  const refBadge =
+                    entry.entryNature === 'opening' ? 'سند افتتاحیه' :
+                    entry.entryNature === 'closing' ? 'سند اختتامیه' :
+                    entry.entryNature === 'profit_closing' ? 'بستن سود و زیان' :
                     entry.referenceType === 'pos' ? 'فروش صندوق' :
                     entry.referenceType === 'expense' ? 'هزینه و خرید' :
                     entry.referenceType === 'cheque' ? 'گردش چک' :
                     entry.referenceType === 'payroll' ? 'حقوق و دستمزد' : 'سند دستی';
+
+                  const badgeCls =
+                    entry.entryNature === 'opening' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' :
+                    entry.entryNature === 'closing' ? 'bg-indigo-100 text-indigo-800 border border-indigo-200' :
+                    entry.entryNature === 'profit_closing' ? 'bg-amber-100 text-amber-900 border border-amber-200' :
+                    'bg-slate-100 text-slate-700';
 
                   return (
                     <tr key={entry.id} className="hover:bg-slate-50/70 transition-colors">
@@ -368,7 +448,7 @@ export default function JournalEntriesTab({
                       </td>
 
                       <td className="py-3 px-4 text-center">
-                        <span className="text-[10px] bg-slate-100 text-slate-700 px-2.5 py-0.5 rounded-full font-bold">
+                        <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold whitespace-nowrap ${badgeCls}`}>
                           {refBadge}
                         </span>
                       </td>
@@ -405,7 +485,7 @@ export default function JournalEntriesTab({
                             <Eye size={15} />
                           </button>
 
-                          {canEdit && (
+                          {canEdit && !isClosedYear && !isSys && (
                             <button
                               onClick={() => handleOpenEditEntryModal(entry)}
                               className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
@@ -415,9 +495,9 @@ export default function JournalEntriesTab({
                             </button>
                           )}
 
-                          {canDelete && (
+                          {canDelete && !isClosedYear && !isSys && (
                             <button
-                              onClick={() => handleDeleteEntry(entry.id!, entry.entryNumber)}
+                              onClick={() => handleDeleteEntry(entry)}
                               className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                               title="حذف سند حسابداری"
                             >
@@ -445,7 +525,7 @@ export default function JournalEntriesTab({
                 <span>سند حسابداری شماره #{selectedEntryForView.entryNumber}</span>
               </h3>
               <div className="flex items-center gap-2">
-                {canEdit && (
+                {canEdit && !isClosedYear && !isSystemYearEntry(selectedEntryForView) && (
                   <button
                     onClick={() => {
                       const toEdit = selectedEntryForView;

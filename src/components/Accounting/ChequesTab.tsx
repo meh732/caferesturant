@@ -5,11 +5,13 @@ import {
   FileText, Plus, Search, Filter, AlertTriangle, CheckCircle2,
   Clock, XCircle, ArrowUpRight, ArrowDownRight, Edit2, Trash2,
   Building2, Calendar, CornerUpLeft, Eye, BookOpen, Layers,
-  Printer, Check, ShieldCheck, AlertCircle, Ban
+  Printer, Check, ShieldCheck, AlertCircle, Ban, Lock, X
 } from 'lucide-react';
 import { formatCurrency, numberToPersianWords, getCurrencyLabel } from '../../lib/utils';
 import { format, differenceInDays } from 'date-fns-jalali';
 import { useAuth } from '../../context/AuthContext';
+import { useFiscalYear } from '../../context/FiscalYearContext';
+import { doesChequeBelongToFiscalYear, assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 import { updateChequeStatus, reverseFinancialTransaction } from '../../lib/accountingServices';
 import { deleteChequeJournalEntries } from '../../lib/accountingJournalService';
 import { triggerServerDbSync } from '../../lib/serverSync';
@@ -31,6 +33,7 @@ export default function ChequesTab({
   canDelete = true,
 }: ChequesTabProps = {}) {
   const { can } = useAuth();
+  const { activeFiscalYear, isClosedYear } = useFiscalYear();
   const cheques = useLiveQuery(() => db.cheques.orderBy('dueDate').toArray()) || [];
   const chequeBooks = useLiveQuery(() => db.chequeBooks.toArray()) || [];
   const bankAccounts = useLiveQuery(() => db.bankAccounts.filter(b => b.isActive).toArray()) || [];
@@ -38,6 +41,8 @@ export default function ChequesTab({
   const [activeView, setActiveView] = useState<MainChequeView>('received');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   // Modals state
   const [isChequeModalOpen, setIsChequeModalOpen] = useState(false);
@@ -65,11 +70,16 @@ export default function ChequesTab({
   // Bounce Cheque Modal
   const [bouncingCheque, setBouncingCheque] = useState<Cheque | null>(null);
 
+  // Fiscal-year scoped cheques (includes carried-forward pending/bounced cheques from prior year)
+  const fyCheques = useMemo(() => {
+    return cheques.filter(ch => doesChequeBelongToFiscalYear(ch, activeFiscalYear));
+  }, [cheques, activeFiscalYear]);
+
   // Filter cheques for received or paid
   const filteredCheques = useMemo(() => {
     if (activeView === 'chequebooks') return [];
 
-    return cheques.filter(ch => {
+    return fyCheques.filter(ch => {
       if (ch.type !== activeView) return false;
       if (statusFilter !== 'all' && ch.status !== statusFilter) return false;
 
@@ -86,7 +96,7 @@ export default function ChequesTab({
       }
       return true;
     });
-  }, [cheques, activeView, statusFilter, searchQuery]);
+  }, [fyCheques, activeView, statusFilter, searchQuery]);
 
   // KPIs
   const { 
@@ -101,12 +111,12 @@ export default function ChequesTab({
     totalLeavesAll
   } = useMemo(() => {
     const now = new Date();
-    const received = cheques.filter(c => c.type === 'received');
-    const paid = cheques.filter(c => c.type === 'paid');
+    const received = fyCheques.filter(c => c.type === 'received');
+    const paid = fyCheques.filter(c => c.type === 'paid');
 
     const recPending = received.filter(c => c.status === 'pending');
     const paidPending = paid.filter(c => c.status === 'pending');
-    const allCleared = cheques.filter(c => c.status === 'cleared');
+    const allCleared = fyCheques.filter(c => c.status === 'cleared');
 
     // Due within 5 days or overdue
     const dueSoon = [...recPending, ...paidPending].filter(c => {
@@ -127,22 +137,34 @@ export default function ChequesTab({
       totalChequeBooks: chequeBooks.length,
       totalLeavesAll: totalLeaves
     };
-  }, [cheques, chequeBooks]);
+  }, [fyCheques, chequeBooks]);
 
-  const handleDeleteCheque = async (id: number, num: string) => {
-    if (!confirm(`آیا از حذف چک شماره "${num}" و اسناد مالی مرتبط با آن اطمینان دارید؟`)) return;
-    const chqTxs = await db.financialTransactions.where('chequeId').equals(id).toArray();
-    for (const tx of chqTxs) {
-      if (tx.id) {
-        await reverseFinancialTransaction(tx.id);
+  const handleDeleteCheque = async (ch: Cheque) => {
+    if (!ch.id) return;
+    setActionError(null);
+    try {
+      await assertFiscalYearOpenForDate(ch.issueDate, 'حذف چک');
+      if (!confirm(`آیا از حذف چک شماره "${ch.chequeNumber}" و اسناد مالی مرتبط با آن اطمینان دارید؟`)) return;
+      const chqTxs = await db.financialTransactions.where('chequeId').equals(ch.id).toArray();
+      for (const tx of chqTxs) {
+        if (tx.id) {
+          await reverseFinancialTransaction(tx.id);
+        }
       }
+      await deleteChequeJournalEntries(ch.id);
+      await db.cheques.delete(ch.id);
+      triggerServerDbSync(100);
+    } catch (err: any) {
+      setActionError(err?.message || 'امکان حذف چک وجود ندارد.');
     }
-    await deleteChequeJournalEntries(id);
-    await db.cheques.delete(id);
-    triggerServerDbSync(100);
   };
 
   const handleDeleteChequeBook = async (id: number, title: string) => {
+    setActionError(null);
+    if (isClosedYear) {
+      setActionError(`در سال مالی بسته "${activeFiscalYear?.title}" حذف دسته چک مجاز نیست.`);
+      return;
+    }
     const hasIssuedCheques = cheques.some(c => c.chequeBookId === id);
     if (hasIssuedCheques) {
       if (!confirm(`برای دسته چک "${title}" چک‌هایی صادر شده است. آیا از حذف قطعی این دسته چک اطمینان دارید؟`)) return;
@@ -154,29 +176,23 @@ export default function ChequesTab({
   };
 
   const handleOpenClearModal = (ch: Cheque) => {
+    setActionError(null);
+    setClearError(null);
     setClearingCheque(ch);
     setClearTargetBankId(ch.bankAccountId || bankAccounts[0]?.id);
   };
 
   const handleConfirmClear = async () => {
     if (!clearingCheque?.id) return;
+    setClearError(null);
     try {
       setIsClearingSubmitting(true);
       await updateChequeStatus(clearingCheque.id, 'cleared', clearTargetBankId);
       setClearingCheque(null);
     } catch (err: any) {
-      alert(err?.message || 'خطا در ثبت وصول چک.');
+      setClearError(err?.message || 'خطا در ثبت وصول چک.');
     } finally {
       setIsClearingSubmitting(false);
-    }
-  };
-
-  const handleSimpleStatusChange = async (ch: Cheque, newStatus: Cheque['status']) => {
-    if (!ch.id) return;
-    try {
-      await updateChequeStatus(ch.id, newStatus);
-    } catch (err: any) {
-      alert(err?.message || 'خطا در تغییر وضعیت چک.');
     }
   };
 
@@ -194,6 +210,26 @@ export default function ChequesTab({
 
   return (
     <div className="space-y-6" dir="rtl">
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={16} className="text-rose-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-400 hover:text-rose-700 p-1 cursor-pointer">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {isClosedYear && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold flex items-center gap-2">
+          <Lock size={16} className="shrink-0 text-amber-700" />
+          <span>
+            در حال مشاهده دفتر چک‌های {activeFiscalYear?.title} هستید. چک‌های در جریان وصول و برگشتی با بستن سال مالی به سال بعد منتقل شده‌اند و در سال باز قابل تسویه هستند.
+          </span>
+        </div>
+      )}
       {/* Top 3 Navigation Tabs */}
       <div className="bg-white rounded-3xl p-4 sm:p-5 border border-slate-200 shadow-sm flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="flex overflow-x-auto gap-2 p-1 bg-slate-100 rounded-2xl w-full sm:w-auto">
@@ -208,7 +244,7 @@ export default function ChequesTab({
             <ArrowDownRight size={16} />
             <span>چک‌های دریافتی از مشتریان (فروش)</span>
             <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${activeView === 'received' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'}`}>
-              {cheques.filter(c => c.type === 'received').length}
+              {fyCheques.filter(c => c.type === 'received').length}
             </span>
           </button>
 
@@ -223,7 +259,7 @@ export default function ChequesTab({
             <ArrowUpRight size={16} />
             <span>چک‌های پرداختی و صادره (خرید/هزینه)</span>
             <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${activeView === 'paid' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-700'}`}>
-              {cheques.filter(c => c.type === 'paid').length}
+              {fyCheques.filter(c => c.type === 'paid').length}
             </span>
           </button>
 
@@ -245,7 +281,7 @@ export default function ChequesTab({
 
         {/* Quick Add Buttons */}
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-          {can('cheques_manage') && (
+          {can('cheques_manage') && !isClosedYear && (
             <>
               {activeView === 'chequebooks' ? (
                 <button
@@ -512,6 +548,11 @@ export default function ChequesTab({
                                 صیاد: {ch.sayadNumber}
                               </div>
                             )}
+                            {ch.fiscalYearId && activeFiscalYear?.id && Number(ch.fiscalYearId) !== Number(activeFiscalYear.id) && (
+                              <div className="mt-0.5 inline-block px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                منتقل‌شده از سال قبل
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-3 px-4 whitespace-nowrap">
@@ -555,7 +596,7 @@ export default function ChequesTab({
 
                           <td className="py-3 px-4 whitespace-nowrap text-center">
                             <div className="flex items-center justify-center gap-1.5">
-                              {ch.status === 'pending' && can('cheques_manage') && (
+                              {ch.status === 'pending' && can('cheques_manage') && !isClosedYear && (
                                 <button
                                   onClick={() => handleOpenClearModal(ch)}
                                   className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold transition-all shadow-xs cursor-pointer"
@@ -566,7 +607,7 @@ export default function ChequesTab({
                               )}
 
                               {/* خرج کردن چک دریافتی */}
-                              {ch.type === 'received' && ch.status === 'pending' && can('cheques_manage') && (
+                              {ch.type === 'received' && ch.status === 'pending' && can('cheques_manage') && !isClosedYear && (
                                 <button
                                   onClick={() => setTransferringCheque(ch)}
                                   className="px-2.5 py-1 bg-gradient-to-r from-amber-600 to-indigo-600 hover:from-amber-700 hover:to-indigo-700 text-white rounded-lg text-[11px] font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1"
@@ -578,7 +619,7 @@ export default function ChequesTab({
                               )}
 
                               {/* اعلام برگشت چک */}
-                              {(ch.status === 'pending' || ch.status === 'cleared') && can('cheques_manage') && (
+                              {(ch.status === 'pending' || ch.status === 'cleared') && can('cheques_manage') && !isClosedYear && (
                                 <button
                                   onClick={() => setBouncingCheque(ch)}
                                   className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
@@ -596,7 +637,7 @@ export default function ChequesTab({
                                 <Printer size={15} />
                               </button>
 
-                              {can('cheques_manage') && (
+                              {can('cheques_manage') && !isClosedYear && (
                                 <>
                                   {canEdit && (
                                     <button
@@ -609,7 +650,7 @@ export default function ChequesTab({
                                   )}
                                   {canDelete && (
                                     <button
-                                      onClick={() => handleDeleteCheque(ch.id!, ch.chequeNumber)}
+                                      onClick={() => handleDeleteCheque(ch)}
                                       className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
                                       title="حذف چک"
                                     >
@@ -739,44 +780,48 @@ export default function ChequesTab({
                     {/* Action Buttons */}
                     <div className="space-y-2 pt-3 border-t border-slate-100">
                       <div className="grid grid-cols-2 gap-2">
-                        <button
-                          onClick={() => {
-                            setChequeModalDefaultType('paid');
-                            setChequeModalDefaultCbId(cb.id);
-                            setEditingCheque(null);
-                            setIsChequeModalOpen(true);
-                          }}
-                          className="py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer active:scale-95"
-                        >
-                          <Plus size={14} />
-                          <span>صدور چک</span>
-                        </button>
+                        {!isClosedYear && (
+                          <button
+                            onClick={() => {
+                              setChequeModalDefaultType('paid');
+                              setChequeModalDefaultCbId(cb.id);
+                              setEditingCheque(null);
+                              setIsChequeModalOpen(true);
+                            }}
+                            className="py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer active:scale-95"
+                          >
+                            <Plus size={14} />
+                            <span>صدور چک</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => setViewingChequeBook(cb)}
-                          className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                          className={`py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${isClosedYear ? 'col-span-2' : ''}`}
                         >
                           <Eye size={14} />
                           <span>مشاهده برگه‌ها</span>
                         </button>
                       </div>
 
-                      <div className="flex items-center justify-end gap-2 pt-1 text-slate-400">
-                        <button
-                          onClick={() => { setEditingChequeBook(cb); setIsChequeBookModalOpen(true); }}
-                          className="text-xs hover:text-blue-600 transition-colors flex items-center gap-1 cursor-pointer"
-                        >
-                          <Edit2 size={13} />
-                          <span>ویرایش</span>
-                        </button>
-                        <span>•</span>
-                        <button
-                          onClick={() => handleDeleteChequeBook(cb.id!, cb.title)}
-                          className="text-xs hover:text-rose-600 transition-colors flex items-center gap-1 cursor-pointer"
-                        >
-                          <Trash2 size={13} />
-                          <span>حذف</span>
-                        </button>
-                      </div>
+                      {!isClosedYear && (
+                        <div className="flex items-center justify-end gap-2 pt-1 text-slate-400">
+                          <button
+                            onClick={() => { setEditingChequeBook(cb); setIsChequeBookModalOpen(true); }}
+                            className="text-xs hover:text-blue-600 transition-colors flex items-center gap-1 cursor-pointer"
+                          >
+                            <Edit2 size={13} />
+                            <span>ویرایش</span>
+                          </button>
+                          <span>•</span>
+                          <button
+                            onClick={() => handleDeleteChequeBook(cb.id!, cb.title)}
+                            className="text-xs hover:text-rose-600 transition-colors flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 size={13} />
+                            <span>حذف</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -829,6 +874,13 @@ export default function ChequesTab({
                 ))}
               </select>
             </div>
+
+            {clearError && (
+              <div className="mb-3 p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-1.5">
+                <AlertCircle size={14} className="shrink-0" />
+                <span>{clearError}</span>
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
               <button

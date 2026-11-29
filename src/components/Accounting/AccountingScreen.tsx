@@ -8,7 +8,7 @@ import {
   FileText, ArrowDownRight, ArrowUpRight, Wallet, Printer, Download, Eye,
   Building, UserCheck, AlertCircle, Percent, Building2, Layers, ArrowLeftRight,
   Utensils, FileSpreadsheet, Package, ClipboardCheck, Sparkles, BookOpen,
-  Scale, Activity, HelpCircle, Lightbulb, ChevronDown, ChevronUp, LayoutGrid, Keyboard
+  Scale, Activity, HelpCircle, Lightbulb, ChevronDown, ChevronUp, LayoutGrid, Keyboard, Lock
 } from 'lucide-react';
 import {
   useWorkspaceFormKeyboardNav,
@@ -41,6 +41,7 @@ import JournalEntriesTab from './JournalEntriesTab';
 import GeneralLedgerTab from './GeneralLedgerTab';
 import FinancialStatementsTab from './FinancialStatementsTab';
 import FinancialKpiDashboardTab from './FinancialKpiDashboardTab';
+import FiscalYearTab from './FiscalYearTab';
 import AccountingBeginnerGuideModal from './AccountingBeginnerGuideModal';
 import {
   syncHistoricalJournalEntries,
@@ -53,6 +54,11 @@ import {
   processExpensePayment,
   reverseSalaryPayment
 } from '../../lib/accountingServices';
+import {
+  isDateInFiscalYear,
+  doesChequeBelongToFiscalYear,
+  assertFiscalYearOpenForDate
+} from '../../lib/fiscalYearService';
 import { 
   format, startOfDay, endOfDay, subDays, startOfWeek, endOfWeek, 
   startOfMonth, endOfMonth, isWithinInterval 
@@ -63,6 +69,7 @@ import persian_fa from "react-date-object/locales/persian_fa";
 import DateObject from "react-date-object";
 
 import { useAuth } from '../../context/AuthContext';
+import { useFiscalYear } from '../../context/FiscalYearContext';
 import { calculateFinancialMetrics } from '../../lib/financialServices';
 import { printReportPDF } from '../../lib/reportExporter';
 
@@ -82,7 +89,8 @@ export type AccountingSubTab =
   | 'stock_kardex'
   | 'profit_loss'
   | 'staff_payroll'
-  | 'parties_report';
+  | 'parties_report'
+  | 'fiscal_years';
 
 export type AccountingCategoryGroup = 'overview' | 'daily_ops' | 'treasury' | 'inventory' | 'formal_ledgers';
 
@@ -103,17 +111,20 @@ const SUB_TAB_TO_CATEGORY: Record<AccountingSubTab, AccountingCategoryGroup> = {
   journal_entries: 'formal_ledgers',
   general_ledger: 'formal_ledgers',
   chart_of_accounts: 'formal_ledgers',
+  fiscal_years: 'formal_ledgers',
 };
 
-type DatePreset = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'custom';
+type DatePreset = 'fiscal_year' | 'today' | 'yesterday' | 'this_week' | 'this_month' | 'custom';
 
 export default function AccountingScreen() {
   const { can } = useAuth();
+  const { fiscalYears, activeFiscalYear, isClosedYear } = useFiscalYear();
   const [activeSubTab, setActiveSubTab] = useState<AccountingSubTab>('financial_kpi');
   const [activeCategory, setActiveCategory] = useState<AccountingCategoryGroup>('overview');
   const [showAllSubTabs, setShowAllSubTabs] = useState<boolean>(false);
   const accountingRootRef = useRef<HTMLDivElement>(null);
   const [showKeyboardHelp, setShowKeyboardHelp] = useState(false);
+  const [accountingActionError, setAccountingActionError] = useState<string | null>(null);
   const [isBeginnerGuideOpen, setIsBeginnerGuideOpen] = useState<boolean>(false);
   const [showStepTracker, setShowStepTracker] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
@@ -157,6 +168,7 @@ export default function AccountingScreen() {
     if (can('stock_kardex')) list.push('stock_kardex');
     if (can('profit_loss_view')) list.push('profit_loss');
     if (can('payroll_manage')) list.push('staff_payroll');
+    if (can('fiscal_year_manage')) list.push('fiscal_years');
     return list;
   }, [can]);
 
@@ -279,16 +291,54 @@ export default function AccountingScreen() {
   const [expenseSearchQuery, setExpenseSearchQuery] = useState('');
 
   // Date Filters for Profit & Loss / General Reports
-  const [datePreset, setDatePreset] = useState<DatePreset>('this_month');
+  const [datePreset, setDatePreset] = useState<DatePreset>('fiscal_year');
   const [customRange, setCustomRange] = useState<DateObject[]>([
     new DateObject({ calendar: persian }).subtract(30, "days"),
     new DateObject({ calendar: persian })
   ]);
 
+  // Scoped datasets for the active fiscal year
+  const fyOrders = useMemo(
+    () => orders.filter(o => isDateInFiscalYear(o.createdAt, activeFiscalYear, fiscalYears)),
+    [orders, activeFiscalYear, fiscalYears]
+  );
+  const fyExpenses = useMemo(
+    () => expenses.filter(e => isDateInFiscalYear(e.date, activeFiscalYear, fiscalYears)),
+    [expenses, activeFiscalYear, fiscalYears]
+  );
+  const fySalaries = useMemo(
+    () => salaryPayments.filter(s => isDateInFiscalYear(s.paymentDate, activeFiscalYear, fiscalYears)),
+    [salaryPayments, activeFiscalYear, fiscalYears]
+  );
+  const fyCheques = useMemo(
+    () => cheques.filter(ch => doesChequeBelongToFiscalYear(ch, activeFiscalYear)),
+    [cheques, activeFiscalYear]
+  );
+
+  // Guard helper for closed-year UI mutations
+  const guardClosedYearMutation = (actionLabel: string): boolean => {
+    setAccountingActionError(null);
+    if (isClosedYear && activeFiscalYear) {
+      setAccountingActionError(
+        `امکان ${actionLabel} در «${activeFiscalYear.title}» وجود ندارد؛ این سال مالی بسته شده است. برای ثبت عملیات جدید به سال مالی باز سوییچ کنید.`
+      );
+      return false;
+    }
+    return true;
+  };
+
   // Compute active date interval
   const { startDate, endDate } = useMemo(() => {
     const now = new Date();
     switch (datePreset) {
+      case 'fiscal_year':
+        if (activeFiscalYear) {
+          return {
+            startDate: startOfDay(new Date(activeFiscalYear.startDate)),
+            endDate: endOfDay(new Date(activeFiscalYear.endDate))
+          };
+        }
+        return { startDate: startOfMonth(now), endDate: endOfMonth(now) };
       case 'today':
         return { startDate: startOfDay(now), endDate: endOfDay(now) };
       case 'yesterday': {
@@ -310,27 +360,27 @@ export default function AccountingScreen() {
       default:
         return { startDate: startOfMonth(now), endDate: endOfMonth(now) };
     }
-  }, [datePreset, customRange]);
+  }, [datePreset, customRange, activeFiscalYear]);
 
-  // Filtered dataset within active date interval
+  // Filtered dataset within active date interval (and fiscal year)
   const periodOrders = useMemo(() => {
-    return orders.filter(o => {
+    return fyOrders.filter(o => {
       if (o.status !== 'paid') return false;
       return isWithinInterval(new Date(o.createdAt), { start: startDate, end: endDate });
     });
-  }, [orders, startDate, endDate]);
+  }, [fyOrders, startDate, endDate]);
 
   const periodExpenses = useMemo(() => {
-    return expenses.filter(e => {
+    return fyExpenses.filter(e => {
       return isWithinInterval(new Date(e.date), { start: startDate, end: endDate });
     });
-  }, [expenses, startDate, endDate]);
+  }, [fyExpenses, startDate, endDate]);
 
   const periodSalaries = useMemo(() => {
-    return salaryPayments.filter(s => {
+    return fySalaries.filter(s => {
       return isWithinInterval(new Date(s.paymentDate), { start: startDate, end: endDate });
     });
-  }, [salaryPayments, startDate, endDate]);
+  }, [fySalaries, startDate, endDate]);
 
   // Standardized Financial Metrics calculation via central service
   const pnlMetrics = useMemo(() => {
@@ -344,14 +394,14 @@ export default function AccountingScreen() {
     });
   }, [periodOrders, periodExpenses, periodSalaries, recipes, rawMaterials, warehouseStocks]);
 
-  // Unsettled debts (payables) across all time
+  // Unsettled debts (payables) in active fiscal year
   const totalPendingPayables = useMemo(() => {
-    return expenses.filter(e => e.status === 'pending').reduce((sum, e) => sum + e.amount, 0);
-  }, [expenses]);
+    return fyExpenses.filter(e => e.status === 'pending').reduce((sum, e) => sum + e.amount, 0);
+  }, [fyExpenses]);
 
   // Filtered expenses list for Table view
   const displayExpenses = useMemo(() => {
-    return expenses.filter(e => {
+    return fyExpenses.filter(e => {
       // Type filter
       if (expenseTypeFilter === 'material' && e.type !== 'material') return false;
       if (expenseTypeFilter === 'general_expense' && e.type !== 'general_expense') return false;
@@ -368,12 +418,12 @@ export default function AccountingScreen() {
       }
       return true;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [expenses, expenseTypeFilter, expenseSearchQuery]);
+  }, [fyExpenses, expenseTypeFilter, expenseSearchQuery]);
 
   // Parties & Suppliers aggregated stats
   const suppliersStats = useMemo(() => {
     const map = new Map<string, { totalPurchases: number; paidAmount: number; pendingAmount: number; count: number }>();
-    expenses.forEach(e => {
+    fyExpenses.forEach(e => {
       const name = e.supplierOrPerson?.trim() || 'فروشنده عمومی';
       if (!map.has(name)) {
         map.set(name, { totalPurchases: 0, paidAmount: 0, pendingAmount: 0, count: 0 });
@@ -388,12 +438,12 @@ export default function AccountingScreen() {
       }
     });
     return Array.from(map.entries()).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.totalPurchases - a.totalPurchases);
-  }, [expenses]);
+  }, [fyExpenses]);
 
   // Staff summary aggregated stats
   const staffPayrollStats = useMemo(() => {
     const map = new Map<number, { totalPaid: number; count: number; lastDate?: Date }>();
-    salaryPayments.forEach(s => {
+    fySalaries.forEach(s => {
       if (!map.has(s.employeeId)) {
         map.set(s.employeeId, { totalPaid: 0, count: 0 });
       }
@@ -405,32 +455,46 @@ export default function AccountingScreen() {
       }
     });
     return map;
-  }, [salaryPayments]);
+  }, [fySalaries]);
 
   // Actions for Expenses
   const handleDeleteExpense = async (id?: number) => {
     if (!id) return;
-    if (window.confirm('آیا از حذف این فاکتور / هزینه اطمینان دارید؟ (موجودی انبار، تراکنش بانکی/صندوق و سند حسابداری مرتبط نیز برگشت داده خواهد شد)')) {
-      const existingExp = await db.expenses.get(id);
+    setAccountingActionError(null);
+    const existingExp = await db.expenses.get(id);
+    try {
       if (existingExp) {
-        await reversePurchaseStockForExpense(existingExp);
+        await assertFiscalYearOpenForDate(existingExp.date, 'حذف فاکتور خرید/هزینه');
       }
-      await reverseExpensePayment(id);
-      await deleteExpenseJournalEntry(id);
-      await db.expenses.delete(id);
+      if (window.confirm('آیا از حذف این فاکتور / هزینه اطمینان دارید؟ (موجودی انبار، تراکنش بانکی/صندوق و سند حسابداری مرتبط نیز برگشت داده خواهد شد)')) {
+        if (existingExp) {
+          await reversePurchaseStockForExpense(existingExp);
+        }
+        await reverseExpensePayment(id);
+        await deleteExpenseJournalEntry(id);
+        await db.expenses.delete(id);
+      }
+    } catch (err: any) {
+      setAccountingActionError(err?.message || 'خطا در حذف فاکتور.');
     }
   };
 
   const handleToggleExpenseStatus = async (expense: Expense) => {
     if (!expense.id) return;
-    const newStatus: 'paid' | 'pending' = expense.status === 'paid' ? 'pending' : 'paid';
-    await reverseExpensePayment(expense.id);
-    await db.expenses.update(expense.id, { status: newStatus });
-    const updatedExpense: Expense = { ...expense, status: newStatus };
-    if (newStatus === 'paid') {
-      await processExpensePayment(updatedExpense);
+    setAccountingActionError(null);
+    try {
+      await assertFiscalYearOpenForDate(expense.date, 'تغییر وضعیت تسویه فاکتور');
+      const newStatus: 'paid' | 'pending' = expense.status === 'paid' ? 'pending' : 'paid';
+      await reverseExpensePayment(expense.id);
+      await db.expenses.update(expense.id, { status: newStatus });
+      const updatedExpense: Expense = { ...expense, status: newStatus };
+      if (newStatus === 'paid') {
+        await processExpensePayment(updatedExpense);
+      }
+      await recordExpenseJournalEntry(updatedExpense);
+    } catch (err: any) {
+      setAccountingActionError(err?.message || 'خطا در تغییر وضعیت فاکتور.');
     }
-    await recordExpenseJournalEntry(updatedExpense);
   };
 
   // Actions for Employees
@@ -444,16 +508,26 @@ export default function AccountingScreen() {
   // Actions for Salary Payments
   const handleDeleteSalaryPayment = async (id?: number) => {
     if (!id) return;
-    if (window.confirm('آیا از حذف این فیش پرداختی حقوق اطمینان دارید؟ (مبلغ به حساب بانک/صندوق بازگردانده شده و سند حسابداری آن حذف می‌گردد)')) {
-      await reverseSalaryPayment(id);
-      await deleteSalaryJournalEntry(id);
-      await db.salaryPayments.delete(id);
+    setAccountingActionError(null);
+    try {
+      const existingSalary = await db.salaryPayments.get(id);
+      if (existingSalary) {
+        await assertFiscalYearOpenForDate(existingSalary.paymentDate, 'حذف فیش پرداختی حقوق');
+      }
+      if (window.confirm('آیا از حذف این فیش پرداختی حقوق اطمینان دارید؟ (مبلغ به حساب بانک/صندوق بازگردانده شده و سند حسابداری آن حذف می‌گردد)')) {
+        await reverseSalaryPayment(id);
+        await deleteSalaryJournalEntry(id);
+        await db.salaryPayments.delete(id);
+      }
+    } catch (err: any) {
+      setAccountingActionError(err?.message || 'خطا در حذف فیش حقوقی.');
     }
   };
 
   const handlePrint = async () => {
     const settings = await db.settings.toCollection().first();
     const periodLabel =
+      datePreset === 'fiscal_year' ? (activeFiscalYear?.title || 'کل سال مالی') :
       datePreset === 'today' ? 'امروز' :
       datePreset === 'yesterday' ? 'دیروز' :
       datePreset === 'this_week' ? 'این هفته' :
@@ -614,6 +688,7 @@ export default function AccountingScreen() {
               {can('purchase_create') && (
                 <button
                   onClick={() => {
+                    if (!guardClosedYearMutation('ثبت خرید انبار')) return;
                     setEditingExpense(null);
                     setPurchaseDefaultType('material');
                     setIsPurchaseModalOpen(true);
@@ -628,6 +703,7 @@ export default function AccountingScreen() {
               {can('expense_create') && (
                 <button
                   onClick={() => {
+                    if (!guardClosedYearMutation('ثبت هزینه جاری')) return;
                     setEditingExpense(null);
                     setPurchaseDefaultType('general_expense');
                     setIsPurchaseModalOpen(true);
@@ -653,6 +729,7 @@ export default function AccountingScreen() {
                 <>
                   <button
                     onClick={() => {
+                      if (!guardClosedYearMutation('ثبت یا صدور چک')) return;
                       setChequeModalDefaultType('paid');
                       setIsChequeModalOpen(true);
                     }}
@@ -674,7 +751,10 @@ export default function AccountingScreen() {
 
               {can('stock_transfer') && (
                 <button
-                  onClick={() => setIsTransferModalOpen(true)}
+                  onClick={() => {
+                    if (!guardClosedYearMutation('حواله بین انبار')) return;
+                    setIsTransferModalOpen(true);
+                  }}
                   className="py-2 px-3 rounded-xl bg-[#30B0C7] hover:bg-[#2899ad] text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
                 >
                   <ArrowLeftRight size={14} />
@@ -699,6 +779,7 @@ export default function AccountingScreen() {
               {can('payroll_manage') && (
                 <button
                   onClick={() => {
+                    if (!guardClosedYearMutation('پرداخت حقوق')) return;
                     setSelectedEmpForSalary(undefined);
                     setIsSalaryModalOpen(true);
                   }}
@@ -710,6 +791,22 @@ export default function AccountingScreen() {
               )}
             </div>
           </div>
+
+          {accountingActionError && (
+            <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Lock size={15} className="text-rose-600 shrink-0" />
+                <span>{accountingActionError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAccountingActionError(null)}
+                className="text-rose-500 hover:text-rose-800 font-bold px-2 cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          )}
 
           {/* Interactive 5-Step Beginner Onboarding & Workflow Bar */}
           {showStepTracker && (
@@ -826,7 +923,7 @@ export default function AccountingScreen() {
                   <div>
                     <div className="flex items-center justify-between gap-1 mb-1">
                       <span className="text-[11px] font-black text-amber-700">گام ۴: ثبت خرید و هزینه</span>
-                      {expenses.length > 0 ? (
+                      {fyExpenses.length > 0 ? (
                         <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                       ) : (
                         <span className="text-[10px] text-slate-400 font-semibold">کار روزانه</span>
@@ -837,7 +934,7 @@ export default function AccountingScreen() {
                     </p>
                   </div>
                   <div className="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-bold text-slate-500">
-                    <span>{expenses.length} فاکتور ثبت شده</span>
+                    <span>{fyExpenses.length} فاکتور ثبت شده</span>
                     <span className="text-amber-700">ورود ←</span>
                   </div>
                 </button>
@@ -996,7 +1093,7 @@ export default function AccountingScreen() {
               }`}
             >
               <LayoutGrid size={14} />
-              <span>{showAllSubTabs ? 'بازگشت به نمای دسته‌بندی ساده' : 'نمایش یکجای همه ۱۶ بخش'}</span>
+              <span>{showAllSubTabs ? 'بازگشت به نمای دسته‌بندی ساده' : 'نمایش یکجای همه بخش‌ها'}</span>
             </button>
           </div>
 
@@ -1050,7 +1147,7 @@ export default function AccountingScreen() {
                     <ShoppingBag size={16} />
                     <span>ثبت خریدها و هزینه‌های جاری</span>
                     <span className={`text-[11px] font-bold ${activeSubTab === 'purchases_expenses' ? 'text-white/90' : 'text-slate-500'}`}>
-                      ({expenses.length})
+                      ({fyExpenses.length})
                     </span>
                   </button>
                 )}
@@ -1120,7 +1217,7 @@ export default function AccountingScreen() {
                     <BookOpen size={16} />
                     <span>چک‌ها و دسته‌چک صیادی</span>
                     <span className={`text-[11px] font-bold ${activeSubTab === 'cheques_management' ? 'text-white/90' : 'text-slate-500'}`}>
-                      ({cheques.length})
+                      ({fyCheques.length})
                     </span>
                   </button>
                 )}
@@ -1269,6 +1366,23 @@ export default function AccountingScreen() {
                     <span>سرفصل‌ها و کدینگ حسابداری (۴ سطحی)</span>
                   </button>
                 )}
+
+                {can('fiscal_year_manage') && (
+                  <button
+                    onClick={() => setActiveSubTab('fiscal_years')}
+                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                      activeSubTab === 'fiscal_years'
+                        ? 'bg-slate-900 text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    <Calendar size={16} />
+                    <span>مدیریت سال‌های مالی و بستن حساب</span>
+                    {isClosedYear && (
+                      <Lock size={12} className="text-amber-400" />
+                    )}
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -1360,6 +1474,11 @@ export default function AccountingScreen() {
                     <strong className="text-slate-900">راهنمای این بخش (سرفصل‌ها و کدینگ حساب‌ها):</strong> درختواره استاندارد حساب‌های مالی (دارایی، بدهی، سرمایه، درآمد و هزینه) که به صورت پیش‌فرض تنظیم شده و در صورت نیاز قابل شخصی‌سازی است.
                   </>
                 )}
+                {activeSubTab === 'fiscal_years' && (
+                  <>
+                    <strong className="text-slate-900">راهنمای این بخش (سال مالی و بستن حساب‌ها):</strong> تعریف و سوییچ بین سال‌های مالی، بستن حساب‌های موقت و صدور اسناد اختتامیه و افتتاحیه، انتقال چک‌های در جریان و بکاپ‌گیری سال‌به‌سال.
+                  </>
+                )}
               </div>
             </div>
 
@@ -1395,6 +1514,11 @@ export default function AccountingScreen() {
         {/* ----------------- SUB-TAB: 4-LEVEL CHART OF ACCOUNTS (COA) ----------------- */}
         {activeSubTab === 'chart_of_accounts' && (
           <ChartOfAccountsTab />
+        )}
+
+        {/* ----------------- SUB-TAB: FISCAL YEARS & CLOSING ----------------- */}
+        {activeSubTab === 'fiscal_years' && (
+          <FiscalYearTab />
         )}
 
         {/* ----------------- SUB-TAB: BANKING & CASH DESKS ----------------- */}
@@ -1489,9 +1613,9 @@ export default function AccountingScreen() {
                 <div>
                   <span className="text-xs font-semibold text-slate-500">کل خریدها و هزینه‌ها</span>
                   <h3 className="text-xl font-bold text-slate-800 mt-1">
-                    {formatCurrency(expenses.reduce((s, e) => s + e.amount, 0))}
+                    {formatCurrency(fyExpenses.reduce((s, e) => s + e.amount, 0))}
                   </h3>
-                  <span className="text-[11px] text-slate-400 mt-1 block">{expenses.length} فاکتور ثبت شده</span>
+                  <span className="text-[11px] text-slate-400 mt-1 block">{fyExpenses.length} فاکتور در سال مالی</span>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
                   <Calculator size={22} />
@@ -1502,10 +1626,10 @@ export default function AccountingScreen() {
                 <div>
                   <span className="text-xs font-semibold text-amber-700">خرید مواد اولیه و ملزومات</span>
                   <h3 className="text-xl font-bold text-amber-800 mt-1">
-                    {formatCurrency(expenses.filter(e => e.type === 'material').reduce((s, e) => s + e.amount, 0))}
+                    {formatCurrency(fyExpenses.filter(e => e.type === 'material').reduce((s, e) => s + e.amount, 0))}
                   </h3>
                   <span className="text-[11px] text-amber-600/80 mt-1 block">
-                    {expenses.filter(e => e.type === 'material').length} خرید انبار
+                    {fyExpenses.filter(e => e.type === 'material').length} خرید انبار
                   </span>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
@@ -1517,7 +1641,7 @@ export default function AccountingScreen() {
                 <div>
                   <span className="text-xs font-semibold text-rose-700">هزینه‌های اداری و جاری</span>
                   <h3 className="text-xl font-bold text-rose-800 mt-1">
-                    {formatCurrency(expenses.filter(e => e.type === 'general_expense').reduce((s, e) => s + e.amount, 0))}
+                    {formatCurrency(fyExpenses.filter(e => e.type === 'general_expense').reduce((s, e) => s + e.amount, 0))}
                   </h3>
                   <span className="text-[11px] text-rose-600/80 mt-1 block">قبوض، اجاره، تعمیرات و...</span>
                 </div>
@@ -1533,7 +1657,7 @@ export default function AccountingScreen() {
                     {formatCurrency(totalPendingPayables)}
                   </h3>
                   <span className="text-[11px] text-orange-600/80 mt-1 block">
-                    {expenses.filter(e => e.status === 'pending').length} فاکتور معوق
+                    {fyExpenses.filter(e => e.status === 'pending').length} فاکتور معوق
                   </span>
                 </div>
                 <div className="w-12 h-12 rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center">
@@ -1551,7 +1675,7 @@ export default function AccountingScreen() {
                     expenseTypeFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                   }`}
                 >
-                  همه ثبت‌ها ({expenses.length})
+                  همه ثبت‌ها ({fyExpenses.length})
                 </button>
                 <button
                   onClick={() => setExpenseTypeFilter('material')}
@@ -1559,7 +1683,7 @@ export default function AccountingScreen() {
                     expenseTypeFilter === 'material' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-700 hover:bg-amber-100'
                   }`}
                 >
-                  مواد اولیه ({expenses.filter(e => e.type === 'material').length})
+                  مواد اولیه ({fyExpenses.filter(e => e.type === 'material').length})
                 </button>
                 <button
                   onClick={() => setExpenseTypeFilter('general_expense')}
@@ -1567,7 +1691,7 @@ export default function AccountingScreen() {
                     expenseTypeFilter === 'general_expense' ? 'bg-rose-600 text-white' : 'bg-rose-50 text-rose-700 hover:bg-rose-100'
                   }`}
                 >
-                  هزینه‌های جاری ({expenses.filter(e => e.type === 'general_expense').length})
+                  هزینه‌های جاری ({fyExpenses.filter(e => e.type === 'general_expense').length})
                 </button>
                 <button
                   onClick={() => setExpenseTypeFilter('pending')}
@@ -1575,7 +1699,7 @@ export default function AccountingScreen() {
                     expenseTypeFilter === 'pending' ? 'bg-orange-600 text-white' : 'bg-orange-50 text-orange-700 hover:bg-orange-100'
                   }`}
                 >
-                  نسیه / بدهی تسویه نشده ({expenses.filter(e => e.status === 'pending').length})
+                  نسیه / بدهی تسویه نشده ({fyExpenses.filter(e => e.status === 'pending').length})
                 </button>
               </div>
 
@@ -1691,6 +1815,7 @@ export default function AccountingScreen() {
                               <button
                                 type="button"
                                 onClick={() => {
+                                  if (!guardClosedYearMutation('ویرایش فاکتور')) return;
                                   setEditingExpense(e);
                                   setPurchaseDefaultType(e.type);
                                   setIsPurchaseModalOpen(true);
@@ -1746,6 +1871,7 @@ export default function AccountingScreen() {
 
                 <button
                   onClick={() => {
+                    if (!guardClosedYearMutation('ثبت فیش حقوقی جدید')) return;
                     setSelectedEmpForSalary(undefined);
                     setIsSalaryModalOpen(true);
                   }}
@@ -1826,6 +1952,7 @@ export default function AccountingScreen() {
                         <button
                           type="button"
                           onClick={() => {
+                            if (!guardClosedYearMutation('ثبت پرداخت حقوق')) return;
                             setSelectedEmpForSalary(emp.id);
                             setIsSalaryModalOpen(true);
                           }}
@@ -1846,10 +1973,10 @@ export default function AccountingScreen() {
               <div className="p-5 border-b border-slate-100 flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <FileText size={20} className="text-teal-600" />
-                  <h3 className="font-bold text-base text-slate-800">تاریخچه پرداخت حقوق پرسنل</h3>
+                  <h3 className="font-bold text-base text-slate-800">تاریخچه پرداخت حقوق پرسنل ({activeFiscalYear?.title || 'سال مالی'})</h3>
                 </div>
                 <span className="text-xs bg-teal-50 text-teal-700 font-bold px-3 py-1 rounded-full">
-                  مجموع پرداخت‌ها: {formatCurrency(salaryPayments.reduce((s, p) => s + p.totalPaid, 0))}
+                  مجموع پرداخت‌ها: {formatCurrency(fySalaries.reduce((s, p) => s + p.totalPaid, 0))}
                 </span>
               </div>
 
@@ -1869,14 +1996,14 @@ export default function AccountingScreen() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {salaryPayments.length === 0 ? (
+                    {fySalaries.length === 0 ? (
                       <tr>
                         <td colSpan={9} className="py-10 text-center text-slate-400 text-xs">
-                          هنوز هیچ پرداختی حقوقی ثبت نشده است.
+                          هیچ پرداخت حقوقی در این سال مالی ثبت نشده است.
                         </td>
                       </tr>
                     ) : (
-                      salaryPayments.map(sp => (
+                      fySalaries.map(sp => (
                         <tr key={sp.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3.5 px-4 font-bold text-slate-800">{sp.employeeName}</td>
                           <td className="py-3.5 px-4 text-xs text-slate-600">{sp.periodMonth}</td>
@@ -1931,7 +2058,7 @@ export default function AccountingScreen() {
 
               {/* Date Presets */}
               <div className="flex flex-wrap items-center gap-2">
-                {(['today', 'yesterday', 'this_week', 'this_month', 'custom'] as DatePreset[]).map(p => (
+                {(['fiscal_year', 'today', 'yesterday', 'this_week', 'this_month', 'custom'] as DatePreset[]).map(p => (
                   <button
                     key={p}
                     onClick={() => setDatePreset(p)}
@@ -1941,7 +2068,8 @@ export default function AccountingScreen() {
                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                   >
-                    {p === 'today' ? 'امروز' :
+                    {p === 'fiscal_year' ? (activeFiscalYear?.title || 'کل سال مالی') :
+                     p === 'today' ? 'امروز' :
                      p === 'yesterday' ? 'دیروز' :
                      p === 'this_week' ? 'این هفته' :
                      p === 'this_month' ? 'این ماه' : 'بازه انتخابی'}
@@ -1987,7 +2115,7 @@ export default function AccountingScreen() {
                 </div>
                 <div>
                   <span className="text-xs font-bold text-slate-500">
-                    نتیجه عملکرد دوره ({datePreset === 'today' ? 'امروز' : datePreset === 'this_month' ? 'این ماه' : 'بازه مشخص شده'}):
+                    نتیجه عملکرد دوره ({datePreset === 'fiscal_year' ? (activeFiscalYear?.title || 'کل سال مالی') : datePreset === 'today' ? 'امروز' : datePreset === 'this_month' ? 'این ماه' : 'بازه مشخص شده'}):
                   </span>
                   <h3 className={`text-3xl font-black mt-1 ${pnlMetrics.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
                     {pnlMetrics.netProfit >= 0 ? 'سود خالص: ' : 'زیان دوره: '}

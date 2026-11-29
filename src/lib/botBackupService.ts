@@ -1,5 +1,6 @@
 import { db, AppSettings } from './db';
 import { exportPostgreSqlDump, formatCurrency } from './utils';
+import { compressTextToGzipBytes, supportsNativeGzip, uint8ArrayToBase64 } from './dbCompression';
 import { serverFetch, pushLocalDbToServer, pullServerDbIfNewer } from './serverSync';
 import { format as formatJalali } from 'date-fns-jalali';
 
@@ -115,7 +116,7 @@ export async function sendTelegramMessage(token: string, chatId: string, text: s
 export async function sendTelegramDocument(
   token: string,
   chatId: string,
-  fileContent: string,
+  fileContent: string | Uint8Array,
   fileName: string,
   caption: string
 ): Promise<BotOperationResult> {
@@ -123,18 +124,30 @@ export async function sendTelegramDocument(
   const cleanChatId = chatId.trim();
   if (!cleanToken || !cleanChatId) return { success: false, error: 'توکن یا چت‌آیدی خالی است.' };
 
+  const isBinary = fileContent instanceof Uint8Array;
+
   // 1. Try server proxy first
   try {
     const proxyRes = await serverFetch('/api/bot/telegram/document', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token: cleanToken,
-        chatId: cleanChatId,
-        fileContent,
-        fileName,
-        caption
-      })
+      body: JSON.stringify(
+        isBinary
+          ? {
+              token: cleanToken,
+              chatId: cleanChatId,
+              fileContentBase64: uint8ArrayToBase64(fileContent),
+              fileName,
+              caption
+            }
+          : {
+              token: cleanToken,
+              chatId: cleanChatId,
+              fileContent,
+              fileName,
+              caption
+            }
+      )
     });
     if (proxyRes.ok) {
       const data = await proxyRes.json();
@@ -145,10 +158,14 @@ export async function sendTelegramDocument(
 
   // 2. Direct fallback
   try {
-    const mimeType = fileName.toLowerCase().endsWith('.sql')
+    const lower = fileName.toLowerCase();
+    const mimeType = lower.endsWith('.gz')
+      ? 'application/gzip'
+      : lower.endsWith('.sql')
       ? 'application/sql;charset=utf-8'
       : 'application/octet-stream';
-    const blob = new Blob([fileContent], { type: mimeType });
+    const blobPart: BlobPart = isBinary ? new Uint8Array(fileContent) : fileContent;
+    const blob = new Blob([blobPart], { type: mimeType });
     const formData = new FormData();
     formData.append('chat_id', cleanChatId);
     formData.append('document', blob, fileName);
@@ -254,7 +271,7 @@ export async function sendBaleMessage(token: string, chatId: string, text: strin
 export async function sendBaleDocument(
   token: string,
   chatId: string,
-  fileContent: string,
+  fileContent: string | Uint8Array,
   fileName: string,
   caption: string
 ): Promise<BotOperationResult> {
@@ -262,18 +279,30 @@ export async function sendBaleDocument(
   const cleanChatId = chatId.trim();
   if (!cleanToken || !cleanChatId) return { success: false, error: 'توکن یا چت‌آیدی خالی است.' };
 
+  const isBinary = fileContent instanceof Uint8Array;
+
   // 1. Try server proxy first
   try {
     const proxyRes = await serverFetch('/api/bot/bale/document', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token: cleanToken,
-        chatId: cleanChatId,
-        fileContent,
-        fileName,
-        caption
-      })
+      body: JSON.stringify(
+        isBinary
+          ? {
+              token: cleanToken,
+              chatId: cleanChatId,
+              fileContentBase64: uint8ArrayToBase64(fileContent),
+              fileName,
+              caption
+            }
+          : {
+              token: cleanToken,
+              chatId: cleanChatId,
+              fileContent,
+              fileName,
+              caption
+            }
+      )
     });
     if (proxyRes.ok) {
       const data = await proxyRes.json();
@@ -284,10 +313,14 @@ export async function sendBaleDocument(
 
   // 2. Direct fallback
   try {
-    const mimeType = fileName.toLowerCase().endsWith('.sql')
+    const lower = fileName.toLowerCase();
+    const mimeType = lower.endsWith('.gz')
+      ? 'application/gzip'
+      : lower.endsWith('.sql')
       ? 'application/sql;charset=utf-8'
       : 'application/octet-stream';
-    const blob = new Blob([fileContent], { type: mimeType });
+    const blobPart: BlobPart = isBinary ? new Uint8Array(fileContent) : fileContent;
+    const blob = new Blob([blobPart], { type: mimeType });
     const formData = new FormData();
     formData.append('chat_id', cleanChatId);
     formData.append('document', blob, fileName);
@@ -376,23 +409,40 @@ export async function dispatchBackupToBots(
     };
   }
 
+  let uploadPayload: string | Uint8Array = backupSql;
+  let finalFileName = fileName;
+  const rawKb = (new TextEncoder().encode(backupSql).length / 1024).toFixed(1);
+  let sizeText = `${rawKb} کیلوبایت`;
+
+  if (supportsNativeGzip()) {
+    try {
+      const gzBytes = await compressTextToGzipBytes(backupSql);
+      uploadPayload = gzBytes;
+      finalFileName = `${fileName}.gz`;
+      const gzKb = (gzBytes.length / 1024).toFixed(1);
+      sizeText = `${gzKb} کیلوبایت فشرده (نسخه خام: ${rawKb} KB)`;
+    } catch {}
+  }
+
   const restaurantName = settings.restaurantName || 'سامانه آرکا';
   const modeText = isManual ? '⚡️ پشتیبان‌گیری دستی و آنی' : '⏱ پشتیبان‌گیری خودکار و دوره‌ای';
 
-  const caption = `💾 <b>فایل پشتیبان رسمی PostgreSQL آرکا (.sql)</b>\n\n` +
+  const caption = `💾 <b>فایل پشتیبان فشرده PostgreSQL آرکا (${finalFileName.endsWith('.gz') ? '.sql.gz' : '.sql'})</b>\n\n` +
     `🏢 مجموعه: <b>${restaurantName}</b>\n` +
-    `🗄 فرمت فایل: <code>PostgreSQL SQL (.sql)</code>\n` +
+    `🗄 فرمت فایل: <code>${finalFileName.endsWith('.gz') ? 'PostgreSQL SQL Gzip (.sql.gz)' : 'PostgreSQL SQL (.sql)'}</code>\n` +
     `📅 زمان تهیه: <code>${jalaliDateStr}</code>\n` +
     `🔖 نوع: ${modeText}\n` +
-    `📊 آمار: <b>${ordersCount}</b> فاکتور | <b>${menuCount}</b> محصول | <b>${warehouseCount}</b> انبار\n\n` +
-    `🔒 <i>این فایل دامپ کامل و تراکنشی PostgreSQL است و مستقیماً در تنظیمات آرکا و دستور psql قابل بازیابی می‌باشد.</i>`;
+    `📊 آمار: <b>${ordersCount}</b> فاکتور | <b>${menuCount}</b> محصول | <b>${warehouseCount}</b> انبار\n` +
+    `🗜 حجم فایل: <b>${sizeText}</b>\n\n` +
+    `🔒 <i>این فایل دامپ کامل و تراکنشی PostgreSQL است و مستقیماً در تنظیمات آرکا قابل بازیابی می‌باشد.</i>`;
 
-  const plainCaption = `💾 فایل پشتیبان رسمی PostgreSQL آرکا (.sql)\n` +
+  const plainCaption = `💾 فایل پشتیبان فشرده PostgreSQL آرکا (${finalFileName.endsWith('.gz') ? '.sql.gz' : '.sql'})\n` +
     `مجموعه: ${restaurantName}\n` +
-    `فرمت: PostgreSQL SQL (.sql)\n` +
+    `فرمت: ${finalFileName.endsWith('.gz') ? 'PostgreSQL SQL Gzip (.sql.gz)' : 'PostgreSQL SQL (.sql)'}\n` +
     `زمان: ${jalaliDateStr}\n` +
     `نوع: ${modeText}\n` +
     `آمار: ${ordersCount} فاکتور | ${menuCount} محصول\n` +
+    `حجم فایل: ${sizeText}\n` +
     `جهت بازیابی مستقیم به تنظیمات > پشتیبان‌گیری و بازیابی مراجعه کنید.`;
 
   // 3. Send to Telegram (combining telegramAdminChatIds and telegramChatId)
@@ -404,7 +454,7 @@ export async function dispatchBackupToBots(
   if (tgEnabled && tgToken && tgChatIds.length > 0) {
     for (const chatId of tgChatIds) {
       try {
-        const res = await sendTelegramDocument(tgToken, chatId, backupSql, fileName, caption);
+        const res = await sendTelegramDocument(tgToken, chatId, uploadPayload, finalFileName, caption);
         if (res.success) {
           telegramSent++;
         } else {
@@ -425,7 +475,7 @@ export async function dispatchBackupToBots(
   if (baleEnabled && baleToken && baleChatIds.length > 0) {
     for (const chatId of baleChatIds) {
       try {
-        const res = await sendBaleDocument(baleToken, chatId, backupSql, fileName, plainCaption);
+        const res = await sendBaleDocument(baleToken, chatId, uploadPayload, finalFileName, plainCaption);
         if (res.success) {
           baleSent++;
         } else {

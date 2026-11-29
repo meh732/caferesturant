@@ -59,6 +59,7 @@ export type PermissionKey =
   | 'general_ledger_view'     // مشاهده دفتر کل و معین حساب‌ها
   | 'financial_statements_view' // مشاهده ترازنامه، تراز آزمایشی ۴ و ۶ ستونی و صورت‌های مالی
   | 'financial_kpi_view'      // مشاهده داشبورد شاخص‌های کلیدی مالی و نمودارهای سودآوری
+  | 'fiscal_year_manage'      // تعریف، سوییچ، بستن سال مالی و صدور اسناد افتتاحیه و اختتامیه
 
   // مدیریت منو و میزها (Menu & Tables Management)
   | 'menu_edit'               // افزودن و ویرایش غذاها و دسته‌بندی‌ها
@@ -334,6 +335,12 @@ export const PERMISSION_DEFINITIONS: PermissionDefinition[] = [
     description: 'مشاهده نمودارهای مالی، سرمایه در گردش، حاشیه سود و سلامت اقتصادی کسب‌وکار',
     category: 'accounting',
   },
+  {
+    key: 'fiscal_year_manage',
+    label: 'مدیریت سال مالی و بستن حساب‌ها',
+    description: 'تعریف سال مالی، جابجایی بین سال‌های مالی، بستن حساب‌های موقت و صدور اسناد اختتامیه و افتتاحیه',
+    category: 'accounting',
+  },
 
   // مدیریت منو و میزها
   {
@@ -391,6 +398,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'general_ledger_view',
     'financial_statements_view',
     'financial_kpi_view',
+    'fiscal_year_manage',
   ],
 
   // انباردار: دسترسی کامل به تعریف انبار، کالا، حواله، تعدیل، ثبت خرید و ورود به انبار و کاردکس

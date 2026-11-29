@@ -1,5 +1,5 @@
 import { db, resetDatabaseToRawCleanStateLocally, isImportingServerData, setImportingServerData } from './db';
-import { sanitizeDbRecord } from './utils';
+import { sanitizeDbRecord, compactObjectInPlace } from './utils';
 import { attachAuditHooks } from './activityLogger';
 export { isImportingServerData, setImportingServerData };
 
@@ -32,7 +32,8 @@ const TABLES_TO_SYNC = [
   'journalEntries',
   'rawMaterialCategories',
   'customerWalletTransactions',
-  'activityLogs'
+  'activityLogs',
+  'fiscalYears'
 ] as const;
 
 let knownServerVersion = -1;
@@ -357,6 +358,9 @@ export interface DatabaseEngineStatus {
   tables?: Record<string, number>;
   backupCount?: number;
   lastBackupAt?: string | null;
+  dbSizeBytes?: number;
+  recordsSizeBytes?: number;
+  backupsSizeBytes?: number;
   error?: string | null;
 }
 
@@ -1121,6 +1125,7 @@ export function attachSyncHooks() {
         table.hook('creating', (_primKey: any, obj: any) => {
           if (obj) {
             sanitizeDbRecord(tableName, obj);
+            compactObjectInPlace(obj);
           }
           if (tableName === 'settings') {
             if (obj) obj.id = 1;

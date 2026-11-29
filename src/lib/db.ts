@@ -485,6 +485,9 @@ export interface AppSettings {
 
   // Receipt Printer Design Settings
   receiptSettings?: ReceiptDesignConfig;
+
+  // Fiscal Year Management
+  activeFiscalYearId?: number;
 }
 
 export interface ReceiptDesignConfig {
@@ -822,6 +825,8 @@ export interface Cheque {
   bounceDate?: Date; // تاریخ برگشت چک
   certificateNumber?: string; // شماره گواهی عدم پرداخت
   notes?: string;
+  fiscalYearId?: number;
+  carriedFiscalYearIds?: number[];
   createdAt: Date;
 }
 
@@ -897,18 +902,47 @@ export interface JournalEntryLine {
   detailName?: string; // نام تفصیلی
 }
 
+export type JournalEntryNature = 'normal' | 'profit_closing' | 'closing' | 'opening';
+
 export interface JournalEntry {
   id?: number;
   entryNumber: number; // شماره سند حسابداری یکتا
   date: Date; // تاریخ سند
   description: string; // شرح کلی سند حسابداری
   status: 'draft' | 'permanent'; // پیش‌نویس یا قطعی
-  referenceType?: 'pos' | 'manual' | 'cheque' | 'expense' | 'payroll' | 'purchase' | 'transfer' | 'settlement';
+  referenceType?: 'pos' | 'manual' | 'cheque' | 'expense' | 'payroll' | 'purchase' | 'transfer' | 'settlement' | 'closing' | 'opening';
   referenceId?: string | number;
+  fiscalYearId?: number;
+  entryNature?: JournalEntryNature;
+  chequeEvent?: string;
   createdBy?: string;
   totalDebit: number; // جمع بدهکار سند
   totalCredit: number; // جمع بستانکار سند
   lines: JournalEntryLine[]; // آرتیکل‌های سند دوبل
+  createdAt: Date;
+}
+
+// -------------------------------------------------------------
+// Fiscal Years (سال‌های مالی و عملیات بستن سال)
+// -------------------------------------------------------------
+export type FiscalYearStatus = 'open' | 'closed';
+
+export interface FiscalYear {
+  id?: number;
+  code: string; // e.g. "1404", "1405"
+  title: string; // e.g. "سال مالی ۱۴۰۴"
+  startDate: Date; // اول فروردین سال جاری
+  endDate: Date; // ۲۹ یا ۳۰ اسفند (۲۳:۵۹:۵۹)
+  status: FiscalYearStatus;
+  isDefault?: boolean;
+  profitClosingEntryId?: number;
+  closingEntryId?: number;
+  openingEntryId?: number;
+  netProfitOrLoss?: number;
+  chequesCarriedCount?: number;
+  closedAt?: Date;
+  closedBy?: string;
+  closingNotes?: string;
   createdAt: Date;
 }
 
@@ -1002,6 +1036,7 @@ export class POSDatabase extends Dexie {
   rawMaterialCategories!: Table<RawMaterialCategory>;
   customerWalletTransactions!: Table<CustomerWalletTransaction>;
   activityLogs!: Table<ActivityLog>;
+  fiscalYears!: Table<FiscalYear>;
 
   constructor() {
     super('RestaurantPOSDB');
@@ -1316,6 +1351,39 @@ export class POSDatabase extends Dexie {
       rawMaterialCategories: '++id, name, order',
       customerWalletTransactions: '++id, customerId, customerPhone, type, orderId, date',
       activityLogs: '++id, userId, username, action, module, entityType, entityId, createdAt'
+    });
+
+    this.version(16).stores({
+      categories: '++id, name',
+      menuItems: '++id, categoryId, name',
+      orders: '++id, invoiceNumber, createdAt, status, paymentMethod, bankAccountId, cashBoxId, customerPhone, customerId',
+      settings: '++id',
+      customers: '++id, phone, name, subscriptionCode, birthDate, tier',
+      users: '++id, username, role, isActive',
+      expenses: '++id, type, category, supplierOrPerson, date, paymentMethod, status, warehouseId, materialId, bankAccountId, cashBoxId',
+      employees: '++id, name, phone, roleTitle, isActive',
+      salaryPayments: '++id, employeeId, periodMonth, paymentDate, paymentMethod, bankAccountId, cashBoxId',
+      restaurantTables: '++id, number, section, status',
+      networkOrders: '++id, tempId, tableNumber, source, status, createdAt',
+      warehouses: '++id, code, name, type, isProductionDefault, isPurchaseDefault, isActive',
+      rawMaterials: '++id, code, name, category, unit, minStockAlert',
+      warehouseStocks: '++id, warehouseId, materialId, [warehouseId+materialId]',
+      warehouseTransfers: '++id, transferNumber, sourceWarehouseId, destWarehouseId, transferDate, status',
+      stockTransactions: '++id, warehouseId, materialId, type, referenceType, referenceId, date',
+      recipes: '++id, menuItemId, menuItemName, isActive',
+      chatMessages: '++id, channelId, senderName, createdAt',
+      systemNotifications: '++id, type, isRead, createdAt',
+      bankAccounts: '++id, bankName, accountNumber, cardNumber, isDefaultPos, isActive',
+      cashBoxes: '++id, name, cashierName, isDefault, isActive',
+      chequeBooks: '++id, bankAccountId, bankName, series, startSerial, endSerial, isActive',
+      cheques: '++id, type, chequeNumber, chequeBookId, bankName, dueDate, issueDate, status, orderId, expenseId, bankAccountId, fiscalYearId',
+      financialTransactions: '++id, transactionNumber, type, sourceId, targetId, orderId, expenseId, chequeId, customerId, date',
+      chartOfAccounts: '++id, code, name, level, parentCode, nature, isSystem, isActive',
+      journalEntries: '++id, entryNumber, date, status, referenceType, referenceId, fiscalYearId, entryNature, createdAt',
+      rawMaterialCategories: '++id, name, order',
+      customerWalletTransactions: '++id, customerId, customerPhone, type, orderId, date',
+      activityLogs: '++id, userId, username, action, module, entityType, entityId, createdAt',
+      fiscalYears: '++id, code, status, startDate, endDate, isDefault'
     });
   }
 }

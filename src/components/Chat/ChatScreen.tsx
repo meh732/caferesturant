@@ -11,6 +11,7 @@ import { sendChatMessage } from '../../lib/chatNotificationService';
 import { useAuth } from '../../context/AuthContext';
 import { format as formatJalali } from 'date-fns-jalali';
 import { formatCurrency, posToAccountingAmount } from '../../lib/utils';
+import { compressImageFile } from '../../lib/dbCompression';
 
 const CHANNELS = [
   { id: 'general', name: 'عمومی و پرسنل', icon: Users, color: 'text-[#007AFF] bg-[#007AFF]/10' },
@@ -62,7 +63,12 @@ export default function ChatScreen() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       audioChunksRef.current = [];
-      const mediaRecorder = new MediaRecorder(stream);
+      let mediaRecorder: MediaRecorder;
+      try {
+        mediaRecorder = new MediaRecorder(stream, { audioBitsPerSecond: 24000 });
+      } catch {
+        mediaRecorder = new MediaRecorder(stream);
+      }
       mediaRecorderRef.current = mediaRecorder;
 
       mediaRecorder.ondataavailable = (e) => {
@@ -149,15 +155,29 @@ export default function ChatScreen() {
     }
   };
 
-  // Handle File Upload
+  // Handle File Upload (auto-compress images to keep DB compact)
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    Array.from(files).forEach((file: File) => {
+    Array.from(files).forEach(async (file: File) => {
       const isImg = file.type.startsWith('image/');
-      const reader = new FileReader();
+      if (isImg) {
+        try {
+          const compressedUrl = await compressImageFile(file, { maxSize: 720, quality: 0.65 });
+          const newAttachment: ChatAttachment = {
+            id: 'att-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5),
+            name: file.name,
+            type: 'image',
+            dataUrl: compressedUrl,
+            size: Math.round((compressedUrl.length * 3) / 4)
+          };
+          setPendingAttachments(prev => [...prev, newAttachment]);
+          return;
+        } catch {}
+      }
 
+      const reader = new FileReader();
       reader.onloadend = () => {
         const newAttachment: ChatAttachment = {
           id: 'att-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5),

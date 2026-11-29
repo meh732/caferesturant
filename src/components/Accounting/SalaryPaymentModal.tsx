@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { db, Employee, SalaryPayment, BankAccount, CashBox } from '../../lib/db';
 import { processSalaryPayment, reverseSalaryPayment } from '../../lib/accountingServices';
 import { recordSalaryJournalEntry } from '../../lib/accountingJournalService';
+import { assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, Save, DollarSign, Calendar, CreditCard, Hash, AlertCircle, ArrowDownRight, ArrowUpRight, Building2, Wallet } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
@@ -139,6 +140,11 @@ export default function SalaryPaymentModal({
     };
 
     try {
+      if (initialSalary?.paymentDate) {
+        await assertFiscalYearOpenForDate(initialSalary.paymentDate, 'ویرایش فیش حقوق');
+      }
+      await assertFiscalYearOpenForDate(paymentData.paymentDate, initialSalary?.id ? 'ویرایش فیش حقوق' : 'ثبت پرداخت حقوق');
+
       let savedId: number;
       if (initialSalary?.id) {
         await reverseSalaryPayment(initialSalary.id);
@@ -151,9 +157,9 @@ export default function SalaryPaymentModal({
       await processSalaryPayment(savedSalary);
       await recordSalaryJournalEntry(savedSalary);
       onClose();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      setError('خطا در ثبت پرداخت حقوق.');
+      setError(err?.message || 'خطا در ثبت پرداخت حقوق.');
     }
   };
 

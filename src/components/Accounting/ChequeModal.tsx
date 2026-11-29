@@ -5,6 +5,7 @@ import { X, FileText, Save, AlertCircle, Calendar, BookOpen, Building2, User, Cr
 import { formatCurrency, numberToPersianWords, getCurrencyLabel } from '../../lib/utils';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import { recordChequeJournalEntry } from '../../lib/accountingJournalService';
+import { assertFiscalYearOpenForDate, findFiscalYearForDate } from '../../lib/fiscalYearService';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -190,6 +191,9 @@ export default function ChequeModal({
       const issueDate = issueDateObj ? issueDateObj.toDate() : new Date();
       const dueDate = dueDateObj ? dueDateObj.toDate() : new Date();
 
+      await assertFiscalYearOpenForDate(issueDate, cheque?.id ? 'ویرایش چک' : 'ثبت چک');
+      const fy = await findFiscalYearForDate(issueDate);
+
       const payload = {
         type,
         chequeBookId: type === 'paid' ? chequeBookId : undefined,
@@ -206,6 +210,7 @@ export default function ChequeModal({
         nationalCode: nationalCode.trim() || undefined,
         bankAccountId: bankAccountId || undefined,
         status,
+        fiscalYearId: cheque?.fiscalYearId ?? fy?.id,
         notes: notes.trim() || undefined,
       };
 
@@ -219,11 +224,16 @@ export default function ChequeModal({
         }) as number;
       }
 
-      // Record double-entry cheque voucher
+      // Record double-entry cheque voucher (respecting paid -> 'issued' vs received -> 'received')
       try {
         const fullCheque = await db.cheques.get(targetChequeId!);
         if (fullCheque) {
-          await recordChequeJournalEntry(fullCheque, status === 'cleared' ? 'cleared' : status === 'transferred' ? 'transferred' : status === 'bounced' ? 'bounced' : 'received');
+          const jEvent =
+            status === 'cleared' ? 'cleared' :
+            status === 'transferred' ? 'transferred' :
+            status === 'bounced' ? 'bounced' :
+            type === 'paid' ? 'issued' : 'received';
+          await recordChequeJournalEntry(fullCheque, jEvent);
         }
       } catch (jErr) {
         console.error('Failed to record cheque journal voucher:', jErr);
@@ -231,9 +241,9 @@ export default function ChequeModal({
 
       triggerServerDbSync(100);
       onClose();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      setError('خطا در ثبت اطلاعات چک.');
+      setError(err?.message || 'خطا در ثبت اطلاعات چک.');
     }
   };
 

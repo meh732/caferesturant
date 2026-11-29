@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { db, Expense, ExpenseType, recordPurchaseStock, reversePurchaseStockForExpense, Warehouse, RawMaterial, BankAccount, CashBox, DEFAULT_RAW_MATERIAL_CATEGORIES } from '../../lib/db';
 import { processExpensePayment, reverseExpensePayment } from '../../lib/accountingServices';
 import { recordExpenseJournalEntry } from '../../lib/accountingJournalService';
+import { assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, Save, ShoppingBag, Receipt, AlertCircle, Calendar, Hash, User, DollarSign, Layers, Building2, Package, Wallet, FileText, FolderPlus, Edit2 } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
@@ -257,6 +258,11 @@ export default function PurchaseExpenseModal({
     };
 
     try {
+      if (initialExpense?.date) {
+        await assertFiscalYearOpenForDate(initialExpense.date, 'ویرایش فاکتور خرید/هزینه');
+      }
+      await assertFiscalYearOpenForDate(expenseData.date, initialExpense?.id ? 'ویرایش فاکتور خرید/هزینه' : 'ثبت فاکتور خرید/هزینه');
+
       let savedExpenseId: number;
       if (initialExpense?.id) {
         // Reverse previous financial and inventory impacts before updating
@@ -299,9 +305,9 @@ export default function PurchaseExpenseModal({
       }
 
       onClose();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      setError('خطا در ذخیره‌سازی داده‌ها.');
+      setError(err?.message || 'خطا در ذخیره‌سازی داده‌ها.');
     }
   };
 

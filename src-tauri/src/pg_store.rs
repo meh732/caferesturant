@@ -37,6 +37,8 @@ const ALL_ARKA_TABLES: &[&str] = &[
     "journalEntries",
     "customerWalletTransactions",
     "waiterCalls",
+    "activityLogs",
+    "fiscalYears",
 ];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -260,6 +262,48 @@ fn value_to_id_string(v: &Value) -> String {
     }
 }
 
+fn is_preserve_key(key: &str) -> bool {
+    matches!(
+        key,
+        "items" | "lines" | "ingredients" | "permissions" | "attachments" | "changes" | "receiptSettings"
+    )
+}
+
+pub fn compact_json_value(val: &Value) -> Value {
+    match val {
+        Value::Array(arr) => Value::Array(arr.iter().map(compact_json_value).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                match v {
+                    Value::Null => continue,
+                    Value::String(s) if s.is_empty() && !is_preserve_key(k) => continue,
+                    Value::Array(arr) => {
+                        if arr.is_empty() && !is_preserve_key(k) {
+                            continue;
+                        }
+                        out.insert(k.clone(), Value::Array(arr.iter().map(compact_json_value).collect()));
+                    }
+                    Value::Object(_) => {
+                        let nested = compact_json_value(v);
+                        if nested.as_object().map(|m| !m.is_empty()).unwrap_or(false)
+                            || k == "receiptSettings"
+                            || k == "permissions"
+                        {
+                            out.insert(k.clone(), nested);
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 fn count_business_records(data: &Value) -> usize {
     let mut total = 0usize;
     if let Some(map) = data.as_object() {
@@ -317,13 +361,14 @@ fn write_state_tx(client: &mut Client, state: &Value, snapshot_type: Option<&str
                     if !row.is_object() {
                         continue;
                     }
-                    let rec_id = extract_record_id(table_name, row, idx);
+                    let compacted = compact_json_value(row);
+                    let rec_id = extract_record_id(table_name, &compacted, idx);
                     tx.execute(
                         "INSERT INTO arka_records (table_name, record_id, payload, updated_at)
                          VALUES ($1, $2, $3, NOW())
                          ON CONFLICT (table_name, record_id)
                          DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()",
-                        &[table_name, &rec_id, row],
+                        &[table_name, &rec_id, &compacted],
                     )
                     .map_err(|e| format!("PG UPSERT error on {}: {}", table_name, e))?;
                 }
@@ -359,7 +404,7 @@ fn write_state_tx(client: &mut Client, state: &Value, snapshot_type: Option<&str
         )
         .map_err(|e| format!("PG BACKUP insert error: {}", e))?;
         let _ = tx.execute(
-            "DELETE FROM arka_backups WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 30)",
+            "DELETE FROM arka_backups WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 3)",
             &[],
         );
     }
@@ -528,8 +573,18 @@ pub fn save_state_to_pg(state: &Value, snapshot_type: Option<&str>) -> bool {
     false
 }
 
-fn sql_literal(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn escape_pg_copy_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 pub fn build_portable_sql_from_state(state: &Value, db_name: &str) -> String {
@@ -540,8 +595,8 @@ pub fn build_portable_sql_from_state(state: &Value, db_name: &str) -> String {
     let is_raw_clean = data.get("isRawClean").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let mut lines: Vec<String> = vec![
-        "-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - All Tables & Details)".to_string(),
-        "-- Format Version: 3 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)".to_string(),
+        "-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - Compact COPY Format)".to_string(),
+        "-- Format Version: 4 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)".to_string(),
         format!("-- Database: {}", db_name),
         "SET client_encoding = 'UTF8';".to_string(),
         "SET standard_conforming_strings = on;".to_string(),
@@ -550,21 +605,17 @@ pub fn build_portable_sql_from_state(state: &Value, db_name: &str) -> String {
         "CREATE TABLE IF NOT EXISTS arka_meta (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());".to_string(),
         "CREATE TABLE IF NOT EXISTS arka_records (table_name TEXT NOT NULL, record_id TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, record_id));".to_string(),
         "CREATE INDEX IF NOT EXISTS idx_arka_records_table ON arka_records (table_name);".to_string(),
-        "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());".to_string(),
+        "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());".to_string(),
         String::new(),
+        "TRUNCATE TABLE arka_meta;".to_string(),
         "TRUNCATE TABLE arka_records;".to_string(),
-        format!(
-            "INSERT INTO arka_meta (key, value, updated_at) VALUES ('db_version', {}::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-            sql_literal(&json!(version).to_string())
-        ),
-        format!(
-            "INSERT INTO arka_meta (key, value, updated_at) VALUES ('is_raw_clean', {}::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-            sql_literal(&json!(is_raw_clean).to_string())
-        ),
-        format!(
-            "INSERT INTO arka_meta (key, value, updated_at) VALUES ('last_updated', {}::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-            sql_literal(&json!(last_updated).to_string())
-        ),
+        "COPY arka_meta (key, value) FROM stdin;".to_string(),
+        format!("db_version\t{}", escape_pg_copy_field(&json!(version).to_string())),
+        format!("is_raw_clean\t{}", escape_pg_copy_field(&json!(is_raw_clean).to_string())),
+        format!("last_updated\t{}", escape_pg_copy_field(&json!(last_updated).to_string())),
+        "\\.".to_string(),
+        String::new(),
+        "COPY arka_records (table_name, record_id, payload) FROM stdin;".to_string(),
     ];
 
     if let Some(tables) = data.as_object() {
@@ -579,18 +630,20 @@ pub fn build_portable_sql_from_state(state: &Value, db_name: &str) -> String {
                     if !row.is_object() {
                         continue;
                     }
-                    let rec_id = extract_record_id(table_name, row, idx);
+                    let compacted = compact_json_value(row);
+                    let rec_id = extract_record_id(table_name, &compacted, idx);
                     lines.push(format!(
-                        "INSERT INTO arka_records (table_name, record_id, payload, updated_at) VALUES ({}, {}, {}::jsonb, NOW()) ON CONFLICT (table_name, record_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW();",
-                        sql_literal(table_name),
-                        sql_literal(&rec_id),
-                        sql_literal(&row.to_string())
+                        "{}\t{}\t{}",
+                        escape_pg_copy_field(table_name),
+                        escape_pg_copy_field(&rec_id),
+                        escape_pg_copy_field(&compacted.to_string())
                     ));
                 }
             }
         }
     }
 
+    lines.push("\\.".to_string());
     lines.push("COMMIT;".to_string());
     lines.push(String::new());
     lines.join("\n")
@@ -611,8 +664,8 @@ pub fn export_sql_dump(fallback_state: &Value) -> Result<String, String> {
     if let Some((db_name, conn_str)) = active_info {
         let mut client = Client::connect(&conn_str, NoTls).map_err(|e| e.to_string())?;
         let mut lines: Vec<String> = vec![
-            "-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - All Tables & Details)".to_string(),
-            "-- Format Version: 3 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)".to_string(),
+            "-- Arka POS PostgreSQL Full Transactional Backup (100% Complete - Compact COPY Format)".to_string(),
+            "-- Format Version: 4 (Cross-Version Compatible: PostgreSQL 12-18 Linux/Windows)".to_string(),
             format!("-- Database: {}", db_name),
             "SET client_encoding = 'UTF8';".to_string(),
             "SET standard_conforming_strings = on;".to_string(),
@@ -621,9 +674,11 @@ pub fn export_sql_dump(fallback_state: &Value) -> Result<String, String> {
             "CREATE TABLE IF NOT EXISTS arka_meta (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());".to_string(),
             "CREATE TABLE IF NOT EXISTS arka_records (table_name TEXT NOT NULL, record_id TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, record_id));".to_string(),
             "CREATE INDEX IF NOT EXISTS idx_arka_records_table ON arka_records (table_name);".to_string(),
-            "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());".to_string(),
+            "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());".to_string(),
             String::new(),
+            "TRUNCATE TABLE arka_meta;".to_string(),
             "TRUNCATE TABLE arka_records;".to_string(),
+            "COPY arka_meta (key, value) FROM stdin;".to_string(),
         ];
 
         if let Ok(rows) = client.query("SELECT key, value FROM arka_meta ORDER BY key ASC", &[]) {
@@ -631,12 +686,15 @@ pub fn export_sql_dump(fallback_state: &Value) -> Result<String, String> {
                 let k: String = row.get(0);
                 let v: Value = row.get(1);
                 lines.push(format!(
-                    "INSERT INTO arka_meta (key, value, updated_at) VALUES ({}, {}::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();",
-                    sql_literal(&k),
-                    sql_literal(&v.to_string())
+                    "{}\t{}",
+                    escape_pg_copy_field(&k),
+                    escape_pg_copy_field(&v.to_string())
                 ));
             }
         }
+        lines.push("\\.".to_string());
+        lines.push(String::new());
+        lines.push("COPY arka_records (table_name, record_id, payload) FROM stdin;".to_string());
 
         if let Ok(rows) = client.query(
             "SELECT table_name, record_id, payload FROM arka_records ORDER BY table_name ASC, record_id ASC",
@@ -645,16 +703,17 @@ pub fn export_sql_dump(fallback_state: &Value) -> Result<String, String> {
             for row in rows {
                 let t: String = row.get(0);
                 let id: String = row.get(1);
-                let p: Value = row.get(2);
+                let p: Value = compact_json_value(&row.get(2));
                 lines.push(format!(
-                    "INSERT INTO arka_records (table_name, record_id, payload, updated_at) VALUES ({}, {}, {}::jsonb, NOW()) ON CONFLICT (table_name, record_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW();",
-                    sql_literal(&t),
-                    sql_literal(&id),
-                    sql_literal(&p.to_string())
+                    "{}\t{}\t{}",
+                    escape_pg_copy_field(&t),
+                    escape_pg_copy_field(&id),
+                    escape_pg_copy_field(&p.to_string())
                 ));
             }
         }
 
+        lines.push("\\.".to_string());
         lines.push("COMMIT;".to_string());
         lines.push(String::new());
         return Ok(lines.join("\n"));
@@ -954,6 +1013,14 @@ pub fn get_status_json(fallback_state: &Value) -> Value {
                 .ok()
                 .map(|r| r.get(0))
                 .unwrap_or(0);
+            let (db_bytes, rec_bytes, bk_bytes): (i64, i64, i64) = client
+                .query_one(
+                    "SELECT pg_database_size(current_database())::bigint, pg_total_relation_size('arka_records')::bigint, pg_total_relation_size('arka_backups')::bigint",
+                    &[],
+                )
+                .ok()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .unwrap_or((0, 0, 0));
             let version = fallback_state.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
 
             return json!({
@@ -966,7 +1033,10 @@ pub fn get_status_json(fallback_state: &Value) -> Value {
                 "version": version,
                 "totalRecords": total_records,
                 "tables": tables,
-                "backupCount": backup_count
+                "backupCount": backup_count,
+                "dbSizeBytes": db_bytes,
+                "recordsSizeBytes": rec_bytes,
+                "backupsSizeBytes": bk_bytes
             });
         }
     }
@@ -985,4 +1055,80 @@ pub fn get_status_json(fallback_state: &Value) -> Value {
         "backupCount": 0,
         "error": last_err
     })
+}
+
+pub fn compact_pg_storage() -> Result<Value, String> {
+    let conn_str_opt = {
+        let guard = pg_state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|r| if r.active { Some(r.conn_str.clone()) } else { None })
+    };
+    let Some(conn_str) = conn_str_opt else {
+        return Ok(json!({
+            "active": false,
+            "beforeBytes": 0,
+            "afterBytes": 0,
+            "compactedRecords": 0,
+            "purgedSnapshots": 0
+        }));
+    };
+
+    let mut client = Client::connect(&conn_str, NoTls).map_err(|e| format!("PG connect error: {}", e))?;
+    let before_bytes: i64 = client
+        .query_one(
+            "SELECT pg_total_relation_size('arka_records')::bigint + pg_total_relation_size('arka_backups')::bigint",
+            &[],
+        )
+        .ok()
+        .map(|r| r.get(0))
+        .unwrap_or(0);
+
+    let mut purged_snapshots: u64 = 0;
+    let mut compacted_records: usize = 0;
+
+    {
+        let mut tx = client.transaction().map_err(|e| format!("PG BEGIN error: {}", e))?;
+        if let Ok(deleted) = tx.execute(
+            "DELETE FROM arka_backups WHERE id NOT IN (SELECT id FROM arka_backups ORDER BY id DESC LIMIT 3)",
+            &[],
+        ) {
+            purged_snapshots = deleted;
+        }
+        if let Ok(rows) = tx.query("SELECT table_name, record_id, payload FROM arka_records", &[]) {
+            for r in rows {
+                let tbl: String = r.get(0);
+                let rid: String = r.get(1);
+                let orig: Value = r.get(2);
+                let compacted = compact_json_value(&orig);
+                if compacted.to_string().len() < orig.to_string().len() {
+                    let _ = tx.execute(
+                        "UPDATE arka_records SET payload = $3, updated_at = NOW() WHERE table_name = $1 AND record_id = $2",
+                        &[&tbl, &rid, &compacted],
+                    );
+                    compacted_records += 1;
+                }
+            }
+        }
+        tx.commit().map_err(|e| format!("PG COMMIT error: {}", e))?;
+    }
+
+    let _ = client.execute("VACUUM ANALYZE arka_records", &[]);
+    let _ = client.execute("VACUUM ANALYZE arka_backups", &[]);
+    let _ = client.execute("VACUUM ANALYZE arka_meta", &[]);
+
+    let after_bytes: i64 = client
+        .query_one(
+            "SELECT pg_total_relation_size('arka_records')::bigint + pg_total_relation_size('arka_backups')::bigint",
+            &[],
+        )
+        .ok()
+        .map(|r| r.get(0))
+        .unwrap_or(0);
+
+    Ok(json!({
+        "active": true,
+        "beforeBytes": before_bytes,
+        "afterBytes": after_bytes,
+        "compactedRecords": compacted_records,
+        "purgedSnapshots": purged_snapshots
+    }))
 }
