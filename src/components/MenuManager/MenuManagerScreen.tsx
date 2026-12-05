@@ -1,15 +1,17 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, Category, MenuItem, getMenuItemIngredients, updateMenuItemsOrder, updateCategoriesOrder, deleteCategorySafely, deleteMenuItemSafely, getMenuItemSalesCount, cleanupOrphanedMenuItemsAndRecipes } from '../../lib/db';
-import { formatPosCurrency, getPosCurrencyLabel } from '../../lib/utils';
+import { formatPosCurrency, getPosCurrencyLabel, getPosCurrencyUnit } from '../../lib/utils';
 import { useAuth } from '../../context/AuthContext';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import { compressImageFile } from '../../lib/dbCompression';
+import BulkPriceModal from './BulkPriceModal';
+import { BulkPriceUndoSnapshot, restoreBulkPriceSnapshot } from '../../lib/menuBulkPricing';
 import { 
   Plus, Edit2, Trash2, CheckCircle2, Circle, UtensilsCrossed, 
   Lock, Upload, Image as ImageIcon, AlertCircle, X, Sparkles,
   GripVertical, ArrowUp, ArrowDown, ArrowUpToLine, Move,
-  ChevronLeft, ChevronRight, Layers, ArrowRight
+  ChevronLeft, ChevronRight, Layers, ArrowRight, Percent, RotateCcw
 } from 'lucide-react';
 
 const COMMON_INGREDIENT_CHIPS = [
@@ -42,6 +44,25 @@ export default function MenuManagerScreen() {
   const [editingItem, setEditingItem] = useState<Partial<MenuItem> | null>(null);
   const [itemError, setItemError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [showBulkPriceModal, setShowBulkPriceModal] = useState(false);
+  const [lastBulkUndo, setLastBulkUndo] = useState<{ snapshot: BulkPriceUndoSnapshot[]; description: string } | null>(null);
+  const [isRestoringBulk, setIsRestoringBulk] = useState(false);
+
+  const handleRestoreLastBulkPrices = async () => {
+    if (!lastBulkUndo || isRestoringBulk) return;
+    setIsRestoringBulk(true);
+    try {
+      const restored = await restoreBulkPriceSnapshot(lastBulkUndo.snapshot, {
+        currencyLabel: getPosCurrencyLabel(),
+        currencyUnit: getPosCurrencyUnit(),
+      });
+      setLastBulkUndo(null);
+      setStatusNotice(`قیمت ${restored} محصول با موفقیت به مقادیر قبلی بازگردانده شد.`);
+      setTimeout(() => setStatusNotice(null), 6000);
+    } finally {
+      setIsRestoringBulk(false);
+    }
+  };
 
   useEffect(() => {
     cleanupOrphanedMenuItemsAndRecipes().catch(() => {});
@@ -380,6 +401,71 @@ export default function MenuManagerScreen() {
           )}
         </div>
 
+        {/* Bulk Price Adjustment Action Card (Desktop Sidebar & Mobile Categories View) */}
+        {can('menu_price_change') && (menuItems?.length || 0) > 0 && (
+          <div className="px-3.5 pt-3 pb-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowBulkPriceModal(true)}
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-2xl bg-gradient-to-l from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white shadow-sm flex items-center justify-between gap-2 transition-all cursor-pointer active:scale-[0.99]"
+            >
+              <div className="flex items-center gap-2 text-right min-w-0">
+                <span className="w-7 h-7 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                  <Percent size={15} />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold truncate">تغییر قیمت گروهی منو</div>
+                  <div className="text-[10px] text-white/85 truncate">افزایش یا کاهش درصدی و مبلغی</div>
+                </div>
+              </div>
+              <ChevronLeft size={16} className="shrink-0 text-white/80" />
+            </button>
+          </div>
+        )}
+
+        {lastBulkUndo && (
+          <div className="mx-3.5 mt-2 p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-[11px] font-bold md:hidden space-y-2">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-1.5">
+                <CheckCircle2 size={15} className="text-emerald-600 shrink-0 mt-0.5" />
+                <span>{lastBulkUndo.description}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastBulkUndo(null)}
+                className="p-1 text-emerald-700 hover:bg-emerald-100 rounded-lg cursor-pointer shrink-0"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={isRestoringBulk}
+              onClick={handleRestoreLastBulkPrices}
+              className="w-full min-h-[36px] px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
+            >
+              <RotateCcw size={13} />
+              <span>{isRestoringBulk ? 'در حال بازگردانی...' : 'بازگردانی به قیمت‌های قبلی'}</span>
+            </button>
+          </div>
+        )}
+
+        {statusNotice && (
+          <div className="mx-3.5 mt-2 p-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-bold flex items-center justify-between gap-2 md:hidden">
+            <div className="flex items-center gap-1.5">
+              <AlertCircle size={15} className="text-amber-600 shrink-0" />
+              <span>{statusNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStatusNotice(null)}
+              className="p-1 text-amber-600 hover:bg-amber-100 rounded-lg cursor-pointer shrink-0"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
         {/* Mobile helper banner */}
         <div className="p-2.5 px-4 bg-blue-50/80 border-b border-blue-100/60 md:hidden flex items-center justify-between text-xs text-[#007AFF]">
           <span className="font-medium">برای مشاهده و جابجایی محصولات، روی هر دسته ضربه بزنید</span>
@@ -540,24 +626,36 @@ export default function MenuManagerScreen() {
                     : `${activeItems.length} آیتم در این گروه (جهت چیدمان و اولویت از دکمه‌های فلش یا جابجایی استفاده کنید)`}
                 </p>
               </div>
-              {can('menu_edit') && selectedCategoryId !== -1 && (
-                <button 
-                  onClick={() => setEditingItem({ categoryId: selectedCategoryId, name: '', price: 0, isActive: true })}
-                  className="flex items-center gap-2 bg-[#007AFF] hover:bg-[#0062cc] active:scale-[0.98] text-white px-4 py-2.5 rounded-2xl text-xs font-semibold transition-all shadow-[0_2px_8px_rgba(0,122,255,0.25)] cursor-pointer"
-                >
-                  <Plus size={16} />
-                  <span>افزودن غذای جدید</span>
-                </button>
-              )}
-              {can('menu_edit') && selectedCategoryId === -1 && (
-                <button 
-                  onClick={handleDeleteAllOrphaned}
-                  className="flex items-center gap-2 bg-[#FF3B30] hover:bg-red-700 active:scale-[0.98] text-white px-4 py-2.5 rounded-2xl text-xs font-semibold transition-all shadow-sm cursor-pointer"
-                >
-                  <Trash2 size={16} />
-                  <span>حذف یکجای این {orphanedItems.length} کالای بدون دسته‌بندی</span>
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {can('menu_price_change') && (menuItems?.length || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowBulkPriceModal(true)}
+                    className="flex items-center gap-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 px-3.5 py-2.5 rounded-2xl text-xs font-bold transition-all cursor-pointer active:scale-[0.98]"
+                  >
+                    <Percent size={15} />
+                    <span>تغییر قیمت گروهی</span>
+                  </button>
+                )}
+                {can('menu_edit') && selectedCategoryId !== -1 && (
+                  <button 
+                    onClick={() => setEditingItem({ categoryId: selectedCategoryId, name: '', price: 0, isActive: true })}
+                    className="flex items-center gap-2 bg-[#007AFF] hover:bg-[#0062cc] active:scale-[0.98] text-white px-4 py-2.5 rounded-2xl text-xs font-semibold transition-all shadow-[0_2px_8px_rgba(0,122,255,0.25)] cursor-pointer"
+                  >
+                    <Plus size={16} />
+                    <span>افزودن غذای جدید</span>
+                  </button>
+                )}
+                {can('menu_edit') && selectedCategoryId === -1 && (
+                  <button 
+                    onClick={handleDeleteAllOrphaned}
+                    className="flex items-center gap-2 bg-[#FF3B30] hover:bg-red-700 active:scale-[0.98] text-white px-4 py-2.5 rounded-2xl text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                  >
+                    <Trash2 size={16} />
+                    <span>حذف یکجای این {orphanedItems.length} کالای بدون دسته‌بندی</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Mobile Top Navigation & Back Button */}
@@ -578,15 +676,27 @@ export default function MenuManagerScreen() {
                   {activeItems.length} محصول
                 </div>
               </div>
-              {can('menu_edit') && selectedCategoryId !== -1 ? (
-                <button 
-                  onClick={() => setEditingItem({ categoryId: selectedCategoryId, name: '', price: 0, isActive: true })}
-                  className="w-8 h-8 rounded-xl bg-[#007AFF] text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 shadow-sm"
-                  title="افزودن غذای جدید"
-                >
-                  <Plus size={18} />
-                </button>
-              ) : <div className="w-8" />}
+              <div className="flex items-center gap-1.5">
+                {can('menu_price_change') && (menuItems?.length || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowBulkPriceModal(true)}
+                    className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center transition-all cursor-pointer active:scale-95"
+                    title="تغییر قیمت گروهی"
+                  >
+                    <Percent size={15} />
+                  </button>
+                )}
+                {can('menu_edit') && selectedCategoryId !== -1 ? (
+                  <button 
+                    onClick={() => setEditingItem({ categoryId: selectedCategoryId, name: '', price: 0, isActive: true })}
+                    className="w-8 h-8 rounded-xl bg-[#007AFF] text-white flex items-center justify-center transition-all cursor-pointer active:scale-95 shadow-sm"
+                    title="افزودن غذای جدید"
+                  >
+                    <Plus size={18} />
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             {/* Mobile Category Switcher Carousel */}
@@ -631,6 +741,32 @@ export default function MenuManagerScreen() {
             
             {/* Grid of Items */}
             <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 md:p-6 scrollbar-none">
+              {lastBulkUndo && (
+                <div className="mb-4 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 size={17} className="text-emerald-600 shrink-0" />
+                    <span>{lastBulkUndo.description}</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 justify-end">
+                    <button
+                      type="button"
+                      disabled={isRestoringBulk}
+                      onClick={handleRestoreLastBulkPrices}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
+                    >
+                      <RotateCcw size={13} />
+                      <span>{isRestoringBulk ? 'در حال بازگردانی...' : 'بازگردانی به قیمت‌های قبلی'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLastBulkUndo(null)}
+                      className="p-1.5 text-emerald-700 hover:bg-emerald-100 rounded-lg cursor-pointer"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
               {statusNotice && (
                 <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1178,6 +1314,23 @@ export default function MenuManagerScreen() {
             </form>
           </div>
         </div>
+      )}
+      {/* Bulk Price Adjustment Modal */}
+      {showBulkPriceModal && can('menu_price_change') && (
+        <BulkPriceModal
+          categories={categories}
+          menuItems={menuItems || []}
+          defaultCategoryId={selectedCategoryId}
+          onClose={() => setShowBulkPriceModal(false)}
+          onApplied={(result) => {
+            setShowBulkPriceModal(false);
+            setLastBulkUndo({
+              snapshot: result.snapshot,
+              description: result.description,
+            });
+            setStatusNotice(null);
+          }}
+        />
       )}
     </div>
   );
