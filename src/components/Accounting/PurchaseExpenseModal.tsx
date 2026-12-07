@@ -6,6 +6,7 @@ import { assertFiscalYearOpenForDate } from '../../lib/fiscalYearService';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, Save, ShoppingBag, Receipt, AlertCircle, Calendar, Hash, User, DollarSign, Layers, Building2, Package, Wallet, FileText, FolderPlus, Edit2 } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
+import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -428,8 +429,10 @@ export default function PurchaseExpenseModal({
                     }}
                     className="px-2 py-1 rounded-lg border border-amber-200 bg-white/90 text-xs outline-none"
                   >
-                    <option value="">-- انتخاب از اقلام از پیش تعریف شده --</option>
-                    {rawMaterials.map(m => (
+                    <option value="">-- انتخاب از اقلام مجاز در این انبار --</option>
+                    {rawMaterials
+                      .filter(m => isMaterialVisibleInWarehouse(m, warehouseId))
+                      .map(m => (
                       <option key={m.id} value={m.id}>
                         {m.name} ({m.code} - {m.unit})
                       </option>

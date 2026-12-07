@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../lib/db';
 import { formatCurrency, getCurrencyLabel, toSafeMoney, toSafeQty } from '../../lib/utils';
 import { exportToExcel, printReportPDF } from '../../lib/reportExporter';
+import { getEffectiveMaterialWarehouseIds, isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { 
   Boxes, AlertTriangle, ArrowDownRight, ArrowUpRight, MinusCircle, 
   Search, Filter, Download, Printer, CheckCircle2, PackageX, Warehouse, RefreshCw
@@ -55,6 +56,7 @@ export default function WarehouseInventoryReport() {
 
       rawMaterials.forEach(mat => {
         if (!mat.id) return;
+        if (!isMaterialVisibleInWarehouse(mat, whId)) return;
         const stockRecord = warehouseStocks.find(s => s.warehouseId === whId && s.materialId === mat.id);
         const qty = stockRecord ? toSafeQty(stockRecord.quantity) : 0;
         const price = toSafeMoney(mat.weightedAveragePrice || mat.unitPrice || 0);
@@ -90,6 +92,9 @@ export default function WarehouseInventoryReport() {
           matStocks.forEach(s => { totalQty = toSafeQty(totalQty + toSafeQty(s.quantity)); });
         } else {
           totalQty = 0;
+        }
+        if (warehouses.length > 0 && getEffectiveMaterialWarehouseIds(mat, warehouses).length === 0 && totalQty === 0) {
+          return;
         }
 
         const price = toSafeMoney(mat.weightedAveragePrice || mat.unitPrice || 0);

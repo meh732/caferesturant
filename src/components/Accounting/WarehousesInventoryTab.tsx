@@ -3,12 +3,20 @@ import { db, Warehouse, RawMaterial, WarehouseStock, adjustWarehouseStock } from
 import { useLiveQuery } from 'dexie-react-hooks';
 import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel } from '../../lib/utils';
 import { useAuth } from '../../context/AuthContext';
+import { triggerServerDbSync } from '../../lib/serverSync';
+import {
+  formatMaterialWarehouseScopeLabel,
+  getEffectiveMaterialWarehouseIds,
+  isMaterialVisibleInWarehouse,
+  isMaterialWarehouseRestricted,
+} from '../../lib/warehouseVisibility';
 import { 
   Building2, Package, ArrowLeftRight, ClipboardCheck, Plus, Minus, Search, Filter, 
   AlertTriangle, CheckCircle2, TrendingDown, Layers, DollarSign, Edit2, Trash2, 
-  Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight
+  Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight, SlidersHorizontal, X
 } from 'lucide-react';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
+import MaterialWarehouseAssignmentModal from './MaterialWarehouseAssignmentModal';
 
 interface WarehousesInventoryTabProps {
   onOpenNewWarehouse: () => void;
@@ -45,6 +53,9 @@ export default function WarehousesInventoryTab({
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [onlyLowStock, setOnlyLowStock] = useState(false);
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [isAssignmentModalOpen, setIsAssignmentModalOpen] = useState(false);
+  const [assignmentInitialWhId, setAssignmentInitialWhId] = useState<number | null>(null);
+  const [assignmentNotice, setAssignmentNotice] = useState<string | null>(null);
 
   // Queries
   const warehouses = useLiveQuery(() => db.warehouses.toArray()) || [];
@@ -101,18 +112,26 @@ export default function WarehousesInventoryTab({
     return map;
   }, [warehouses, warehouseStocks, rawMaterials]);
 
-  // Low stock items count
+  // Low stock items count (only counts items assigned to >= 1 warehouse)
   const lowStockCount = useMemo(() => {
     let count = 0;
     rawMaterials.forEach(m => {
       if (!m.id) return;
-      const totalQty = totalStockPerMaterial.get(m.id) || 0;
-      if (totalQty <= (m.minStockAlert || 10)) {
+      if (warehouses.length > 0 && getEffectiveMaterialWarehouseIds(m, warehouses).length === 0) {
+        return;
+      }
+      const relevantQty = selectedWhFilter === 'all'
+        ? (totalStockPerMaterial.get(m.id) || 0)
+        : (isMaterialVisibleInWarehouse(m, selectedWhFilter) ? (stockMap.get(`${selectedWhFilter}_${m.id}`) || 0) : Infinity);
+      if (selectedWhFilter !== 'all' && !isMaterialVisibleInWarehouse(m, selectedWhFilter)) {
+        return;
+      }
+      if (relevantQty <= (m.minStockAlert || 10)) {
         count++;
       }
     });
     return count;
-  }, [rawMaterials, totalStockPerMaterial]);
+  }, [rawMaterials, totalStockPerMaterial, stockMap, selectedWhFilter, warehouses]);
 
   // Unique categories (combining configured categories and existing material categories)
   const categoriesList = useMemo(() => {
@@ -122,17 +141,28 @@ export default function WarehousesInventoryTab({
     return Array.from(set);
   }, [rawMaterials, dbCategories]);
 
-  // Filtered materials for Live Matrix table
+  // Filtered materials for Live Matrix table (strictly respects allowedWarehouseIds per warehouse)
   const displayedMaterials = useMemo(() => {
     return rawMaterials.filter(m => {
       if (!m.id) return false;
       const totalQty = totalStockPerMaterial.get(m.id) || 0;
+
+      // Warehouse visibility filtering:
+      // If a specific warehouse is selected, items NOT assigned to that warehouse do NOT appear at all.
+      if (selectedWhFilter !== 'all') {
+        if (!isMaterialVisibleInWarehouse(m, selectedWhFilter)) {
+          return false;
+        }
+      } else if (warehouses.length > 0 && getEffectiveMaterialWarehouseIds(m, warehouses).length === 0 && totalQty === 0) {
+        return false;
+      }
+
       const specificQty = selectedWhFilter === 'all'
         ? totalQty
         : (stockMap.get(`${selectedWhFilter}_${m.id}`) || 0);
 
       // Low stock filter
-      if (onlyLowStock && totalQty > (m.minStockAlert || 10)) {
+      if (onlyLowStock && specificQty > (m.minStockAlert || 10)) {
         return false;
       }
 
@@ -152,7 +182,7 @@ export default function WarehousesInventoryTab({
 
       return true;
     });
-  }, [rawMaterials, totalStockPerMaterial, stockMap, selectedWhFilter, onlyLowStock, categoryFilter, searchQuery]);
+  }, [rawMaterials, totalStockPerMaterial, stockMap, selectedWhFilter, onlyLowStock, categoryFilter, searchQuery, warehouses]);
 
   const handleDeleteWarehouse = async (id?: number) => {
     if (!id) return;
@@ -160,9 +190,24 @@ export default function WarehousesInventoryTab({
     if (window.confirm(`آیا از حذف انبار "${wh?.name}" و موجودی‌های ثبت‌شده در آن اطمینان دارید؟`)) {
       await db.warehouseStocks.where('warehouseId').equals(id).delete();
       await db.warehouses.delete(id);
+
+      // Clean deleted warehouse ID from any material's allowedWarehouseIds
+      const affectedMats = rawMaterials.filter(
+        m => m.id && Array.isArray(m.allowedWarehouseIds) && m.allowedWarehouseIds.includes(id)
+      );
+      if (affectedMats.length > 0) {
+        await db.rawMaterials.bulkPut(
+          affectedMats.map(m => ({
+            ...m,
+            allowedWarehouseIds: m.allowedWarehouseIds!.filter(wId => wId !== id),
+          }))
+        );
+      }
+
       if (selectedWhFilter === id) {
         setSelectedWhFilter('all');
       }
+      triggerServerDbSync(50);
     }
   };
 
@@ -172,6 +217,7 @@ export default function WarehousesInventoryTab({
     if (window.confirm(`آیا از حذف ماده اولیه "${mat?.name}" و موجودی‌های آن اطمینان دارید؟`)) {
       await db.warehouseStocks.where('materialId').equals(id).delete();
       await db.rawMaterials.delete(id);
+      triggerServerDbSync(50);
     }
   };
 
@@ -180,7 +226,10 @@ export default function WarehousesInventoryTab({
     const targetWh =
       selectedWhFilter !== 'all'
         ? warehouses.find(w => w.id === selectedWhFilter)
-        : warehouses.find(w => w.isPurchaseDefault) || warehouses.find(w => w.isProductionDefault) || warehouses[0];
+        : warehouses.find(w => w.isPurchaseDefault && isMaterialVisibleInWarehouse(mat, w.id)) ||
+          warehouses.find(w => w.isProductionDefault && isMaterialVisibleInWarehouse(mat, w.id)) ||
+          warehouses.find(w => isMaterialVisibleInWarehouse(mat, w.id)) ||
+          warehouses[0];
     if (!targetWh?.id) return;
     const cur = stockMap.get(`${targetWh.id}_${mat.id}`) || 0;
     const next = Math.max(0, Math.round((cur + delta) * 1000) / 1000);
@@ -263,7 +312,7 @@ export default function WarehousesInventoryTab({
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row justify-between items-stretch md:items-center gap-4">
         
         {/* Inner View Switcher */}
-        <div className="flex p-1 bg-slate-100 rounded-xl gap-1 shrink-0">
+        <div className="flex flex-wrap p-1 bg-slate-100 rounded-xl gap-1 shrink-0">
           <button
             onClick={() => setInnerView('live_matrix')}
             className={`py-2 px-3.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
@@ -333,6 +382,17 @@ export default function WarehousesInventoryTab({
                 <span>تعریف ماده اولیه</span>
               </button>
               <button
+                type="button"
+                onClick={() => {
+                  setAssignmentInitialWhId(selectedWhFilter === 'all' ? null : selectedWhFilter);
+                  setIsAssignmentModalOpen(true);
+                }}
+                className="py-2 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+              >
+                <SlidersHorizontal size={15} />
+                <span>تخصیص انبار کالاها</span>
+              </button>
+              <button
                 onClick={() => setIsCategoryModalOpen(true)}
                 className="py-2 px-3.5 rounded-xl bg-slate-100 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300 border border-slate-200 text-slate-700 font-bold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer"
               >
@@ -353,6 +413,22 @@ export default function WarehousesInventoryTab({
           )}
         </div>
       </div>
+
+      {assignmentNotice && (
+        <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
+            <span>{assignmentNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAssignmentNotice(null)}
+            className="p-1 text-emerald-700 hover:bg-emerald-100 rounded-lg cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* ----------------- VIEW 1: LIVE INVENTORY MATRIX ----------------- */}
       {innerView === 'live_matrix' && (
@@ -447,7 +523,20 @@ export default function WarehousesInventoryTab({
                   {displayedMaterials.length === 0 ? (
                     <tr>
                       <td colSpan={11} className="py-12 text-center text-slate-400">
-                        هیچ کالایی با فیلترهای انتخابی یافت نشد.
+                        <p>هیچ کالایی با فیلترهای انتخابی در این بخش یافت نشد.</p>
+                        {selectedWhFilter !== 'all' && canEditMat && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAssignmentInitialWhId(selectedWhFilter);
+                              setIsAssignmentModalOpen(true);
+                            }}
+                            className="mt-3 px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                          >
+                            <SlidersHorizontal size={14} />
+                            <span>تنظیم کالاهای مجاز برای این انبار</span>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ) : (
@@ -465,10 +554,11 @@ export default function WarehousesInventoryTab({
 
                       // Displayed quantity & valuation for selected warehouse filter
                       const activeQty = selectedWhFilter === 'all' ? totalQty : specificQty;
-                      const isLow = totalQty <= minAlert && totalQty > 0;
+                      const isLow = activeQty <= minAlert && activeQty > 0;
                       const isZeroOrNegative = activeQty <= 0;
                       const unitCost = mat.weightedAveragePrice || mat.unitPrice || 0;
                       const totalVal = Math.round(Math.max(0, activeQty) * unitCost);
+                      const isRestricted = isMaterialWarehouseRestricted(mat);
 
                       return (
                         <tr key={mat.id} className="hover:bg-slate-50/70 transition-colors">
@@ -476,7 +566,12 @@ export default function WarehousesInventoryTab({
                             {mat.code}
                           </td>
                           <td className="py-3 px-4 font-bold text-slate-800">
-                            {mat.name}
+                            <div>{mat.name}</div>
+                            {selectedWhFilter === 'all' && isRestricted && (
+                              <span className="inline-block mt-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                                انبار: {formatMaterialWarehouseScopeLabel(mat, warehouses)}
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-slate-500">
                             {mat.category}
@@ -691,12 +786,24 @@ export default function WarehousesInventoryTab({
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-[11px] text-slate-500">
-                        {itemsCountInWh} قلم کالا موجود
+                        {itemsCountInWh} قلم موجود • {rawMaterials.filter(m => isMaterialVisibleInWarehouse(m, wh.id)).length} کالای مجاز
                       </span>
 
                       <div className="flex items-center gap-1">
+                        {canEditMat && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAssignmentInitialWhId(wh.id!);
+                              setIsAssignmentModalOpen(true);
+                            }}
+                            className="py-1 px-2.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-colors cursor-pointer"
+                          >
+                            کالاهای مجاز
+                          </button>
+                        )}
                         <button
                           onClick={() => {
                             setSelectedWhFilter(wh.id!);
@@ -742,7 +849,20 @@ export default function WarehousesInventoryTab({
               <Package size={20} className="text-amber-600" />
               <span>کاتالوگ مواد اولیه و اقلام مصرفی</span>
             </h3>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {canEditMat && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssignmentInitialWhId(null);
+                    setIsAssignmentModalOpen(true);
+                  }}
+                  className="py-2 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <SlidersHorizontal size={15} />
+                  <span>تخصیص سریع به انبارها</span>
+                </button>
+              )}
               <button
                 onClick={() => setIsCategoryModalOpen(true)}
                 className="py-2 px-3.5 rounded-xl bg-slate-100 hover:bg-amber-50 hover:text-amber-700 border border-slate-200 text-slate-700 font-bold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer"
@@ -768,6 +888,7 @@ export default function WarehousesInventoryTab({
                     <th className="py-3.5 px-4 w-12 text-center">کد</th>
                     <th className="py-3.5 px-4">عنوان کالا</th>
                     <th className="py-3.5 px-4">دسته‌بندی</th>
+                    <th className="py-3.5 px-4">انبارهای مجاز</th>
                     <th className="py-3.5 px-4 text-center">واحد سنجش</th>
                     <th className="py-3.5 px-4 text-left">آخرین نرخ خرید ({getCurrencyLabel()})</th>
                     <th className="py-3.5 px-4 text-left">میانگین موزون نرخ ({getCurrencyLabel()})</th>
@@ -779,6 +900,8 @@ export default function WarehousesInventoryTab({
                 <tbody className="divide-y divide-slate-100">
                   {rawMaterials.map(m => {
                     const totalQty = totalStockPerMaterial.get(m.id!) || 0;
+                    const scopeLabel = formatMaterialWarehouseScopeLabel(m, warehouses);
+                    const isRestricted = isMaterialWarehouseRestricted(m);
                     return (
                       <tr key={m.id} className="hover:bg-slate-50/70 transition-colors">
                         <td className="py-3 px-4 text-center font-mono font-bold text-slate-500">
@@ -789,6 +912,17 @@ export default function WarehousesInventoryTab({
                         </td>
                         <td className="py-3 px-4 text-slate-600">
                           {m.category}
+                        </td>
+                        <td className="py-3 px-4">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                              isRestricted
+                                ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {scopeLabel}
+                          </span>
                         </td>
                         <td className="py-3 px-4 text-center text-slate-600 font-medium">
                           {m.unit}
@@ -810,7 +944,7 @@ export default function WarehousesInventoryTab({
                             {canEditMat && (
                               <button
                                 onClick={() => onEditMaterial(m)}
-                                title="ویرایش کالا و موجودی انبارها"
+                                title="ویرایش کالا، انبارهای مجاز و موجودی"
                                 className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
                               >
                                 <Edit2 size={15} />
@@ -841,6 +975,21 @@ export default function WarehousesInventoryTab({
       <RawMaterialCategoryModal
         isOpen={isCategoryModalOpen}
         onClose={() => setIsCategoryModalOpen(false)}
+      />
+
+      {/* Fast Material-Warehouse Visibility Assignment Modal */}
+      <MaterialWarehouseAssignmentModal
+        isOpen={isAssignmentModalOpen}
+        onClose={() => setIsAssignmentModalOpen(false)}
+        warehouses={warehouses}
+        rawMaterials={rawMaterials}
+        initialWarehouseId={assignmentInitialWhId}
+        onSaved={(changedCount) => {
+          if (changedCount > 0) {
+            setAssignmentNotice(`تنظیمات انبار برای ${changedCount} کالا با موفقیت ذخیره شد.`);
+            setTimeout(() => setAssignmentNotice(null), 5500);
+          }
+        }}
       />
     </div>
   );

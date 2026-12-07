@@ -3,6 +3,7 @@ import { db, Warehouse, RawMaterial, adjustWarehouseStock } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, ClipboardCheck, Save, AlertCircle, TrendingDown, TrendingUp } from 'lucide-react';
 import { formatQuantityWithSubUnit } from '../../lib/utils';
+import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 
 interface WarehouseStockAdjustModalProps {
   isOpen: boolean;
@@ -40,6 +41,18 @@ export default function WarehouseStockAdjustModal({
       setError(null);
     }
   }, [isOpen, defaultWarehouseId, defaultMaterialId, warehouses.length, rawMaterials.length]);
+
+  const visibleMaterials = useMemo(() => {
+    return rawMaterials.filter(
+      (m) => isMaterialVisibleInWarehouse(m, warehouseId) || (defaultMaterialId && m.id === defaultMaterialId)
+    );
+  }, [rawMaterials, warehouseId, defaultMaterialId]);
+
+  useEffect(() => {
+    if (!isOpen || !warehouseId) return;
+    if (materialId && visibleMaterials.some((m) => m.id === materialId)) return;
+    setMaterialId(visibleMaterials[0]?.id);
+  }, [isOpen, warehouseId, visibleMaterials, materialId]);
 
   const currentSystemQty = useMemo(() => {
     if (!warehouseId || !materialId) return 0;
@@ -140,11 +153,14 @@ export default function WarehouseStockAdjustModal({
               className="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs sm:text-sm font-bold outline-none"
               required
             >
-              {rawMaterials.map(m => (
+              {visibleMaterials.map(m => (
                 <option key={m.id} value={m.id}>
                   {m.name} ({m.code})
                 </option>
               ))}
+              {visibleMaterials.length === 0 && (
+                <option value="" disabled>هیچ کالایی برای این انبار تعریف نشده است</option>
+              )}
             </select>
           </div>
 

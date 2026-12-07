@@ -1,8 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { db, RawMaterial, Warehouse, adjustWarehouseStock, DEFAULT_RAW_MATERIAL_CATEGORIES, ensureDefaultRawMaterialCategories } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { X, Package, Save, AlertCircle, DollarSign, FolderPlus, Edit2, Plus, Minus, Trash2, Building2 } from 'lucide-react';
+import { X, Package, Save, AlertCircle, DollarSign, FolderPlus, Edit2, Plus, Minus, Trash2, Building2, Check, EyeOff } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
+import { normalizeAllowedWarehouseIds } from '../../lib/warehouseVisibility';
+import { triggerServerDbSync } from '../../lib/serverSync';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
 
 interface RawMaterialModalProps {
@@ -20,7 +22,7 @@ export default function RawMaterialModal({
   initialMaterial,
   canDelete = true,
 }: RawMaterialModalProps) {
-  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive).toArray()) || [];
+  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray()) || [];
   const allStocks = useLiveQuery(() => db.warehouseStocks.toArray(), []) || [];
   const dbCategories = useLiveQuery(
     () => db.rawMaterialCategories.toArray().then(cats => 
@@ -44,6 +46,9 @@ export default function RawMaterialModal({
 
   // Per-warehouse stock map: warehouseId -> quantity
   const [warehouseQuantities, setWarehouseQuantities] = useState<Record<number, number>>({});
+  // Warehouse visibility scope: 'all' (undefined) or 'selected' (specific warehouse IDs, unlimited multi-select)
+  const [warehouseScopeMode, setWarehouseScopeMode] = useState<'all' | 'selected'>('all');
+  const [selectedWarehouseIds, setSelectedWarehouseIds] = useState<number[]>([]);
 
   // Auto-seed default raw material categories if empty
   useEffect(() => {
@@ -73,6 +78,14 @@ export default function RawMaterialModal({
         }
       });
       setWarehouseQuantities(map);
+
+      if (Array.isArray(initialMaterial.allowedWarehouseIds)) {
+        setWarehouseScopeMode('selected');
+        setSelectedWarehouseIds(initialMaterial.allowedWarehouseIds.map(Number));
+      } else {
+        setWarehouseScopeMode('all');
+        setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean));
+      }
     } else {
       db.rawMaterials.count().then(cnt => {
         setCode(`RM-${101 + cnt}`);
@@ -88,6 +101,8 @@ export default function RawMaterialModal({
         if (w.id) map[w.id] = 0;
       });
       setWarehouseQuantities(map);
+      setWarehouseScopeMode('all');
+      setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean));
     }
     setError(null);
   }, [initialMaterial, isOpen, warehouses.length, allStocks.length]);
@@ -105,6 +120,12 @@ export default function RawMaterialModal({
   const handleSetWarehouseQty = (whId: number, val: string) => {
     const parsed = val === '' ? 0 : Math.max(0, parseFloat(val) || 0);
     setWarehouseQuantities(prev => ({ ...prev, [whId]: parsed }));
+  };
+
+  const toggleAllowedWarehouse = (whId: number) => {
+    setSelectedWarehouseIds(prev =>
+      prev.includes(whId) ? prev.filter(id => id !== whId) : [...prev, whId]
+    );
   };
 
   const handleDeleteMaterial = async () => {
@@ -136,23 +157,47 @@ export default function RawMaterialModal({
       return;
     }
 
+    if (warehouses.length > 0 && warehouseScopeMode === 'selected' && selectedWarehouseIds.length === 0) {
+      setError('در حالت «فقط انبارهای انتخاب‌شده»، حداقل یک انبار را انتخاب کنید یا گزینه «همه انبارها» را برگزینید.');
+      return;
+    }
+
+    const normalizedAllowedWarehouseIds = normalizeAllowedWarehouseIds(
+      warehouseScopeMode,
+      selectedWarehouseIds,
+      warehouses
+    );
+
     try {
       if (initialMaterial?.id) {
-        await db.rawMaterials.update(initialMaterial.id, {
-          name: name.trim(),
-          code: code.trim().toUpperCase(),
-          category,
-          unit,
-          unitPrice: Number(unitPrice),
-          weightedAveragePrice: Number(unitPrice),
-          minStockAlert: Number(minStockAlert),
-          notes: notes.trim(),
-        });
+        const existingMat = await db.rawMaterials.get(initialMaterial.id);
+        if (existingMat) {
+          const updatedRecord: RawMaterial = {
+            ...existingMat,
+            name: name.trim(),
+            code: code.trim().toUpperCase(),
+            category,
+            unit,
+            unitPrice: Number(unitPrice),
+            weightedAveragePrice: Number(unitPrice),
+            minStockAlert: Number(minStockAlert),
+            notes: notes.trim(),
+          };
+          if (normalizedAllowedWarehouseIds === undefined) {
+            delete updatedRecord.allowedWarehouseIds;
+          } else {
+            updatedRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
+          }
+          await db.rawMaterials.put(updatedRecord);
+        }
 
         // Sync any modified warehouse stock quantities
         for (const wh of warehouses) {
           if (!wh.id) continue;
-          const newQty = Number(warehouseQuantities[wh.id]) || 0;
+          const isAllowed =
+            normalizedAllowedWarehouseIds === undefined ||
+            normalizedAllowedWarehouseIds.includes(wh.id);
+          const newQty = isAllowed ? (Number(warehouseQuantities[wh.id]) || 0) : (Number(warehouseQuantities[wh.id]) || 0);
           const existingSt = allStocks.find(s => s.warehouseId === wh.id && s.materialId === initialMaterial.id);
           const oldQty = existingSt ? Number(existingSt.quantity) || 0 : 0;
           if (Math.abs(newQty - oldQty) > 0.0001) {
@@ -166,7 +211,7 @@ export default function RawMaterialModal({
           }
         }
       } else {
-        const newId = await db.rawMaterials.add({
+        const newRecord: Omit<RawMaterial, 'id'> = {
           name: name.trim(),
           code: code.trim().toUpperCase(),
           category,
@@ -176,11 +221,21 @@ export default function RawMaterialModal({
           minStockAlert: Number(minStockAlert),
           notes: notes.trim(),
           createdAt: new Date(),
-        });
+        };
+        if (normalizedAllowedWarehouseIds !== undefined) {
+          newRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
+        }
+        const newId = await db.rawMaterials.add(newRecord as RawMaterial);
 
-        // Save initial stocks for any warehouse with quantity > 0
+        // Save initial stocks for allowed warehouses with quantity > 0
         for (const wh of warehouses) {
           if (!wh.id) continue;
+          if (
+            normalizedAllowedWarehouseIds !== undefined &&
+            !normalizedAllowedWarehouseIds.includes(wh.id)
+          ) {
+            continue;
+          }
           const initQty = Number(warehouseQuantities[wh.id]) || 0;
           if (initQty > 0) {
             await db.warehouseStocks.add({
@@ -212,6 +267,7 @@ export default function RawMaterialModal({
         }
       }
 
+      triggerServerDbSync(50);
       onClose();
     } catch (err) {
       console.error(err);
@@ -374,6 +430,117 @@ export default function RawMaterialModal({
             </div>
           </div>
 
+          {/* Warehouse Visibility Assignment (All vs Unlimited Multi-Select) */}
+          {warehouses.length > 0 && (
+            <div className="p-3.5 bg-indigo-50/70 rounded-2xl border border-indigo-200/80 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                    <Building2 size={15} className="text-indigo-700" />
+                    <span>نمایش و تعریف این کالا در کدام انبارها باشد؟</span>
+                  </span>
+                  <p className="text-[11px] text-indigo-700/80 mt-0.5">
+                    نام کالا در انبارهایی که انتخاب نشوند اصلاً نمایش داده نمی‌شود.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWarehouseScopeMode('all');
+                    setError(null);
+                  }}
+                  className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                    warehouseScopeMode === 'all'
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-indigo-50'
+                  }`}
+                >
+                  همه انبارها (بدون محدودیت)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWarehouseScopeMode('selected');
+                    if (selectedWarehouseIds.length === 0) {
+                      setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean));
+                    }
+                    setError(null);
+                  }}
+                  className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                    warehouseScopeMode === 'selected'
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-indigo-50'
+                  }`}
+                >
+                  فقط انبارهای انتخاب‌شده ({selectedWarehouseIds.length})
+                </button>
+              </div>
+
+              {warehouseScopeMode === 'selected' && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-indigo-900">
+                      انبارهای مجاز را انتخاب کنید (محدودیتی در تعداد انتخاب نیست):
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean))}
+                        className="text-indigo-700 hover:underline font-bold cursor-pointer"
+                      >
+                        انتخاب همه
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedWarehouseIds([])}
+                        className="text-rose-600 hover:underline font-bold cursor-pointer"
+                      >
+                        پاک کردن
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
+                    {warehouses.map(w => {
+                      const whId = w.id!;
+                      const isChecked = selectedWarehouseIds.includes(whId);
+                      return (
+                        <button
+                          key={whId}
+                          type="button"
+                          onClick={() => toggleAllowedWarehouse(whId)}
+                          className={`min-h-[40px] px-3 py-2 rounded-xl border text-right flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                            isChecked
+                              ? 'bg-white border-indigo-400 ring-1 ring-indigo-300 text-indigo-950'
+                              : 'bg-slate-100/80 border-slate-200 text-slate-400 hover:text-slate-600'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold truncate">{w.name}</div>
+                            <div className="text-[10px] font-mono opacity-75">{w.code}</div>
+                          </div>
+                          <span
+                            className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 border ${
+                              isChecked
+                                ? 'bg-indigo-600 border-indigo-600 text-white'
+                                : 'bg-white border-slate-300 text-transparent'
+                            }`}
+                          >
+                            <Check size={13} />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Warehouse Stock Management (Add / Subtract / Edit for both new and existing materials) */}
           {warehouses.length > 0 && (
             <div className="p-3.5 bg-amber-50/60 rounded-2xl border border-amber-200/70 space-y-2.5">
@@ -392,16 +559,40 @@ export default function RawMaterialModal({
               </div>
 
               <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                {warehouses.map(w => {
+                {warehouses
+                  .filter(w => {
+                    const whId = w.id!;
+                    const currentVal = warehouseQuantities[whId] ?? 0;
+                    return (
+                      warehouseScopeMode === 'all' ||
+                      selectedWarehouseIds.includes(whId) ||
+                      currentVal > 0
+                    );
+                  })
+                  .map(w => {
                   const whId = w.id!;
                   const currentVal = warehouseQuantities[whId] ?? 0;
+                  const isExcludedWithBalance =
+                    warehouseScopeMode === 'selected' && !selectedWarehouseIds.includes(whId);
                   return (
                     <div
                       key={whId}
-                      className="flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-xl border border-amber-200/80 shadow-2xs"
+                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border shadow-2xs ${
+                        isExcludedWithBalance
+                          ? 'bg-rose-50/60 border-rose-200'
+                          : 'bg-white border-amber-200/80'
+                      }`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-bold text-slate-800 truncate">{w.name}</div>
+                        <div className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5">
+                          <span>{w.name}</span>
+                          {isExcludedWithBalance && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-bold inline-flex items-center gap-0.5 shrink-0">
+                              <EyeOff size={10} />
+                              خارج از انبارهای مجاز
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[10px] text-slate-400 font-mono">{w.code}</div>
                       </div>
 
@@ -434,6 +625,11 @@ export default function RawMaterialModal({
                     </div>
                   );
                 })}
+                {warehouseScopeMode === 'selected' && selectedWarehouseIds.length === 0 && (
+                  <p className="text-[11px] text-amber-800 text-center py-2">
+                    ابتدا انبارهای مجاز را در بخش بالا انتخاب کنید.
+                  </p>
+                )}
               </div>
             </div>
           )}

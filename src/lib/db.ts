@@ -247,6 +247,12 @@ export interface RawMaterial {
   unitPrice: number; // آخرین قیمت خرید هر واحد (تومان)
   weightedAveragePrice: number; // میانگین موزون نرخ خرید برای بهای تمام شده دقیق
   minStockAlert: number; // حداقل موجودی جهت هشدار کسر موجودی
+  /**
+   * لیست شناسه انبارهایی که این کالا در آن‌ها فعال و قابل نمایش است.
+   * اگر undefined باشد یعنی کالا در تمام انبارها نمایش داده می‌شود (سازگار با داده‌های قبلی).
+   * اگر آرایه مشخص شده باشد، کالا فقط در همان انبارها نمایش داده می‌شود.
+   */
+  allowedWarehouseIds?: number[];
   notes?: string;
   createdAt: Date;
 }

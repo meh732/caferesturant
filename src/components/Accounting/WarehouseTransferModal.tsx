@@ -3,6 +3,7 @@ import { db, Warehouse, RawMaterial, WarehouseStock, TransferItem, WarehouseTran
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, ArrowLeftRight, Plus, Trash2, Save, AlertCircle, Calendar, Hash, User, CheckCircle2 } from 'lucide-react';
 import { formatCurrency } from '../../lib/utils';
+import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -108,16 +109,21 @@ export default function WarehouseTransferModal({
     return map;
   }, [rawMaterials]);
 
+  const visibleSourceMaterials = useMemo(() => {
+    return rawMaterials.filter((m) => isMaterialVisibleInWarehouse(m, sourceWarehouseId));
+  }, [rawMaterials, sourceWarehouseId]);
+
   if (!isOpen) return null;
 
   const handleAddItemRow = () => {
-    // Pick first material that is not already in items
+    // Pick first material visible in source warehouse that is not already in items
     const usedIds = new Set(items.map(i => i.materialId));
-    const available = rawMaterials.find(m => m.id && !usedIds.has(m.id));
+    const pool = visibleSourceMaterials.length > 0 ? visibleSourceMaterials : rawMaterials;
+    const available = pool.find(m => m.id && !usedIds.has(m.id));
     if (available && available.id) {
       setItems([...items, { materialId: available.id, quantity: 1 }]);
-    } else if (rawMaterials.length > 0 && rawMaterials[0].id) {
-      setItems([...items, { materialId: rawMaterials[0].id, quantity: 1 }]);
+    } else if (pool.length > 0 && pool[0].id) {
+      setItems([...items, { materialId: pool[0].id, quantity: 1 }]);
     }
   };
 
@@ -392,7 +398,9 @@ export default function WarehouseTransferModal({
                             onChange={e => handleUpdateItem(idx, { materialId: Number(e.target.value) })}
                             className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white font-medium text-xs outline-none"
                           >
-                            {rawMaterials.map(m => (
+                            {rawMaterials
+                              .filter(m => isMaterialVisibleInWarehouse(m, sourceWarehouseId) || m.id === item.materialId)
+                              .map(m => (
                               <option key={m.id} value={m.id}>
                                 {m.name} ({m.code})
                               </option>
