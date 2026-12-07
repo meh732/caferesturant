@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db, Warehouse, RawMaterial, adjustWarehouseStock } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, ClipboardCheck, Save, AlertCircle, TrendingDown, TrendingUp } from 'lucide-react';
-import { formatQuantityWithSubUnit } from '../../lib/utils';
+import { formatQuantityWithSubUnit, toSafeQty } from '../../lib/utils';
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { acquireServerSyncHold } from '../../lib/serverSync';
 
@@ -19,9 +19,12 @@ export default function WarehouseStockAdjustModal({
   defaultWarehouseId,
   defaultMaterialId,
 }: WarehouseStockAdjustModalProps) {
-  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive).toArray()) || [];
-  const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
+  const warehousesRaw = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray());
+  const rawMaterialsRaw = useLiveQuery(() => db.rawMaterials.toArray());
   const warehouseStocks = useLiveQuery(() => db.warehouseStocks.toArray()) || [];
+  const warehouses = warehousesRaw || [];
+  const rawMaterials = rawMaterialsRaw || [];
+  const isDataLoaded = warehousesRaw !== undefined && rawMaterialsRaw !== undefined;
 
   const [warehouseId, setWarehouseId] = useState<number | undefined>(defaultWarehouseId);
   const [materialId, setMaterialId] = useState<number | undefined>(defaultMaterialId);
@@ -40,7 +43,7 @@ export default function WarehouseStockAdjustModal({
       wasOpenRef.current = false;
       return;
     }
-    if (wasOpenRef.current) return;
+    if (!isDataLoaded || wasOpenRef.current) return;
     wasOpenRef.current = true;
 
     if (defaultWarehouseId) setWarehouseId(defaultWarehouseId);
@@ -52,7 +55,7 @@ export default function WarehouseStockAdjustModal({
     setActualQuantity(undefined);
     setReason('انبارگردانی و تطبیق موجودی فیزیکی');
     setError(null);
-  }, [isOpen, defaultWarehouseId, defaultMaterialId, warehouses.length, rawMaterials.length]);
+  }, [isOpen, isDataLoaded, defaultWarehouseId, defaultMaterialId, warehouses, rawMaterials]);
 
   const visibleMaterials = useMemo(() => {
     return rawMaterials.filter(
@@ -68,15 +71,17 @@ export default function WarehouseStockAdjustModal({
 
   const currentSystemQty = useMemo(() => {
     if (!warehouseId || !materialId) return 0;
-    const stock = warehouseStocks.find(s => s.warehouseId === warehouseId && s.materialId === materialId);
-    return stock ? stock.quantity : 0;
+    const sumQty = warehouseStocks
+      .filter(s => s.warehouseId === warehouseId && s.materialId === materialId)
+      .reduce((sum, s) => sum + (Number(s.quantity) || 0), 0);
+    return toSafeQty(sumQty);
   }, [warehouseStocks, warehouseId, materialId]);
 
   const selectedMaterial = useMemo(() => {
     return rawMaterials.find(m => m.id === materialId);
   }, [rawMaterials, materialId]);
 
-  const diff = actualQuantity !== undefined ? actualQuantity - currentSystemQty : 0;
+  const diff = actualQuantity !== undefined ? toSafeQty(actualQuantity - currentSystemQty) : 0;
 
   if (!isOpen) return null;
 

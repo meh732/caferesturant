@@ -1632,7 +1632,7 @@ export default function AccountingScreen() {
 
         {/* ----------------- SUB-TAB: STOCK KARDEX LEDGER ----------------- */}
         {activeSubTab === 'stock_kardex' && (
-          <StockKardexTab initialMaterialId={kardexMaterialId} />
+          <StockKardexTab key={kardexMaterialId ?? 'all'} initialMaterialId={kardexMaterialId} />
         )}
 
         {/* ----------------- SUB-TAB: PURCHASES & EXPENSES ----------------- */}

@@ -1,5 +1,5 @@
 import { db, resetDatabaseToRawCleanStateLocally, isImportingServerData, setImportingServerData } from './db';
-import { sanitizeDbRecord, compactObjectInPlace } from './utils';
+import { sanitizeDbRecord, compactObjectInPlace, toSafeQty } from './utils';
 import { attachAuditHooks } from './activityLogger';
 export { isImportingServerData, setImportingServerData };
 
@@ -1131,6 +1131,28 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
                   byCode.set(codeStr, { ...existing, ...item, id: resolvedId });
                 }
                 revivedRecords = Array.from(byCode.values());
+              }
+
+              // Deduplicate warehouseStocks by (warehouseId, materialId) so stale/duplicate IDs never sum phantom grams
+              if (tableName === 'warehouseStocks') {
+                const byPair = new Map<string, any>();
+                for (const item of revivedRecords) {
+                  if (!item) continue;
+                  const key = (item.warehouseId !== undefined && item.materialId !== undefined)
+                    ? `${Number(item.warehouseId)}::${Number(item.materialId)}`
+                    : (item.id !== undefined ? `id:${item.id}` : JSON.stringify(item));
+                  const prev = byPair.get(key);
+                  if (!prev) {
+                    byPair.set(key, { ...item, quantity: toSafeQty(item.quantity) });
+                  } else {
+                    const prevTime = prev.lastUpdated ? new Date(prev.lastUpdated).getTime() : 0;
+                    const nextTime = item.lastUpdated ? new Date(item.lastUpdated).getTime() : 0;
+                    if (nextTime > prevTime || (nextTime === prevTime && (Number(item.id) || 0) >= (Number(prev.id) || 0))) {
+                      byPair.set(key, { ...item, quantity: toSafeQty(item.quantity) });
+                    }
+                  }
+                }
+                revivedRecords = Array.from(byPair.values());
               }
 
               const protectedLocalIds = unsyncedUpsertIds[tableName] || new Set();

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { db, RawMaterial, Warehouse, adjustWarehouseStock, DEFAULT_RAW_MATERIAL_CATEGORIES, ensureDefaultRawMaterialCategories } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, Package, Save, AlertCircle, DollarSign, FolderPlus, Edit2, Plus, Minus, Trash2, Building2, Check, EyeOff } from 'lucide-react';
-import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
+import { formatCurrency, getCurrencyLabel, toSafeQty } from '../../lib/utils';
 import { normalizeAllowedWarehouseIds } from '../../lib/warehouseVisibility';
 import { acquireServerSyncHold, triggerServerDbSync } from '../../lib/serverSync';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
@@ -22,8 +22,11 @@ export default function RawMaterialModal({
   initialMaterial,
   canDelete = true,
 }: RawMaterialModalProps) {
-  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray()) || [];
-  const allStocks = useLiveQuery(() => db.warehouseStocks.toArray(), []) || [];
+  const warehousesRaw = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray());
+  const allStocksRaw = useLiveQuery(() => db.warehouseStocks.toArray(), []);
+  const isStockDataReady = warehousesRaw !== undefined && allStocksRaw !== undefined;
+  const warehouses = warehousesRaw || [];
+  const allStocks = allStocksRaw || [];
   const dbCategories = useLiveQuery(
     () => db.rawMaterialCategories.toArray().then(cats => 
       cats.sort((a, b) => (a.order ?? a.id ?? 0) - (b.order ?? b.id ?? 0))
@@ -70,6 +73,9 @@ export default function RawMaterialModal({
       lastInitKeyRef.current = null;
       return;
     }
+    if (!isStockDataReady) {
+      return;
+    }
     const sessionKey = initialMaterial?.id ? `edit:${initialMaterial.id}` : 'new';
     if (lastInitKeyRef.current === sessionKey) {
       return;
@@ -88,8 +94,10 @@ export default function RawMaterialModal({
       const map: Record<number, number> = {};
       warehouses.forEach(w => {
         if (w.id) {
-          const st = allStocks.find(s => s.warehouseId === w.id && s.materialId === initialMaterial.id);
-          map[w.id] = st ? Number(st.quantity) || 0 : 0;
+          const sumQty = allStocks
+            .filter(s => s.warehouseId === w.id && s.materialId === initialMaterial.id)
+            .reduce((sum, s) => sum + (Number(s.quantity) || 0), 0);
+          map[w.id] = toSafeQty(sumQty);
         }
       });
       setWarehouseQuantities(map);
@@ -120,20 +128,20 @@ export default function RawMaterialModal({
       setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean));
     }
     setError(null);
-  }, [initialMaterial, isOpen, warehouses.length, allStocks.length]);
+  }, [initialMaterial, isOpen, isStockDataReady, warehouses, allStocks]);
 
   if (!isOpen) return null;
 
   const handleStepWarehouseQty = (whId: number, delta: number) => {
     setWarehouseQuantities(prev => {
       const current = Number(prev[whId]) || 0;
-      const next = Math.max(0, Math.round((current + delta) * 1000) / 1000);
+      const next = toSafeQty(Math.max(0, current + delta));
       return { ...prev, [whId]: next };
     });
   };
 
   const handleSetWarehouseQty = (whId: number, val: string) => {
-    const parsed = val === '' ? 0 : Math.max(0, parseFloat(val) || 0);
+    const parsed = val === '' ? 0 : toSafeQty(Math.max(0, parseFloat(val) || 0));
     setWarehouseQuantities(prev => ({ ...prev, [whId]: parsed }));
   };
 
@@ -209,12 +217,12 @@ export default function RawMaterialModal({
         // Sync any modified warehouse stock quantities
         for (const wh of warehouses) {
           if (!wh.id) continue;
-          const isAllowed =
-            normalizedAllowedWarehouseIds === undefined ||
-            normalizedAllowedWarehouseIds.includes(wh.id);
-          const newQty = isAllowed ? (Number(warehouseQuantities[wh.id]) || 0) : (Number(warehouseQuantities[wh.id]) || 0);
-          const existingSt = allStocks.find(s => s.warehouseId === wh.id && s.materialId === initialMaterial.id);
-          const oldQty = existingSt ? Number(existingSt.quantity) || 0 : 0;
+          const newQty = toSafeQty(warehouseQuantities[wh.id]);
+          const oldQty = toSafeQty(
+            allStocks
+              .filter(s => s.warehouseId === wh.id && s.materialId === initialMaterial.id)
+              .reduce((sum, s) => sum + (Number(s.quantity) || 0), 0)
+          );
           if (Math.abs(newQty - oldQty) > 0.0001) {
             await adjustWarehouseStock({
               warehouseId: wh.id,
@@ -569,7 +577,7 @@ export default function RawMaterialModal({
                   </span>
                 </span>
                 <span className="text-[11px] font-bold text-amber-700">
-                  جمع کل: {Object.values(warehouseQuantities).reduce((s, q) => s + (Number(q) || 0), 0)} {unit}
+                  جمع کل: {toSafeQty(Object.values(warehouseQuantities).reduce((s, q) => s + (Number(q) || 0), 0))} {unit}
                 </span>
               </div>
 
@@ -581,7 +589,7 @@ export default function RawMaterialModal({
                     return (
                       warehouseScopeMode === 'all' ||
                       selectedWarehouseIds.includes(whId) ||
-                      currentVal > 0
+                      Math.abs(currentVal) > 0.0001
                     );
                   })
                   .map(w => {
@@ -599,13 +607,22 @@ export default function RawMaterialModal({
                       }`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5">
+                        <div className="text-xs font-bold text-slate-800 truncate flex items-center gap-1.5 flex-wrap">
                           <span>{w.name}</span>
                           {isExcludedWithBalance && (
                             <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-bold inline-flex items-center gap-0.5 shrink-0">
                               <EyeOff size={10} />
                               خارج از انبارهای مجاز
                             </span>
+                          )}
+                          {isExcludedWithBalance && Math.abs(currentVal) > 0.0001 && (
+                            <button
+                              type="button"
+                              onClick={() => handleSetWarehouseQty(whId, '0')}
+                              className="text-[10px] px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                            >
+                              صفر کردن
+                            </button>
                           )}
                         </div>
                         <div className="text-[10px] text-slate-400 font-mono">{w.code}</div>
@@ -623,7 +640,6 @@ export default function RawMaterialModal({
                         <input
                           type="number"
                           step="any"
-                          min="0"
                           value={currentVal}
                           onChange={e => handleSetWarehouseQty(whId, e.target.value)}
                           className="w-20 px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-center font-mono font-bold text-xs text-slate-800 outline-none focus:border-amber-500"
@@ -683,7 +699,8 @@ export default function RawMaterialModal({
               </button>
               <button
                 type="submit"
-                className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs shadow-md shadow-amber-500/20 flex items-center gap-2 cursor-pointer"
+                disabled={!isStockDataReady}
+                className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-amber-500/20 flex items-center gap-2 cursor-pointer"
               >
                 <Save size={16} />
                 <span>ذخیره تغییرات</span>

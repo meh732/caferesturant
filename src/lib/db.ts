@@ -2312,6 +2312,195 @@ export async function resetDatabaseToRawCleanState(): Promise<void> {
   }
 }
 
+const safeRoundStockQty = (val: unknown): number => {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  const rounded = Math.round((num + Number.EPSILON) * 10000) / 10000;
+  return Object.is(rounded, -0) ? 0 : rounded;
+};
+
+/**
+ * Reads all local warehouseStocks records for (warehouseId, materialId), merges any duplicate rows
+ * into one canonical record without losing any displayed balance, and returns the exact consolidated state.
+ */
+async function getAndConsolidateWarehouseStockRow(
+  warehouseId: number,
+  materialId: number
+): Promise<{ row: WarehouseStock | undefined; totalQuantity: number }> {
+  const whId = Number(warehouseId);
+  const matId = Number(materialId);
+  const rows = await db.warehouseStocks
+    .where('[warehouseId+materialId]')
+    .equals([whId, matId])
+    .toArray();
+
+  if (rows.length === 0) {
+    return { row: undefined, totalQuantity: 0 };
+  }
+
+  if (rows.length === 1) {
+    return {
+      row: rows[0],
+      totalQuantity: safeRoundStockQty(rows[0].quantity),
+    };
+  }
+
+  const sorted = [...rows].sort((a, b) => {
+    const ta = a.lastUpdated ? new Date(a.lastUpdated).getTime() : 0;
+    const tb = b.lastUpdated ? new Date(b.lastUpdated).getTime() : 0;
+    if (tb !== ta) return tb - ta;
+    return (Number(a.id) || 0) - (Number(b.id) || 0);
+  });
+
+  const canonical = sorted[0];
+  const duplicateIds = sorted.slice(1).map(r => r.id).filter((id): id is number => id !== undefined);
+  const combinedQty = safeRoundStockQty(rows.reduce((sum, r) => sum + (Number(r.quantity) || 0), 0));
+
+  if (canonical.id !== undefined) {
+    await db.warehouseStocks.update(canonical.id, {
+      quantity: combinedQty,
+      lastUpdated: new Date(),
+    });
+  }
+  if (duplicateIds.length > 0) {
+    await db.warehouseStocks.bulkDelete(duplicateIds);
+  }
+
+  return {
+    row: { ...canonical, quantity: combinedQty },
+    totalQuantity: combinedQty,
+  };
+}
+
+/**
+ * Atomically sets the consolidated stock balance for (warehouseId, materialId) by updating the canonical
+ * record (or inserting one) and eliminating any duplicate rows for the same pair.
+ */
+export async function upsertConsolidatedWarehouseStock(
+  warehouseId: number,
+  materialId: number,
+  nextQuantity: number
+): Promise<{ prevQty: number; newQty: number }> {
+  const whId = Number(warehouseId);
+  const matId = Number(materialId);
+  const { row, totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(whId, matId);
+  const newQty = safeRoundStockQty(nextQuantity);
+
+  if (row && row.id !== undefined) {
+    await db.warehouseStocks.update(row.id, {
+      quantity: newQty,
+      lastUpdated: new Date(),
+    });
+  } else {
+    await db.warehouseStocks.add({
+      warehouseId: whId,
+      materialId: matId,
+      quantity: newQty,
+      lastUpdated: new Date(),
+    });
+  }
+
+  return { prevQty, newQty };
+}
+
+/**
+ * Atomically applies a relative delta (+/-) to the consolidated stock balance for (warehouseId, materialId).
+ */
+export async function applyDeltaToWarehouseStock(
+  warehouseId: number,
+  materialId: number,
+  delta: number
+): Promise<{ prevQty: number; newQty: number }> {
+  const whId = Number(warehouseId);
+  const matId = Number(materialId);
+  const { row, totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(whId, matId);
+  const newQty = safeRoundStockQty(prevQty + (Number(delta) || 0));
+
+  if (row && row.id !== undefined) {
+    await db.warehouseStocks.update(row.id, {
+      quantity: newQty,
+      lastUpdated: new Date(),
+    });
+  } else {
+    await db.warehouseStocks.add({
+      warehouseId: whId,
+      materialId: matId,
+      quantity: newQty,
+      lastUpdated: new Date(),
+    });
+  }
+
+  return { prevQty, newQty };
+}
+
+/**
+ * Explicitly zeroes (or cleans orphaned warehouse links for) selected residual warehouseStocks entries
+ * with full stockTransactions audit logging.
+ */
+export async function zeroOutResidualWarehouseStocks(
+  entries: Array<{ warehouseId: number; materialId: number }>,
+  reason = 'صفر کردن مانده خارج از انبار مجاز'
+): Promise<number> {
+  let cleanedCount = 0;
+  for (const entry of entries) {
+    const whId = Number(entry.warehouseId);
+    const matId = Number(entry.materialId);
+    if (!Number.isFinite(whId) || !Number.isFinite(matId)) continue;
+
+    const wh = await db.warehouses.get(whId);
+    const mat = await db.rawMaterials.get(matId);
+    const { totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(whId, matId);
+    if (Math.abs(prevQty) <= 0.0001 && wh && mat) continue;
+
+    if (wh && mat) {
+      await adjustWarehouseStock({
+        warehouseId: whId,
+        materialId: matId,
+        newQuantity: 0,
+        reason,
+        referenceId: `CLEAN-SCOPE-${matId}`,
+      });
+      cleanedCount++;
+    } else {
+      const staleRows = await db.warehouseStocks
+        .where('[warehouseId+materialId]')
+        .equals([whId, matId])
+        .toArray();
+      const staleIds = staleRows.map(r => r.id).filter((id): id is number => id !== undefined);
+      if (staleIds.length > 0) {
+        await db.warehouseStocks.bulkDelete(staleIds);
+        cleanedCount++;
+      }
+      if (mat && Math.abs(prevQty) > 0.0001) {
+        const diff = safeRoundStockQty(-prevQty);
+        const unitCost = Number(mat.weightedAveragePrice) || Number(mat.unitPrice) || 0;
+        await db.stockTransactions.add({
+          warehouseId: whId,
+          warehouseName: wh?.name || `انبار حذف‌شده (${whId})`,
+          materialId: matId,
+          materialName: mat.name,
+          unit: mat.unit,
+          type: diff < 0 ? 'waste_out' : 'manual_adjust',
+          quantityChange: diff,
+          quantityBefore: prevQty,
+          quantityAfter: 0,
+          unitCost,
+          totalCost: Math.abs(Math.round(diff * unitCost)),
+          referenceId: `CLEAN-ORPHAN-${matId}`,
+          referenceType: 'adjustment',
+          description: reason,
+          date: new Date(),
+          createdAt: new Date(),
+        });
+      }
+    }
+  }
+  if (cleanedCount > 0) {
+    triggerServerDbSync(100);
+  }
+  return cleanedCount;
+}
+
 /**
  * Records stock movement for a purchase invoice, updates warehouse inventory,
  * and updates moving weighted average unit cost.
@@ -2406,28 +2595,8 @@ export async function recordPurchaseStock(params: {
     });
   }
 
-  // 3. Update Warehouse Stock in specific warehouse
-  const existingStock = await db.warehouseStocks
-    .where('[warehouseId+materialId]')
-    .equals([targetWhId, finalMaterialId])
-    .first();
-
-  const prevQty = existingStock ? Number(existingStock.quantity) : 0;
-  const newQty = Math.round((prevQty + numQty) * 1000) / 1000;
-
-  if (existingStock && existingStock.id) {
-    await db.warehouseStocks.update(existingStock.id, {
-      quantity: newQty,
-      lastUpdated: new Date()
-    });
-  } else {
-    await db.warehouseStocks.add({
-      warehouseId: targetWhId,
-      materialId: finalMaterialId,
-      quantity: newQty,
-      lastUpdated: new Date()
-    });
-  }
+  // 3. Update Warehouse Stock in specific warehouse (consolidated across any duplicates)
+  const { prevQty, newQty } = await applyDeltaToWarehouseStock(targetWhId, finalMaterialId, numQty);
 
   // 4. Log StockTransaction (کاردکس ورود از خرید)
   await db.stockTransactions.add({
@@ -2506,28 +2675,8 @@ export async function transferStock(params: {
     totalQuantity = Math.round((totalQuantity + itemQty + Number.EPSILON) * 10000) / 10000;
     totalValue = Math.round(totalValue + (itemQty * itemUnitPrice));
 
-    // 1. Decrement source warehouse stock
-    const sourceStock = await db.warehouseStocks
-      .where('[warehouseId+materialId]')
-      .equals([sourceWarehouseId, matId])
-      .first();
-
-    const srcPrev = sourceStock ? Number(sourceStock.quantity) : 0;
-    const srcNew = Math.round((srcPrev - itemQty) * 1000) / 1000;
-
-    if (sourceStock && sourceStock.id) {
-      await db.warehouseStocks.update(sourceStock.id, {
-        quantity: srcNew,
-        lastUpdated: new Date()
-      });
-    } else {
-      await db.warehouseStocks.add({
-        warehouseId: sourceWarehouseId,
-        materialId: matId,
-        quantity: srcNew,
-        lastUpdated: new Date()
-      });
-    }
+    // 1. Decrement source warehouse stock (consolidated)
+    const { prevQty: srcPrev, newQty: srcNew } = await applyDeltaToWarehouseStock(sourceWarehouseId, matId, -itemQty);
 
     // Log source transfer_out
     await db.stockTransactions.add({
@@ -2549,28 +2698,8 @@ export async function transferStock(params: {
       createdAt: new Date()
     });
 
-    // 2. Increment destination warehouse stock
-    const destStock = await db.warehouseStocks
-      .where('[warehouseId+materialId]')
-      .equals([destWarehouseId, matId])
-      .first();
-
-    const destPrev = destStock ? Number(destStock.quantity) : 0;
-    const destNew = Math.round((destPrev + itemQty) * 1000) / 1000;
-
-    if (destStock && destStock.id) {
-      await db.warehouseStocks.update(destStock.id, {
-        quantity: destNew,
-        lastUpdated: new Date()
-      });
-    } else {
-      await db.warehouseStocks.add({
-        warehouseId: destWarehouseId,
-        materialId: matId,
-        quantity: destNew,
-        lastUpdated: new Date()
-      });
-    }
+    // 2. Increment destination warehouse stock (consolidated)
+    const { prevQty: destPrev, newQty: destNew } = await applyDeltaToWarehouseStock(destWarehouseId, matId, itemQty);
 
     // Log dest transfer_in
     await db.stockTransactions.add({
@@ -2632,18 +2761,9 @@ export async function reversePurchaseStockForExpense(expense: Expense): Promise<
   }
 
   if (matId) {
-    const existingStock = await db.warehouseStocks
-      .where('[warehouseId+materialId]')
-      .equals([targetWhId, matId])
-      .first();
-
-    if (existingStock && existingStock.id) {
-      const prevQty = Number(existingStock.quantity) || 0;
-      const newQty = Math.round((prevQty - numQty) * 1000) / 1000;
-      await db.warehouseStocks.update(existingStock.id, {
-        quantity: newQty,
-        lastUpdated: new Date()
-      });
+    const { row } = await getAndConsolidateWarehouseStockRow(targetWhId, matId);
+    if (row && row.id) {
+      await applyDeltaToWarehouseStock(targetWhId, matId, -numQty);
     }
   }
 
@@ -2686,35 +2806,13 @@ export async function deleteWarehouseTransfer(transferId: number): Promise<void>
     const qty = Number(item.quantity) || 0;
     if (qty <= 0) continue;
 
-    // 1. Add back to source warehouse
-    const srcStock = await db.warehouseStocks
-      .where('[warehouseId+materialId]')
-      .equals([srcWhId, matId])
-      .first();
-    if (srcStock && srcStock.id) {
-      await db.warehouseStocks.update(srcStock.id, {
-        quantity: Math.round(((Number(srcStock.quantity) || 0) + qty) * 1000) / 1000,
-        lastUpdated: new Date()
-      });
-    } else {
-      await db.warehouseStocks.add({
-        warehouseId: srcWhId,
-        materialId: matId,
-        quantity: qty,
-        lastUpdated: new Date()
-      });
-    }
+    // 1. Add back to source warehouse (consolidated)
+    await applyDeltaToWarehouseStock(srcWhId, matId, qty);
 
-    // 2. Subtract from destination warehouse
-    const dstStock = await db.warehouseStocks
-      .where('[warehouseId+materialId]')
-      .equals([dstWhId, matId])
-      .first();
-    if (dstStock && dstStock.id) {
-      await db.warehouseStocks.update(dstStock.id, {
-        quantity: Math.round(((Number(dstStock.quantity) || 0) - qty) * 1000) / 1000,
-        lastUpdated: new Date()
-      });
+    // 2. Subtract from destination warehouse (consolidated)
+    const { row: dstRow } = await getAndConsolidateWarehouseStockRow(dstWhId, matId);
+    if (dstRow && dstRow.id) {
+      await applyDeltaToWarehouseStock(dstWhId, matId, -qty);
     }
   }
 
@@ -2769,19 +2867,35 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
   productionWarehouseId: number;
   deductedCount: number;
 }> {
-  // 1. Find Kitchen / Production Warehouse
-  const allWh = await db.warehouses.toArray();
+  const roundQty4 = (v: number) => Math.round((v + Number.EPSILON) * 10000) / 10000;
+  const isMatAllowedInWh = (mat: Pick<RawMaterial, 'allowedWarehouseIds'> | undefined, targetWhId: number): boolean => {
+    if (!mat || !Array.isArray(mat.allowedWarehouseIds)) return true;
+    return mat.allowedWarehouseIds.some(id => Number(id) === Number(targetWhId));
+  };
+
+  // 1. Find Kitchen / Production Warehouse & load active warehouse/stock caches
+  const [allWh, allExistingStocks] = await Promise.all([
+    db.warehouses.toArray(),
+    db.warehouseStocks.toArray()
+  ]);
+
+  const activeNonWasteWhs = allWh.filter(w => w.id && w.isActive !== false && w.type !== 'waste');
+  const candidatePool = activeNonWasteWhs.length > 0 ? activeNonWasteWhs : allWh.filter(w => Boolean(w.id));
+
+  const explicitProdWh =
+    allWh.find(w => Boolean(w.isProductionDefault) && w.isActive !== false)
+    || allWh.find(w => Boolean(w.isProductionDefault))
+    || allWh.find(w => w.type === 'kitchen_production' && w.isActive !== false)
+    || allWh.find(w => w.type === 'kitchen_production');
+
+  const hasExplicitProdWh = Boolean(explicitProdWh);
+
   let productionWh: Warehouse | undefined;
   if (preferredWhId) {
     productionWh = allWh.find(w => w.id === Number(preferredWhId));
   }
   if (!productionWh) {
-    productionWh = allWh.find(w => Boolean(w.isProductionDefault) && w.isActive !== false)
-      || allWh.find(w => Boolean(w.isProductionDefault))
-      || allWh.find(w => w.type === 'kitchen_production' && w.isActive !== false)
-      || allWh.find(w => w.type === 'kitchen_production')
-      || allWh.find(w => w.isActive !== false)
-      || allWh[0];
+    productionWh = explicitProdWh || candidatePool[0] || allWh[0];
   }
 
   if (!productionWh || !productionWh.id) {
@@ -2789,11 +2903,62 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
     return { totalCOGS: 0, productionWarehouseId: 0, deductedCount: 0 };
   }
 
-  const whId = Number(productionWh.id);
-  const whName = productionWh.name;
+  const defaultWhId = Number(productionWh.id);
+
+  // Live stock lookup per (whId::matId) so multi-item deductions stay consistent
+  const stockQtyMap = new Map<string, number>();
+  for (const s of allExistingStocks) {
+    const key = `${Number(s.warehouseId)}::${Number(s.materialId)}`;
+    stockQtyMap.set(key, roundQty4((stockQtyMap.get(key) || 0) + (Number(s.quantity) || 0)));
+  }
+
+  const resolveWarehouseForMaterial = (mat: RawMaterial | undefined): Warehouse | null => {
+    const matId = mat?.id ? Number(mat.id) : 0;
+    const allowedWhs = mat
+      ? candidatePool.filter(w => w.id && isMatAllowedInWh(mat, Number(w.id)))
+      : candidatePool;
+
+    // If material is explicitly restricted to 0 warehouses (hidden everywhere), never touch any warehouse
+    if (allowedWhs.length === 0) {
+      return null;
+    }
+
+    // 1. Respect explicit preferredWhId only if allowed for this material
+    if (preferredWhId) {
+      const prefAllowed = allowedWhs.find(w => Number(w.id) === Number(preferredWhId));
+      if (prefAllowed) return prefAllowed;
+    }
+
+    // 2. If default production warehouse is allowed for this material:
+    const defAllowed = allowedWhs.find(w => Number(w.id) === defaultWhId);
+    if (defAllowed) {
+      const defQty = matId ? (stockQtyMap.get(`${defaultWhId}::${matId}`) || 0) : 0;
+      if (hasExplicitProdWh || defQty > 0) {
+        return defAllowed;
+      }
+      // If NO explicit kitchen/production default warehouse was configured,
+      // prefer an allowed warehouse that actually holds positive stock instead of creating -grams in allWh[0]
+      if (matId) {
+        const stockedWh = allowedWhs.find(w => (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0);
+        if (stockedWh) return stockedWh;
+      }
+      return defAllowed;
+    }
+
+    // 3. Default production warehouse is NOT allowed for this material -> never touch it!
+    // Pick from allowed warehouses (preferring one that holds stock > 0)
+    if (matId) {
+      const stockedAllowed =
+        allowedWhs.find(w => w.type !== 'central' && (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0)
+        || allowedWhs.find(w => (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0);
+      if (stockedAllowed) return stockedAllowed;
+    }
+    return allowedWhs[0];
+  };
 
   let totalCOGS = 0;
   let deductedCount = 0;
+  let firstDeductedWhId = 0;
 
   // Cache materials for fast price resolution
   const materialsList = await db.rawMaterials.toArray();
@@ -2833,7 +2998,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
         recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false);
       } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
         recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false);
-      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه') || cleanItemName.includes('نون')) {
+      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
         recipe = allRecipes.find(r => {
           const rNorm = normalizePersianText(r.menuItemName);
           return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false;
@@ -2857,33 +3022,22 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
           liveMat?.unit
         );
 
-        const totalUsedQty = Math.round((singleNormQty * itemQty) * 1000) / 1000;
+        const totalUsedQty = roundQty4(singleNormQty * itemQty);
         const lineCost = singleCost * itemQty;
 
         itemSingleUnitCost += singleCost;
 
-        // Update kitchen warehouse stock
-        const existingStock = await db.warehouseStocks
-          .where('[warehouseId+materialId]')
-          .equals([whId, ingMatId])
-          .first();
-
-        const prevQty = existingStock ? Number(existingStock.quantity) : 0;
-        const newQty = Math.round((prevQty - totalUsedQty) * 1000) / 1000;
-
-        if (existingStock && existingStock.id) {
-          await db.warehouseStocks.update(existingStock.id, {
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        } else {
-          await db.warehouseStocks.add({
-            warehouseId: whId,
-            materialId: ingMatId,
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
+        const targetWh = resolveWarehouseForMaterial(liveMat);
+        if (!targetWh || !targetWh.id || totalUsedQty <= 0) {
+          continue;
         }
+        const whId = Number(targetWh.id);
+        const whName = targetWh.name;
+        if (!firstDeductedWhId) firstDeductedWhId = whId;
+
+        // Update resolved warehouse stock (consolidated across any duplicates)
+        const { prevQty, newQty } = await applyDeltaToWarehouseStock(whId, ingMatId, -totalUsedQty);
+        stockQtyMap.set(`${whId}::${ingMatId}`, newQty);
 
         // Record stock transaction (کاردکس خروج مصرف در پخت و تولید)
         await db.stockTransactions.add({
@@ -2912,60 +3066,40 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
       const overhead = (Number(recipe.overheadCost) || 0) * itemQty;
       totalCOGS += (itemSingleUnitCost * itemQty) + overhead;
     } else {
-      // Direct raw material match if no recipe (e.g. direct canned drink, or un-reciped dish)
-      let directMat = materialsList.find(m => {
-        const mNorm = normalizePersianText(m.name);
-        return mNorm === cleanItemName || mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm);
-      });
+      // Direct raw material match ONLY for exact name or countable packaged items (never guess 0.220 kg on un-reciped weighted foods)
+      const isWeightOrVolUnit = (u?: string) => {
+        const nu = normalizePersianText(u || '');
+        return nu.includes('کیلو') || nu === 'kg' || nu.includes('گرم') || nu.includes('لیتر') || nu.includes('میلی');
+      };
 
-      // Partial fallback for chicken / meat / rice / drinks
-      if (!directMat && cleanItemName) {
-        if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
-          directMat = materialsList.find(m => {
-            const mNorm = normalizePersianText(m.name);
-            return mNorm.includes('مرغ') || mNorm.includes('جوجه');
-          });
-        } else if (cleanItemName.includes('گوشت') || cleanItemName.includes('کباب') || cleanItemName.includes('کوبیده')) {
-          directMat = materialsList.find(m => {
-            const mNorm = normalizePersianText(m.name);
-            return mNorm.includes('گوشت') || mNorm.includes('کباب');
-          });
-        } else if (cleanItemName.includes('برنج') || cleanItemName.includes('چلو')) {
-          directMat = materialsList.find(m => normalizePersianText(m.name).includes('برنج'));
-        }
+      let directMat = materialsList.find(m => normalizePersianText(m.name) === cleanItemName);
+
+      if (!directMat && cleanItemName.length >= 4) {
+        directMat = materialsList.find(m => {
+          if (isWeightOrVolUnit(m.unit)) return false;
+          const mNorm = normalizePersianText(m.name);
+          return mNorm.length >= 4 && (mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm));
+        });
       }
 
       if (directMat && directMat.id) {
         const matId = Number(directMat.id);
+        const targetWh = resolveWarehouseForMaterial(directMat);
+        if (!targetWh || !targetWh.id) {
+          continue;
+        }
+        const whId = Number(targetWh.id);
+        const whName = targetWh.name;
+        if (!firstDeductedWhId) firstDeductedWhId = whId;
+
         const unitCost = Number(directMat.weightedAveragePrice) || Number(directMat.unitPrice) || 0;
-        
-        // If material unit is Kilogram or Liter, 1 food portion sold directly uses ~0.220 kg/L (220g) of raw material, not 1.0 kg!
-        const perPortionFactor = (directMat.unit === 'کیلوگرم' || directMat.unit === 'لیتر') ? 0.220 : 1;
-        const totalUsedQty = Math.round((itemQty * perPortionFactor) * 1000) / 1000;
+        const perPortionFactor = isWeightOrVolUnit(directMat.unit) ? 0.220 : 1;
+        const totalUsedQty = roundQty4(itemQty * perPortionFactor);
         const lineCost = totalUsedQty * unitCost;
         totalCOGS += lineCost;
 
-        const existingStock = await db.warehouseStocks
-          .where('[warehouseId+materialId]')
-          .equals([whId, matId])
-          .first();
-
-        const prevQty = existingStock ? Number(existingStock.quantity) : 0;
-        const newQty = Math.round((prevQty - totalUsedQty) * 1000) / 1000;
-
-        if (existingStock && existingStock.id) {
-          await db.warehouseStocks.update(existingStock.id, {
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        } else {
-          await db.warehouseStocks.add({
-            warehouseId: whId,
-            materialId: matId,
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        }
+        const { prevQty, newQty } = await applyDeltaToWarehouseStock(whId, matId, -totalUsedQty);
+        stockQtyMap.set(`${whId}::${matId}`, newQty);
 
         await db.stockTransactions.add({
           warehouseId: whId,
@@ -2993,11 +3127,12 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
   }
 
   const finalCOGS = Math.round(totalCOGS);
+  const resolvedOrderWhId = firstDeductedWhId || defaultWhId;
 
   if (order.id) {
     await db.orders.update(order.id, {
       cogsAmount: finalCOGS,
-      productionWarehouseId: whId
+      productionWarehouseId: resolvedOrderWhId
     });
   }
 
@@ -3005,7 +3140,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
 
   return {
     totalCOGS: finalCOGS,
-    productionWarehouseId: whId,
+    productionWarehouseId: resolvedOrderWhId,
     deductedCount
   };
 }
@@ -3085,27 +3220,7 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
       const qtyToRestore = Math.round((-grp.netChange) * 1000) / 1000;
       if (qtyToRestore <= 0) continue;
 
-      const existingStock = await db.warehouseStocks
-        .where('[warehouseId+materialId]')
-        .equals([grp.warehouseId, grp.materialId])
-        .first();
-
-      const prevQty = existingStock ? Number(existingStock.quantity) : 0;
-      const newQty = Math.round((prevQty + qtyToRestore) * 1000) / 1000;
-
-      if (existingStock && existingStock.id) {
-        await db.warehouseStocks.update(existingStock.id, {
-          quantity: newQty,
-          lastUpdated: new Date()
-        });
-      } else {
-        await db.warehouseStocks.add({
-          warehouseId: grp.warehouseId,
-          materialId: grp.materialId,
-          quantity: newQty,
-          lastUpdated: new Date()
-        });
-      }
+      const { prevQty, newQty } = await applyDeltaToWarehouseStock(grp.warehouseId, grp.materialId, qtyToRestore);
 
       const wh = whMap.get(grp.warehouseId);
       const liveMat = matMap.get(grp.materialId);
@@ -3192,7 +3307,7 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
         recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false);
       } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
         recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false);
-      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه') || cleanItemName.includes('نون')) {
+      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
         recipe = allRecipes.find(r => {
           const rNorm = normalizePersianText(r.menuItemName);
           return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false;
@@ -3204,6 +3319,9 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
       for (const ingredient of recipe.ingredients) {
         const ingMatId = Number(ingredient.materialId);
         const liveMat = materialsMap.get(ingMatId);
+        if (liveMat && Array.isArray(liveMat.allowedWarehouseIds) && !liveMat.allowedWarehouseIds.some(id => Number(id) === targetWhId)) {
+          continue;
+        }
         const unitPrice = liveMat ? (Number(liveMat.weightedAveragePrice) || Number(liveMat.unitPrice) || Number(ingredient.unitCost)) : Number(ingredient.unitCost);
 
         const { normalizedQty: singleNormQty, totalCost: singleCost } = computeIngredientCostAndQty(
@@ -3213,30 +3331,10 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
           liveMat?.unit
         );
 
-        const totalUsedQty = Math.round((singleNormQty * itemQty) * 1000) / 1000;
+        const totalUsedQty = Math.round(((singleNormQty * itemQty) + Number.EPSILON) * 10000) / 10000;
         const lineCost = singleCost * itemQty;
 
-        const existingStock = await db.warehouseStocks
-          .where('[warehouseId+materialId]')
-          .equals([targetWhId, ingMatId])
-          .first();
-
-        const prevQty = existingStock ? Number(existingStock.quantity) : 0;
-        const newQty = Math.round((prevQty + totalUsedQty) * 1000) / 1000;
-
-        if (existingStock && existingStock.id) {
-          await db.warehouseStocks.update(existingStock.id, {
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        } else {
-          await db.warehouseStocks.add({
-            warehouseId: targetWhId,
-            materialId: ingMatId,
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        }
+        const { prevQty, newQty } = await applyDeltaToWarehouseStock(targetWhId, ingMatId, totalUsedQty);
 
         await db.stockTransactions.add({
           warehouseId: targetWhId,
@@ -3259,55 +3357,32 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
         });
       }
     } else {
-      let directMat = materialsList.find(m => {
-        const mNorm = normalizePersianText(m.name);
-        return mNorm === cleanItemName || mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm);
-      });
+      const isWeightOrVolUnit = (u?: string) => {
+        const nu = normalizePersianText(u || '');
+        return nu.includes('کیلو') || nu === 'kg' || nu.includes('گرم') || nu.includes('لیتر') || nu.includes('میلی');
+      };
 
-      if (!directMat && cleanItemName) {
-        if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
-          directMat = materialsList.find(m => {
-            const mNorm = normalizePersianText(m.name);
-            return mNorm.includes('مرغ') || mNorm.includes('جوجه');
-          });
-        } else if (cleanItemName.includes('گوشت') || cleanItemName.includes('کباب') || cleanItemName.includes('کوبیده')) {
-          directMat = materialsList.find(m => {
-            const mNorm = normalizePersianText(m.name);
-            return mNorm.includes('گوشت') || mNorm.includes('کباب');
-          });
-        } else if (cleanItemName.includes('برنج') || cleanItemName.includes('چلو')) {
-          directMat = materialsList.find(m => normalizePersianText(m.name).includes('برنج'));
-        }
+      let directMat = materialsList.find(m => normalizePersianText(m.name) === cleanItemName);
+
+      if (!directMat && cleanItemName.length >= 4) {
+        directMat = materialsList.find(m => {
+          if (isWeightOrVolUnit(m.unit)) return false;
+          const mNorm = normalizePersianText(m.name);
+          return mNorm.length >= 4 && (mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm));
+        });
       }
 
       if (directMat && directMat.id) {
+        if (Array.isArray(directMat.allowedWarehouseIds) && !directMat.allowedWarehouseIds.some(id => Number(id) === targetWhId)) {
+          continue;
+        }
         const matId = Number(directMat.id);
         const unitCost = Number(directMat.weightedAveragePrice) || Number(directMat.unitPrice) || 0;
-        const perPortionFactor = (directMat.unit === 'کیلوگرم' || directMat.unit === 'لیتر') ? 0.220 : 1;
-        const totalUsedQty = Math.round((itemQty * perPortionFactor) * 1000) / 1000;
+        const perPortionFactor = isWeightOrVolUnit(directMat.unit) ? 0.220 : 1;
+        const totalUsedQty = Math.round(((itemQty * perPortionFactor) + Number.EPSILON) * 10000) / 10000;
         const lineCost = totalUsedQty * unitCost;
 
-        const existingStock = await db.warehouseStocks
-          .where('[warehouseId+materialId]')
-          .equals([targetWhId, matId])
-          .first();
-
-        const prevQty = existingStock ? Number(existingStock.quantity) : 0;
-        const newQty = Math.round((prevQty + totalUsedQty) * 1000) / 1000;
-
-        if (existingStock && existingStock.id) {
-          await db.warehouseStocks.update(existingStock.id, {
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        } else {
-          await db.warehouseStocks.add({
-            warehouseId: targetWhId,
-            materialId: matId,
-            quantity: newQty,
-            lastUpdated: new Date()
-          });
-        }
+        const { prevQty, newQty } = await applyDeltaToWarehouseStock(targetWhId, matId, totalUsedQty);
 
         await db.stockTransactions.add({
           warehouseId: targetWhId,
@@ -3425,28 +3500,12 @@ export async function adjustWarehouseStock(params: {
 
   if (!wh || !mat) return;
 
-  const existingStock = await db.warehouseStocks
-    .where('[warehouseId+materialId]')
-    .equals([warehouseId, materialId])
-    .first();
+  const targetQty = safeRoundStockQty(newQuantity);
+  const { totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(warehouseId, materialId);
+  const diff = safeRoundStockQty(targetQty - prevQty);
+  if (Math.abs(diff) <= 0.0001) return;
 
-  const prevQty = existingStock ? existingStock.quantity : 0;
-  const diff = newQuantity - prevQty;
-  if (diff === 0) return;
-
-  if (existingStock && existingStock.id) {
-    await db.warehouseStocks.update(existingStock.id, {
-      quantity: newQuantity,
-      lastUpdated: new Date()
-    });
-  } else {
-    await db.warehouseStocks.add({
-      warehouseId,
-      materialId,
-      quantity: newQuantity,
-      lastUpdated: new Date()
-    });
-  }
+  await upsertConsolidatedWarehouseStock(warehouseId, materialId, targetQty);
 
   const unitCost = mat.weightedAveragePrice || mat.unitPrice;
   const transType: StockTransactionType = diff < 0 ? 'waste_out' : 'manual_adjust';
@@ -3460,7 +3519,7 @@ export async function adjustWarehouseStock(params: {
     type: transType,
     quantityChange: diff,
     quantityBefore: prevQty,
-    quantityAfter: newQuantity,
+    quantityAfter: targetQty,
     unitCost,
     totalCost: Math.abs(Math.round(diff * unitCost)),
     referenceId: referenceId || 'ADJ',

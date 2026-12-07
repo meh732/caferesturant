@@ -180,7 +180,7 @@ async function ensureSchema(client) {
   `);
 }
 
-const PRESERVE_ARRAY_KEYS = new Set(['items', 'lines', 'ingredients', 'permissions', 'attachments', 'changes']);
+const PRESERVE_ARRAY_KEYS = new Set(['items', 'lines', 'ingredients', 'permissions', 'attachments', 'changes', 'allowedWarehouseIds']);
 
 export function compactRecordPayload(val) {
   if (val === null || val === undefined) return val;
@@ -894,6 +894,39 @@ function mergeFiscalYearIntoLiveData(existingData = {}, importedData = {}, fyMet
   for (const tbl of MASTER_TABLES) {
     const baseRows = Array.isArray(existingData[tbl]) ? existingData[tbl] : [];
     const incomingRows = Array.isArray(importedData[tbl]) ? importedData[tbl] : [];
+
+    if (tbl === 'warehouseStocks') {
+      const byPair = new Map();
+      const getPairKey = (row, idx) => {
+        if (row && row.warehouseId !== undefined && row.materialId !== undefined) {
+          return `${Number(row.warehouseId)}::${Number(row.materialId)}`;
+        }
+        return `id:${extractRecordId(tbl, row, idx)}`;
+      };
+      const pickNewer = (a, b) => {
+        const ta = a?.lastUpdated ? new Date(a.lastUpdated).getTime() : 0;
+        const tb = b?.lastUpdated ? new Date(b.lastUpdated).getTime() : 0;
+        if (tb !== ta) return tb > ta ? b : a;
+        return (Number(b?.id) || 0) >= (Number(a?.id) || 0) ? b : a;
+      };
+      // Always keep current live warehouse stock balances authoritative ahead of old fiscal year backups
+      baseRows.forEach((row, idx) => {
+        if (!row || typeof row !== 'object') return;
+        const key = getPairKey(row, idx);
+        const prev = byPair.get(key);
+        byPair.set(key, prev ? pickNewer(prev, row) : row);
+      });
+      incomingRows.forEach((row, idx) => {
+        if (!row || typeof row !== 'object') return;
+        const key = getPairKey(row, idx);
+        if (!byPair.has(key)) {
+          byPair.set(key, row);
+        }
+      });
+      merged[tbl] = Array.from(byPair.values());
+      continue;
+    }
+
     const byId = new Map();
     baseRows.forEach((row, idx) => {
       if (row && typeof row === 'object') byId.set(extractRecordId(tbl, row, idx), row);

@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
-import { db, Warehouse, RawMaterial, WarehouseStock, adjustWarehouseStock } from '../../lib/db';
+import { db, Warehouse, RawMaterial, WarehouseStock, adjustWarehouseStock, zeroOutResidualWarehouseStocks } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel } from '../../lib/utils';
+import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel, toSafeQty } from '../../lib/utils';
 import { useAuth } from '../../context/AuthContext';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import {
@@ -13,7 +13,7 @@ import {
 import { 
   Building2, Package, ArrowLeftRight, ClipboardCheck, Plus, Minus, Search, Filter, 
   AlertTriangle, CheckCircle2, TrendingDown, Layers, DollarSign, Edit2, Trash2, 
-  Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight, SlidersHorizontal, X
+  Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight, SlidersHorizontal, X, FileSpreadsheet
 } from 'lucide-react';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
 import MaterialWarehouseAssignmentModal from './MaterialWarehouseAssignmentModal';
@@ -56,6 +56,8 @@ export default function WarehousesInventoryTab({
   const [isAssignmentModalOpen, setIsAssignmentModalOpen] = useState(false);
   const [assignmentInitialWhId, setAssignmentInitialWhId] = useState<number | null>(null);
   const [assignmentNotice, setAssignmentNotice] = useState<string | null>(null);
+  const [isOutOfScopeModalOpen, setIsOutOfScopeModalOpen] = useState(false);
+  const [isCleaningOutOfScope, setIsCleaningOutOfScope] = useState(false);
 
   // Queries
   const warehouses = useLiveQuery(() => db.warehouses.toArray()) || [];
@@ -67,7 +69,8 @@ export default function WarehousesInventoryTab({
   const stockMap = useMemo(() => {
     const map = new Map<string, number>();
     warehouseStocks.forEach(s => {
-      map.set(`${s.warehouseId}_${s.materialId}`, s.quantity);
+      const key = `${s.warehouseId}_${s.materialId}`;
+      map.set(key, toSafeQty((map.get(key) || 0) + (Number(s.quantity) || 0)));
     });
     return map;
   }, [warehouseStocks]);
@@ -77,10 +80,72 @@ export default function WarehousesInventoryTab({
     const map = new Map<number, number>();
     warehouseStocks.forEach(s => {
       const prev = map.get(s.materialId) || 0;
-      map.set(s.materialId, prev + s.quantity);
+      map.set(s.materialId, toSafeQty(prev + (Number(s.quantity) || 0)));
     });
     return map;
   }, [warehouseStocks]);
+
+  // Detect any non-zero residual balances residing in disallowed, inactive, or deleted warehouses
+  const outOfScopeResidualEntries = useMemo(() => {
+    const whById = new Map<number, Warehouse>();
+    warehouses.forEach(w => { if (w.id) whById.set(Number(w.id), w); });
+    const matById = new Map<number, RawMaterial>();
+    rawMaterials.forEach(m => { if (m.id) matById.set(Number(m.id), m); });
+
+    const list: Array<{
+      warehouseId: number;
+      warehouseName: string;
+      materialId: number;
+      materialName: string;
+      unit: string;
+      quantity: number;
+      reasonLabel: string;
+    }> = [];
+
+    stockMap.forEach((qty, key) => {
+      if (Math.abs(qty) <= 0.0001) return;
+      const [whStr, matStr] = key.split('_');
+      const whId = Number(whStr);
+      const matId = Number(matStr);
+      const wh = whById.get(whId);
+      const mat = matById.get(matId);
+
+      let reasonLabel = '';
+      if (!mat) {
+        reasonLabel = 'کالای حذف‌شده';
+      } else if (!wh) {
+        reasonLabel = 'انبار حذف‌شده';
+      } else if (wh.isActive === false) {
+        reasonLabel = 'انبار غیرفعال';
+      } else if (!isMaterialVisibleInWarehouse(mat, whId)) {
+        reasonLabel = 'خارج از انبارهای مجاز کالا';
+      }
+
+      if (reasonLabel) {
+        list.push({
+          warehouseId: whId,
+          warehouseName: wh?.name || `انبار #${whId}`,
+          materialId: matId,
+          materialName: mat?.name || `کالا #${matId}`,
+          unit: mat?.unit || 'واحد',
+          quantity: qty,
+          reasonLabel,
+        });
+      }
+    });
+
+    return list;
+  }, [stockMap, warehouses, rawMaterials]);
+
+  const outOfScopeByMaterialId = useMemo(() => {
+    const map = new Map<number, typeof outOfScopeResidualEntries>();
+    outOfScopeResidualEntries.forEach(entry => {
+      const existing = map.get(entry.materialId) || [];
+      existing.push(entry);
+      map.set(entry.materialId, existing);
+    });
+    return map;
+  }, [outOfScopeResidualEntries]);
 
   // Total inventory valuation (ریالی) across all warehouses
   const totalInventoryValuation = useMemo(() => {
@@ -240,6 +305,22 @@ export default function WarehousesInventoryTab({
       reason: delta > 0 ? `افزایش سریع موجودی (${mat.name})` : `کاهش سریع موجودی (${mat.name})`,
       referenceId: 'QUICK-ADJ',
     });
+  };
+
+  const handleZeroOutResidualEntries = async () => {
+    if (outOfScopeResidualEntries.length === 0 || isCleaningOutOfScope) return;
+    setIsCleaningOutOfScope(true);
+    try {
+      const cleaned = await zeroOutResidualWarehouseStocks(
+        outOfScopeResidualEntries.map(e => ({ warehouseId: e.warehouseId, materialId: e.materialId })),
+        'صفر کردن مانده باقی‌مانده در انبار غیرمجاز/حذف‌شده'
+      );
+      setIsOutOfScopeModalOpen(false);
+      setAssignmentNotice(`${cleaned} ردیف مانده خارج از محدوده با ثبت سند تعدیل در کاردکس به صفر تنظیم شد.`);
+      setTimeout(() => setAssignmentNotice(null), 6000);
+    } finally {
+      setIsCleaningOutOfScope(false);
+    }
   };
 
   return (
@@ -433,6 +514,31 @@ export default function WarehousesInventoryTab({
       {/* ----------------- VIEW 1: LIVE INVENTORY MATRIX ----------------- */}
       {innerView === 'live_matrix' && (
         <div className="space-y-4">
+
+          {outOfScopeResidualEntries.length > 0 && (
+            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">
+                    مغایرت محدوده انبار: {outOfScopeResidualEntries.length} ردیف موجودی در انبارهای غیرمجاز یا حذف‌شده شناسایی شد
+                  </div>
+                  <p className="text-[11px] text-amber-800 mt-0.5 leading-relaxed">
+                    این مقادیر (مثلاً چند گرم مثبت یا منفی) معمولاً از تراکنش‌ها/فاکتورهای قبلی پیش از تغییر محدوده انبار در پایگاه‌داده باقی مانده‌اند و روی جمع کل تأثیر می‌گذارند.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsOutOfScopeModalOpen(true)}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs cursor-pointer transition-colors"
+                >
+                  مشاهده جزئیات و صفر کردن مطمئن
+                </button>
+              </div>
+            </div>
+          )}
           
           {/* Filters Bar */}
           <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
@@ -597,7 +703,18 @@ export default function WarehousesInventoryTab({
                                 </span>
                               </td>
                               <td className="py-3 px-4 text-center font-mono font-black text-slate-900 text-sm">
-                                {formatQuantityWithSubUnit(totalQty, mat.unit)}
+                                <div>{formatQuantityWithSubUnit(totalQty, mat.unit)}</div>
+                                {outOfScopeByMaterialId.has(mat.id) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setIsOutOfScopeModalOpen(true)}
+                                    className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-sans font-bold cursor-pointer"
+                                    title="مشاهده مانده موجود در انبار غیرمجاز و صفر کردن آن"
+                                  >
+                                    <AlertTriangle size={10} />
+                                    <span>مانده در انبار غیرمجاز</span>
+                                  </button>
+                                )}
                               </td>
                             </>
                           ) : (
@@ -636,26 +753,35 @@ export default function WarehousesInventoryTab({
 
                           <td className="py-3 px-4 text-center">
                             <div className="flex items-center justify-center gap-1">
+                              {onSelectKardexMaterial && (
+                                <button
+                                  onClick={() => onSelectKardexMaterial(mat.id!)}
+                                  title="مشاهده کاردکس (علت ورود/خروج و تغییرات موجودی)"
+                                  className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <FileSpreadsheet size={15} />
+                                </button>
+                              )}
                               {canAdjustStock && (
                                 <>
                                   <button
                                     onClick={() => handleQuickStepStock(mat, 1)}
                                     title="افزایش سریع ۱ واحد به موجودی"
-                                    className="p-1.5 text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                                    className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
                                   >
                                     <Plus size={14} />
                                   </button>
                                   <button
                                     onClick={() => handleQuickStepStock(mat, -1)}
                                     title="کاهش سریع ۱ واحد از موجودی"
-                                    className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                    className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                                   >
                                     <Minus size={14} />
                                   </button>
                                   <button
                                     onClick={() => onOpenAdjustModal(selectedWhFilter === 'all' ? undefined : selectedWhFilter, mat.id)}
                                     title="تعدیل و انبارگردانی دقیق"
-                                    className="p-1.5 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                                    className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
                                   >
                                     <ClipboardCheck size={15} />
                                   </button>
@@ -665,7 +791,7 @@ export default function WarehousesInventoryTab({
                                 <button
                                   onClick={onOpenNewTransfer}
                                   title="حواله انتقال این کالا"
-                                  className="p-1.5 text-slate-500 hover:text-teal-600 hover:bg-teal-50 rounded-lg transition-colors cursor-pointer"
+                                  className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-slate-500 hover:text-teal-600 hover:bg-teal-50 rounded-lg transition-colors cursor-pointer"
                                 >
                                   <ArrowLeftRight size={15} />
                                 </button>
@@ -674,7 +800,7 @@ export default function WarehousesInventoryTab({
                                 <button
                                   onClick={() => onEditMaterial(mat)}
                                   title="ویرایش کالا و موجودی انبارها"
-                                  className="p-1.5 text-slate-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                                  className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-slate-500 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
                                 >
                                   <Edit2 size={15} />
                                 </button>
@@ -683,7 +809,7 @@ export default function WarehousesInventoryTab({
                                 <button
                                   onClick={() => handleDeleteMaterial(mat.id)}
                                   title="حذف کالا"
-                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                  className="p-1.5 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                                 >
                                   <Trash2 size={15} />
                                 </button>
@@ -721,7 +847,9 @@ export default function WarehousesInventoryTab({
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {warehouses.map(wh => {
               const whValuation = valuationPerWarehouse.get(wh.id!) || 0;
-              const itemsCountInWh = warehouseStocks.filter(s => s.warehouseId === wh.id && s.quantity > 0).length;
+              const itemsCountInWh = rawMaterials.filter(
+                m => m.id && (stockMap.get(`${wh.id}_${m.id}`) || 0) > 0
+              ).length;
 
               return (
                 <div
@@ -941,6 +1069,15 @@ export default function WarehousesInventoryTab({
                         </td>
                         <td className="py-3 px-4 text-center">
                           <div className="flex items-center justify-center gap-1">
+                            {onSelectKardexMaterial && m.id && (
+                              <button
+                                onClick={() => onSelectKardexMaterial(m.id!)}
+                                title="مشاهده کاردکس کالا"
+                                className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
+                              >
+                                <FileSpreadsheet size={15} />
+                              </button>
+                            )}
                             {canEditMat && (
                               <button
                                 onClick={() => onEditMaterial(m)}
@@ -991,6 +1128,110 @@ export default function WarehousesInventoryTab({
           }
         }}
       />
+
+      {/* Explicit Confirmation Modal for Out-of-Scope Residual Stock Balances */}
+      {isOutOfScopeModalOpen && (
+        <div className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-xs" dir="rtl">
+          <div className="bg-white rounded-3xl max-w-2xl w-full max-h-[86dvh] flex flex-col p-5 sm:p-6 shadow-2xl border border-slate-200">
+            <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    موجودی‌های باقی‌مانده در انبارهای غیرمجاز یا حذف‌شده
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    مقادیر زیر در انبارهایی ثبت شده‌اند که دیگر برای کالای مربوطه مجاز نیستند. با تأیید شما، سند تعدیل در کاردکس ثبت و مانده آن‌ها صفر می‌شود.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsOutOfScopeModalOpen(false)}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto py-3 space-y-2">
+              {outOfScopeResidualEntries.length === 0 ? (
+                <div className="py-8 text-center text-xs text-slate-500">
+                  تمامی انبارها با محدوده مجاز کالاها هماهنگ هستند و مانده سرگردانی وجود ندارد.
+                </div>
+              ) : (
+                outOfScopeResidualEntries.map((entry) => (
+                  <div
+                    key={`${entry.warehouseId}_${entry.materialId}`}
+                    className="p-3 rounded-2xl border border-slate-200 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                        <span>{entry.materialName}</span>
+                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-rose-100 text-rose-700 font-bold">
+                          {entry.reasonLabel}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 mt-1">
+                        انبار: <strong className="text-slate-800">{entry.warehouseName}</strong>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`px-2.5 py-1 rounded-xl font-mono font-bold text-xs ${
+                          entry.quantity < 0
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}
+                        dir="ltr"
+                      >
+                        {entry.quantity > 0 ? `+${formatQuantityWithSubUnit(entry.quantity, entry.unit)}` : formatQuantityWithSubUnit(entry.quantity, entry.unit)}
+                      </span>
+                      {onSelectKardexMaterial && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsOutOfScopeModalOpen(false);
+                            onSelectKardexMaterial(entry.materialId);
+                          }}
+                          className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white border border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <FileSpreadsheet size={13} />
+                          <span>کاردکس</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="pt-4 border-t border-slate-100 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsOutOfScopeModalOpen(false)}
+                className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50 text-xs font-bold cursor-pointer"
+              >
+                بستن
+              </button>
+              {canAdjustStock && outOfScopeResidualEntries.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isCleaningOutOfScope}
+                  onClick={handleZeroOutResidualEntries}
+                  className="min-h-[40px] px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm cursor-pointer"
+                >
+                  {isCleaningOutOfScope
+                    ? 'در حال صفر کردن...'
+                    : `تأیید و صفر کردن ${outOfScopeResidualEntries.length} ردیف (با ثبت سند کاردکس)`}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

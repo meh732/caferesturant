@@ -1,21 +1,23 @@
-import React, { useState, useMemo } from 'react';
-import { db, StockTransaction, Warehouse, RawMaterial, StockTransactionType } from '../../lib/db';
+import React, { useState, useMemo, useEffect } from 'react';
+import { db, StockTransaction, Warehouse, RawMaterial, StockTransactionType, applyDeltaToWarehouseStock } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel } from '../../lib/utils';
+import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel, toSafeQty } from '../../lib/utils';
 import { format } from 'date-fns-jalali';
 import { 
   FileSpreadsheet, Search, Filter, ArrowDownRight, ArrowUpRight, 
-  ArrowLeftRight, Trash2, Edit2, ShoppingBag, Utensils, ClipboardCheck, AlertTriangle 
+  ArrowLeftRight, Trash2, Edit2, ShoppingBag, Utensils, ClipboardCheck, AlertTriangle, X
 } from 'lucide-react';
 
 interface StockKardexTabProps {
   initialMaterialId?: number;
+  initialWarehouseId?: number;
   canEdit?: boolean;
   canDelete?: boolean;
 }
 
 export default function StockKardexTab({
   initialMaterialId,
+  initialWarehouseId,
   canEdit = true,
   canDelete = true,
 }: StockKardexTabProps) {
@@ -23,13 +25,27 @@ export default function StockKardexTab({
   const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
   const transactions = useLiveQuery(() => db.stockTransactions.toArray()) || [];
 
-  const [selectedWarehouseId, setSelectedWarehouseId] = useState<number | 'all'>('all');
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<number | 'all'>(initialWarehouseId || 'all');
   const [selectedMaterialId, setSelectedMaterialId] = useState<number | 'all'>(initialMaterialId || 'all');
   const [selectedType, setSelectedType] = useState<StockTransactionType | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [kardexNotice, setKardexNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialMaterialId) {
+      setSelectedMaterialId(initialMaterialId);
+    }
+  }, [initialMaterialId]);
+
+  useEffect(() => {
+    if (initialWarehouseId) {
+      setSelectedWarehouseId(initialWarehouseId);
+    }
+  }, [initialWarehouseId]);
 
   const handleEditStockTx = async (tx: StockTransaction) => {
     if (!tx.id) return;
+    setKardexNotice(null);
     const isOut = tx.quantityChange < 0;
     const currentAbsQty = Math.abs(tx.quantityChange);
     const inputQty = window.prompt(
@@ -39,29 +55,20 @@ export default function StockKardexTab({
     if (inputQty === null) return;
     const parsedAbs = parseFloat(inputQty);
     if (isNaN(parsedAbs) || parsedAbs <= 0) {
-      alert('مقدار وارد شده معتبر نیست.');
+      setKardexNotice('مقدار وارد شده معتبر نیست.');
       return;
     }
     const newDesc = window.prompt('شرح سند کاردکس:', tx.description || '') ?? tx.description;
-    const newQtyChange = isOut ? -parsedAbs : parsedAbs;
-    const diff = Math.round((newQtyChange - tx.quantityChange) * 1000) / 1000;
+    const newQtyChange = toSafeQty(isOut ? -parsedAbs : parsedAbs);
+    const diff = toSafeQty(newQtyChange - tx.quantityChange);
 
-    if (diff !== 0) {
-      const st = await db.warehouseStocks
-        .where('[warehouseId+materialId]')
-        .equals([tx.warehouseId, tx.materialId])
-        .first();
-      if (st && st.id) {
-        await db.warehouseStocks.update(st.id, {
-          quantity: Math.round(((Number(st.quantity) || 0) + diff) * 1000) / 1000,
-          lastUpdated: new Date(),
-        });
-      }
+    if (Math.abs(diff) > 0.0001) {
+      await applyDeltaToWarehouseStock(tx.warehouseId, tx.materialId, diff);
     }
 
     await db.stockTransactions.update(tx.id, {
       quantityChange: newQtyChange,
-      quantityAfter: Math.round(((Number(tx.quantityBefore) || 0) + newQtyChange) * 1000) / 1000,
+      quantityAfter: toSafeQty((Number(tx.quantityBefore) || 0) + newQtyChange),
       totalCost: Math.round(parsedAbs * (tx.unitCost || 0)),
       description: newDesc,
     });
@@ -72,16 +79,7 @@ export default function StockKardexTab({
     if (!window.confirm(`آیا از حذف ردیف کاردکس «${tx.materialName}» و بازگردانی اثر آن روی موجودی انبار «${tx.warehouseName}» اطمینان دارید؟`)) {
       return;
     }
-    const st = await db.warehouseStocks
-      .where('[warehouseId+materialId]')
-      .equals([tx.warehouseId, tx.materialId])
-      .first();
-    if (st && st.id) {
-      await db.warehouseStocks.update(st.id, {
-        quantity: Math.round(((Number(st.quantity) || 0) - tx.quantityChange) * 1000) / 1000,
-        lastUpdated: new Date(),
-      });
-    }
+    await applyDeltaToWarehouseStock(tx.warehouseId, tx.materialId, -tx.quantityChange);
     await db.stockTransactions.delete(tx.id);
   };
 
@@ -175,6 +173,21 @@ export default function StockKardexTab({
 
   return (
     <div className="space-y-6">
+      {kardexNotice && (
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={15} className="shrink-0" />
+            <span>{kardexNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setKardexNotice(null)}
+            className="p-1 hover:bg-rose-100 rounded-lg cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
       
       {/* Top Aggregate Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

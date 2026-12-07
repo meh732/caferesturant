@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { db, Warehouse, RawMaterial, WarehouseStock, TransferItem, WarehouseTransfer, transferStock, updateWarehouseTransfer } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, ArrowLeftRight, Plus, Trash2, Save, AlertCircle, Calendar, Hash, User, CheckCircle2 } from 'lucide-react';
-import { formatCurrency } from '../../lib/utils';
+import { formatCurrency, toSafeQty } from '../../lib/utils';
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { acquireServerSyncHold } from '../../lib/serverSync';
 import DatePicker from "react-multi-date-picker";
@@ -23,7 +23,7 @@ export default function WarehouseTransferModal({
   onSuccess,
   initialTransfer,
 }: WarehouseTransferModalProps) {
-  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive).toArray()) || [];
+  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray()) || [];
   const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
   const warehouseStocks = useLiveQuery(() => db.warehouseStocks.toArray()) || [];
 
@@ -102,7 +102,7 @@ export default function WarehouseTransferModal({
     if (!sourceWarehouseId) return map;
     warehouseStocks
       .filter(s => s.warehouseId === sourceWarehouseId)
-      .forEach(s => map.set(s.materialId, s.quantity));
+      .forEach(s => map.set(s.materialId, toSafeQty((map.get(s.materialId) || 0) + (Number(s.quantity) || 0))));
     return map;
   }, [warehouseStocks, sourceWarehouseId]);
 

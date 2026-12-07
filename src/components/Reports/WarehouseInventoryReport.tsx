@@ -57,8 +57,11 @@ export default function WarehouseInventoryReport() {
       rawMaterials.forEach(mat => {
         if (!mat.id) return;
         if (!isMaterialVisibleInWarehouse(mat, whId)) return;
-        const stockRecord = warehouseStocks.find(s => s.warehouseId === whId && s.materialId === mat.id);
-        const qty = stockRecord ? toSafeQty(stockRecord.quantity) : 0;
+        const qty = toSafeQty(
+          warehouseStocks
+            .filter(s => s.warehouseId === whId && s.materialId === mat.id)
+            .reduce((sum, s) => sum + (Number(s.quantity) || 0), 0)
+        );
         const price = toSafeMoney(mat.weightedAveragePrice || mat.unitPrice || 0);
         const totalVal = Math.round(qty * price);
         const minAlert = toSafeQty(mat.minStockAlert);

@@ -699,6 +699,41 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
     return capEphemeralTableRows('systemNotifications', Array.from(byKey.values()));
   }
 
+  if (tableName === 'warehouseStocks') {
+    const byPair = new Map();
+    const processStocks = (list, isIncoming) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (!item) continue;
+        const idStr = item.id !== undefined ? String(item.id) : (item.tempId ? String(item.tempId) : '');
+        if (idStr && deletedSet.has(idStr)) continue;
+        const naturalKey = (item.warehouseId !== undefined && item.materialId !== undefined)
+          ? `${Number(item.warehouseId)}::${Number(item.materialId)}`
+          : (idStr ? `id:${idStr}` : JSON.stringify(item));
+        const prev = byPair.get(naturalKey);
+        if (!prev) {
+          byPair.set(naturalKey, compactRecordPayload(item));
+        } else {
+          // Same primary ID from incoming always wins; otherwise compare lastUpdated timestamp
+          const sameId = item.id !== undefined && prev.id !== undefined && String(item.id) === String(prev.id);
+          if (isIncoming && sameId) {
+            byPair.set(naturalKey, compactRecordPayload(item));
+          } else {
+            const prevTime = prev.lastUpdated ? new Date(prev.lastUpdated).getTime() : 0;
+            const nextTime = item.lastUpdated ? new Date(item.lastUpdated).getTime() : 0;
+            const pickIncoming = nextTime > prevTime || (nextTime === prevTime && (isIncoming || (Number(item.id) || 0) >= (Number(prev.id) || 0)));
+            if (pickIncoming) {
+              byPair.set(naturalKey, compactRecordPayload(item));
+            }
+          }
+        }
+      }
+    };
+    processStocks(existingArr, false);
+    processStocks(incomingArr, true);
+    return capEphemeralTableRows(tableName, Array.from(byPair.values()));
+  }
+
   const map = new Map();
 
   if (Array.isArray(existingArr)) {
