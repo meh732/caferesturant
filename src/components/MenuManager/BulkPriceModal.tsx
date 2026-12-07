@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Category, MenuItem } from '../../lib/db';
+import { acquireServerSyncHold } from '../../lib/serverSync';
 import {
   formatPosCurrency,
   getPosCurrencyLabel,
@@ -74,6 +75,10 @@ export default function BulkPriceModal({
   const [confirming, setConfirming] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    return acquireServerSyncHold('menu_bulk_price_modal');
+  }, []);
 
   const numericValue = useMemo(() => {
     const cleaned = valueInput.replace(/,/g, '').trim();

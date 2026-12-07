@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { db, Expense, ExpenseType, recordPurchaseStock, reversePurchaseStockForExpense, Warehouse, RawMaterial, BankAccount, CashBox, DEFAULT_RAW_MATERIAL_CATEGORIES } from '../../lib/db';
 import { processExpensePayment, reverseExpensePayment } from '../../lib/accountingServices';
 import { recordExpenseJournalEntry } from '../../lib/accountingJournalService';
@@ -7,6 +7,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { X, Save, ShoppingBag, Receipt, AlertCircle, Calendar, Hash, User, DollarSign, Layers, Building2, Package, Wallet, FileText, FolderPlus, Edit2 } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
+import { acquireServerSyncHold } from '../../lib/serverSync';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -93,8 +94,24 @@ export default function PurchaseExpenseModal({
   const [warehouseId, setWarehouseId] = useState<number | undefined>(undefined);
   const [materialId, setMaterialId] = useState<number | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  const lastSessionKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
+    return acquireServerSyncHold('purchase_expense_modal');
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      lastSessionKeyRef.current = null;
+      return;
+    }
+    const sessionKey = initialExpense?.id ? `edit:${initialExpense.id}` : `new:${defaultType}`;
+    if (lastSessionKeyRef.current === sessionKey) {
+      return;
+    }
+    lastSessionKeyRef.current = sessionKey;
+
     if (initialExpense) {
       setType(initialExpense.type);
       setTitle(initialExpense.title);

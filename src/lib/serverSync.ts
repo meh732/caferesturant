@@ -47,6 +47,34 @@ let hooksAttached = false;
 let eventSource: EventSource | null = null;
 let pushDebounceTimer: any = null;
 
+// Interactive edit protection: while modals/bulk editors are open, pause incoming background pulls
+// (outgoing local pushes still run immediately so other clients see saves right away).
+const activeSyncHolds = new Set<symbol>();
+let pendingPullAfterHold = false;
+
+export function acquireServerSyncHold(reason = 'ui_edit'): () => void {
+  const token = Symbol(reason);
+  activeSyncHolds.add(token);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeSyncHolds.delete(token);
+    if (activeSyncHolds.size === 0 && pendingPullAfterHold) {
+      pendingPullAfterHold = false;
+      if (typeof window !== 'undefined') {
+        setTimeout(() => {
+          void pullServerDbIfNewer();
+        }, 80);
+      }
+    }
+  };
+}
+
+export function getActiveSyncHoldCount(): number {
+  return activeSyncHolds.size;
+}
+
 // Track pending deleted item IDs to sync deletions to the server
 const pendingDeletedIds: Record<string, number[]> = {};
 // Track locally created/updated IDs not yet confirmed pushed to server
@@ -821,6 +849,7 @@ if (syncBroadcast) {
 // Convert Dates in object/array to Date objects
 function reviveDates(obj: any): any {
   if (obj === null || obj === undefined) return obj;
+  if (obj instanceof Date) return obj;
   if (typeof obj === 'string') {
     if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(obj)) {
       const d = new Date(obj);
@@ -835,6 +864,38 @@ function reviveDates(obj: any): any {
     result[key] = reviveDates(obj[key]);
   }
   return result;
+}
+
+// Fast structural equality check to avoid overwriting unchanged Dexie rows (which triggers useLiveQuery resets)
+function areSyncValuesEqual(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (a === null || a === undefined || b === null || b === undefined) {
+    return a === b;
+  }
+  if (a instanceof Date || b instanceof Date) {
+    const timeA = a instanceof Date ? a.getTime() : new Date(a).getTime();
+    const timeB = b instanceof Date ? b.getTime() : new Date(b).getTime();
+    return timeA === timeB;
+  }
+  if (typeof a !== typeof b) return false;
+  if (typeof a !== 'object') {
+    return Number.isNaN(a) && Number.isNaN(b);
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!areSyncValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+  const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!areSyncValuesEqual(a[k], b[k])) return false;
+  }
+  return true;
 }
 
 // Read entire local Dexie DB into a plain JSON object
@@ -1001,6 +1062,7 @@ export async function pushLocalDbToServer(): Promise<boolean> {
 let activeImportPromise: Promise<void> = Promise.resolve();
 
 // Import server data object into Dexie DB safely inside atomic per-table transactions
+// Only writes tables/rows that genuinely differ from local Dexie state to prevent unnecessary UI re-renders.
 export async function importServerDataToLocalDb(data: Record<string, any[]>): Promise<void> {
   if (!data || typeof data !== 'object') return;
 
@@ -1009,6 +1071,7 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
 
   activeImportPromise = activeImportPromise.then(async () => {
     setImportingServerData(true);
+    let anyTableChanged = false;
 
     try {
       for (const tableName of tableNames) {
@@ -1021,7 +1084,11 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
           const table = (db as any)[tableName];
           if (table) {
             try {
-              let revivedRecords = reviveDates(records).map((r: any) => sanitizeDbRecord(tableName, r));
+              let revivedRecords = reviveDates(records).map((r: any) => {
+                const sanitized = sanitizeDbRecord(tableName, r);
+                compactObjectInPlace(sanitized);
+                return sanitized;
+              });
 
               // Filter out any IDs that are currently pending deletion locally
               const localDeletedSet = new Set((pendingDeletedIds[tableName] || []).map(String));
@@ -1035,12 +1102,18 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
                   const mergedSettings = revivedRecords.reduce((acc: any, item: any) => ({ ...acc, ...item }), {});
                   mergedSettings.id = 1;
                   await db.transaction('rw', table, async () => {
-                    const existingKeys = await table.toCollection().primaryKeys();
-                    const extraKeys = existingKeys.filter((k: any) => k !== 1);
+                    const existingAll = await table.toArray();
+                    const existingOne = existingAll.find((r: any) => r.id === 1);
+                    const extraKeys = existingAll.map((r: any) => r.id).filter((k: any) => k !== 1);
+                    const needsPut = !existingOne || !areSyncValuesEqual(existingOne, mergedSettings);
                     if (extraKeys.length > 0) {
                       await table.bulkDelete(extraKeys);
+                      anyTableChanged = true;
                     }
-                    await table.put(mergedSettings);
+                    if (needsPut) {
+                      await table.put(mergedSettings);
+                      anyTableChanged = true;
+                    }
                   });
                 }
                 continue;
@@ -1063,20 +1136,41 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
               const protectedLocalIds = unsyncedUpsertIds[tableName] || new Set();
 
               await db.transaction('rw', table, async () => {
-                const existingKeys = await table.toCollection().primaryKeys();
+                const existingRecords = await table.toArray();
+                const existingMap = new Map<any, any>();
+                const existingKeys: any[] = [];
+                for (const ex of existingRecords) {
+                  if (ex && ex.id !== undefined) {
+                    existingMap.set(ex.id, ex);
+                    existingKeys.push(ex.id);
+                  }
+                }
+
                 const incomingKeySet = new Set(revivedRecords.map((r: any) => r.id).filter((id: any) => id !== undefined));
                 // Never delete local records that haven't finished pushing yet
                 const keysToDelete = existingKeys.filter((k: any) => !incomingKeySet.has(k) && !protectedLocalIds.has(k));
+
+                // Never overwrite local records that have unsynced local edits, and skip identical records
+                const candidateRecords = protectedLocalIds.size > 0
+                  ? revivedRecords.filter((r: any) => !protectedLocalIds.has(r.id))
+                  : revivedRecords;
+                const changedRecordsToPut = candidateRecords.filter((r: any) => {
+                  if (r?.id === undefined) return true;
+                  const existing = existingMap.get(r.id);
+                  return !existing || !areSyncValuesEqual(existing, r);
+                });
+
+                if (keysToDelete.length === 0 && changedRecordsToPut.length === 0) {
+                  return;
+                }
+
                 if (keysToDelete.length > 0) {
                   await table.bulkDelete(keysToDelete);
                 }
-                // Never overwrite local records that have unsynced local edits
-                const recordsToPut = protectedLocalIds.size > 0
-                  ? revivedRecords.filter((r: any) => !protectedLocalIds.has(r.id))
-                  : revivedRecords;
-                if (recordsToPut.length > 0) {
-                  await table.bulkPut(recordsToPut);
+                if (changedRecordsToPut.length > 0) {
+                  await table.bulkPut(changedRecordsToPut);
                 }
+                anyTableChanged = true;
               });
             } catch (tableErr) {
               console.warn(`[Sync] Warning replacing local table ${tableName}:`, tableErr);
@@ -1099,8 +1193,8 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
         }
       }
 
-      // Notify application UI
-      if (typeof window !== 'undefined') {
+      // Notify application UI only if local IndexedDB actually changed
+      if (anyTableChanged && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('arka_db_synced', { detail: { timestamp: Date.now() } }));
       }
     } catch (e) {
@@ -1189,6 +1283,12 @@ export function attachSyncHooks() {
 export async function pullServerDbIfNewer(): Promise<boolean> {
   if (isLocalDbIndependent() || isSyncing || isPushing || isImportingServerData) return false;
 
+  // Defer background pulls while an interactive editing modal/bulk-selection is open
+  if (activeSyncHolds.size > 0) {
+    pendingPullAfterHold = true;
+    return false;
+  }
+
   // Never pull & overwrite if there are unpushed local changes or a recent local write
   if (pendingPushQueued || pushDebounceTimer !== null || (Date.now() - lastLocalMutationAt < 2500)) {
     if (pendingPushQueued && !isPushing && pushDebounceTimer === null) {
@@ -1207,8 +1307,15 @@ export async function pullServerDbIfNewer(): Promise<boolean> {
       return false;
     }
 
-    // Abort pull if user made any local changes while version check was in flight
-    if (localMutationSeq !== seqAtPullStart || pendingPushQueued || isPushing || pushDebounceTimer !== null) {
+    // Abort pull if user made local changes or opened an editing modal while version check was in flight
+    if (
+      activeSyncHolds.size > 0 ||
+      localMutationSeq !== seqAtPullStart ||
+      pendingPushQueued ||
+      isPushing ||
+      pushDebounceTimer !== null
+    ) {
+      if (activeSyncHolds.size > 0) pendingPullAfterHold = true;
       isSyncing = false;
       return false;
     }
@@ -1219,8 +1326,16 @@ export async function pullServerDbIfNewer(): Promise<boolean> {
     if (serverVersion !== knownServerVersion) {
       const syncRes = await serverFetch('/api/db/sync', { signal: safeTimeoutSignal(8000) });
       if (syncRes.ok) {
-        // Abort pull if user made any local changes while sync payload was downloading
-        if (localMutationSeq !== seqAtPullStart || pendingPushQueued || isPushing || pushDebounceTimer !== null || (Date.now() - lastLocalMutationAt < 2500)) {
+        // Abort pull if user made local changes or opened an editing modal while payload was downloading
+        if (
+          activeSyncHolds.size > 0 ||
+          localMutationSeq !== seqAtPullStart ||
+          pendingPushQueued ||
+          isPushing ||
+          pushDebounceTimer !== null ||
+          (Date.now() - lastLocalMutationAt < 2500)
+        ) {
+          if (activeSyncHolds.size > 0) pendingPullAfterHold = true;
           isSyncing = false;
           return false;
         }
@@ -1284,7 +1399,7 @@ function setupLiveSseConnection() {
             }
           });
         } else if (payload?.type === 'DB_CHANGED') {
-          if (payload.version !== knownServerVersion) {
+          if (typeof payload.version === 'number' && payload.version > knownServerVersion) {
             pullServerDbIfNewer();
           }
         }

@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { RawMaterial, Warehouse } from '../../lib/db';
+import { acquireServerSyncHold } from '../../lib/serverSync';
 import {
   applyBulkMaterialWarehouseAssignments,
   areWarehouseScopesEqual,
@@ -59,9 +60,35 @@ export default function MaterialWarehouseAssignmentModal({
 
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
+  // Pause background server sync pulls while user is selecting items inside this modal
+  // (outgoing saves still push to server immediately on Save).
   useEffect(() => {
     if (!isOpen) return;
+    return acquireServerSyncHold('material_warehouse_assignment');
+  }, [isOpen]);
+
+  // Initialize modal state strictly on false -> true transition so ticks/drafts NEVER wipe while open
+  useEffect(() => {
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) {
+      // Only fill activeWarehouseId if warehouses finished loading after open
+      if (activeWarehouseId === 0 && warehouses.length > 0) {
+        const firstValidWh =
+          initialWarehouseId && warehouses.some((w) => w.id === initialWarehouseId)
+            ? initialWarehouseId
+            : warehouses[0]?.id || 0;
+        setActiveWarehouseId(firstValidWh);
+        setBulkWarehouseIds((prev) => (prev.length === 0 && firstValidWh ? [firstValidWh] : prev));
+      }
+      return;
+    }
+
+    wasOpenRef.current = true;
 
     const firstValidWh =
       initialWarehouseId && warehouses.some((w) => w.id === initialWarehouseId)
@@ -86,7 +113,7 @@ export default function MaterialWarehouseAssignmentModal({
       }
     });
     setDraftScopes(initialDraft);
-  }, [isOpen, initialWarehouseId, warehouses, rawMaterials]);
+  }, [isOpen, initialWarehouseId, warehouses, rawMaterials, activeWarehouseId]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();

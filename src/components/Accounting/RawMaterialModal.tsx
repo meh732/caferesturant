@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { db, RawMaterial, Warehouse, adjustWarehouseStock, DEFAULT_RAW_MATERIAL_CATEGORIES, ensureDefaultRawMaterialCategories } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, Package, Save, AlertCircle, DollarSign, FolderPlus, Edit2, Plus, Minus, Trash2, Building2, Check, EyeOff } from 'lucide-react';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { normalizeAllowedWarehouseIds } from '../../lib/warehouseVisibility';
-import { triggerServerDbSync } from '../../lib/serverSync';
+import { acquireServerSyncHold, triggerServerDbSync } from '../../lib/serverSync';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
 
 interface RawMaterialModalProps {
@@ -58,9 +58,24 @@ export default function RawMaterialModal({
   }, [dbCategories.length]);
 
   const [error, setError] = useState<string | null>(null);
+  const lastInitKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
+    return acquireServerSyncHold('raw_material_modal');
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      lastInitKeyRef.current = null;
+      return;
+    }
+    const sessionKey = initialMaterial?.id ? `edit:${initialMaterial.id}` : 'new';
+    if (lastInitKeyRef.current === sessionKey) {
+      return;
+    }
+    lastInitKeyRef.current = sessionKey;
+
     if (initialMaterial) {
       setName(initialMaterial.name);
       setCode(initialMaterial.code);

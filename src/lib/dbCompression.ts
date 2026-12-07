@@ -12,6 +12,7 @@ const ARRAY_PRESERVE_KEYS = new Set([
   'permissions',
   'attachments',
   'changes',
+  'allowedWarehouseIds',
 ]);
 
 /**

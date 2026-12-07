@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db, Warehouse, RawMaterial, adjustWarehouseStock } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { X, ClipboardCheck, Save, AlertCircle, TrendingDown, TrendingUp } from 'lucide-react';
 import { formatQuantityWithSubUnit } from '../../lib/utils';
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
+import { acquireServerSyncHold } from '../../lib/serverSync';
 
 interface WarehouseStockAdjustModalProps {
   isOpen: boolean;
@@ -27,19 +28,30 @@ export default function WarehouseStockAdjustModal({
   const [actualQuantity, setActualQuantity] = useState<number | undefined>(undefined);
   const [reason, setReason] = useState('انبارگردانی و تطبیق موجودی فیزیکی');
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (isOpen) {
-      if (defaultWarehouseId) setWarehouseId(defaultWarehouseId);
-      else if (warehouses.length > 0) setWarehouseId(warehouses[0].id);
+    if (!isOpen) return;
+    return acquireServerSyncHold('warehouse_stock_adjust_modal');
+  }, [isOpen]);
 
-      if (defaultMaterialId) setMaterialId(defaultMaterialId);
-      else if (rawMaterials.length > 0) setMaterialId(rawMaterials[0].id);
-
-      setActualQuantity(undefined);
-      setReason('انبارگردانی و تطبیق موجودی فیزیکی');
-      setError(null);
+  useEffect(() => {
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
     }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
+    if (defaultWarehouseId) setWarehouseId(defaultWarehouseId);
+    else if (warehouses.length > 0) setWarehouseId(warehouses[0].id);
+
+    if (defaultMaterialId) setMaterialId(defaultMaterialId);
+    else if (rawMaterials.length > 0) setMaterialId(rawMaterials[0].id);
+
+    setActualQuantity(undefined);
+    setReason('انبارگردانی و تطبیق موجودی فیزیکی');
+    setError(null);
   }, [isOpen, defaultWarehouseId, defaultMaterialId, warehouses.length, rawMaterials.length]);
 
   const visibleMaterials = useMemo(() => {

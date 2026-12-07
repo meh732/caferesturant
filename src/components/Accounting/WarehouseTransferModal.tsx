@@ -4,6 +4,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { X, ArrowLeftRight, Plus, Trash2, Save, AlertCircle, Calendar, Hash, User, CheckCircle2 } from 'lucide-react';
 import { formatCurrency } from '../../lib/utils';
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
+import { acquireServerSyncHold } from '../../lib/serverSync';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -43,6 +44,11 @@ export default function WarehouseTransferModal({
 
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    return acquireServerSyncHold('warehouse_transfer_modal');
+  }, [isOpen]);
 
   // Set default warehouses
   useEffect(() => {
