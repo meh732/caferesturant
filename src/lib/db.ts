@@ -316,6 +316,7 @@ export interface StockTransaction {
   totalCost: number; // ارزش ریالی کل تراکنش
   referenceId: string; // شماره فاکتور خرید / حواله / شماره سفارش فروش
   referenceType: 'expense_purchase' | 'transfer' | 'order_sale' | 'adjustment';
+  orderId?: number; // شناسه دقیق فاکتور فروش برای بازگشت دقیق انبار بدون خطا
   description: string;
   date: Date;
   createdAt: Date;
@@ -2899,6 +2900,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
           totalCost: Math.round(lineCost),
           referenceId: String(order.invoiceNumber || order.id || 'فروش'),
           referenceType: 'order_sale',
+          orderId: order.id,
           description: `مصرف در سفارش فروش #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
           date: order.createdAt || new Date(),
           createdAt: new Date()
@@ -2979,6 +2981,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
           totalCost: Math.round(lineCost),
           referenceId: String(order.invoiceNumber || order.id || 'فروش'),
           referenceType: 'order_sale',
+          orderId: order.id,
           description: `کسر مصرف در فروش #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
           date: order.createdAt || new Date(),
           createdAt: new Date()
@@ -3011,23 +3014,146 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
  * Restores raw material inventory when a sales order is deleted or updated.
  */
 export async function restoreProductionStockForOrder(order: Order, reason = 'لغو/ابطال فاکتور فروش'): Promise<void> {
-  if (!order || !order.items || order.items.length === 0) return;
+  if (!order) return;
+
+  const refStr = String(order.invoiceNumber || order.id || '').trim();
+  const orderTimeMs = order.createdAt ? new Date(order.createdAt).getTime() : 0;
+
+  // 1. Primary (Source of Truth): Reverse exact un-restored stockTransactions recorded for this order.
+  // This remains 100% accurate even if recipes, active flags, or default warehouses changed after the sale,
+  // and is completely idempotent if called more than once.
+  const allSaleTxs = await db.stockTransactions.where('referenceType').equals('order_sale').toArray();
+
+  let sameInvoiceCount = 0;
+  if (order.invoiceNumber) {
+    sameInvoiceCount = await db.orders.where('invoiceNumber').equals(order.invoiceNumber).count();
+  }
+
+  const matchedTxs = allSaleTxs.filter((stx) => {
+    if (stx.orderId !== undefined) {
+      return order.id !== undefined && Number(stx.orderId) === Number(order.id);
+    }
+    if (!refStr || stx.referenceId !== refStr) return false;
+    if (sameInvoiceCount > 1) {
+      if (order.productionWarehouseId && Number(stx.warehouseId) !== Number(order.productionWarehouseId)) {
+        return false;
+      }
+      if (orderTimeMs > 0) {
+        const stxTimeMs = stx.date ? new Date(stx.date).getTime() : 0;
+        if (stx.type === 'sale_production_out') {
+          return Math.abs(stxTimeMs - orderTimeMs) <= 120_000;
+        }
+        return stxTimeMs >= orderTimeMs - 5_000;
+      }
+    }
+    return true;
+  });
+
+  if (matchedTxs.length > 0) {
+    const [allWh, allMats] = await Promise.all([db.warehouses.toArray(), db.rawMaterials.toArray()]);
+    const whMap = new Map<number, Warehouse>();
+    allWh.forEach(w => { if (w.id) whMap.set(Number(w.id), w); });
+    const matMap = new Map<number, RawMaterial>();
+    allMats.forEach(m => { if (m.id) matMap.set(Number(m.id), m); });
+
+    const groups = new Map<string, {
+      warehouseId: number;
+      materialId: number;
+      netChange: number;
+      lastTx: StockTransaction;
+    }>();
+
+    for (const stx of matchedTxs) {
+      const key = `${Number(stx.warehouseId)}::${Number(stx.materialId)}`;
+      const existing = groups.get(key);
+      if (existing) {
+        existing.netChange += Number(stx.quantityChange) || 0;
+        existing.lastTx = stx;
+      } else {
+        groups.set(key, {
+          warehouseId: Number(stx.warehouseId),
+          materialId: Number(stx.materialId),
+          netChange: Number(stx.quantityChange) || 0,
+          lastTx: stx
+        });
+      }
+    }
+
+    for (const grp of groups.values()) {
+      // Negative netChange means net stock is still deducted for this order
+      if (grp.netChange >= -0.0001) continue;
+      const qtyToRestore = Math.round((-grp.netChange) * 1000) / 1000;
+      if (qtyToRestore <= 0) continue;
+
+      const existingStock = await db.warehouseStocks
+        .where('[warehouseId+materialId]')
+        .equals([grp.warehouseId, grp.materialId])
+        .first();
+
+      const prevQty = existingStock ? Number(existingStock.quantity) : 0;
+      const newQty = Math.round((prevQty + qtyToRestore) * 1000) / 1000;
+
+      if (existingStock && existingStock.id) {
+        await db.warehouseStocks.update(existingStock.id, {
+          quantity: newQty,
+          lastUpdated: new Date()
+        });
+      } else {
+        await db.warehouseStocks.add({
+          warehouseId: grp.warehouseId,
+          materialId: grp.materialId,
+          quantity: newQty,
+          lastUpdated: new Date()
+        });
+      }
+
+      const wh = whMap.get(grp.warehouseId);
+      const liveMat = matMap.get(grp.materialId);
+      const unitCost = liveMat
+        ? (Number(liveMat.weightedAveragePrice) || Number(liveMat.unitPrice) || Number(grp.lastTx.unitCost) || 0)
+        : (Number(grp.lastTx.unitCost) || 0);
+
+      await db.stockTransactions.add({
+        warehouseId: grp.warehouseId,
+        warehouseName: wh?.name || grp.lastTx.warehouseName,
+        materialId: grp.materialId,
+        materialName: liveMat?.name || grp.lastTx.materialName,
+        unit: liveMat?.unit || grp.lastTx.unit,
+        type: 'manual_adjust',
+        quantityChange: qtyToRestore,
+        quantityBefore: prevQty,
+        quantityAfter: newQty,
+        unitCost,
+        totalCost: Math.round(qtyToRestore * unitCost),
+        referenceId: refStr || String(order.id || ''),
+        referenceType: 'order_sale',
+        orderId: order.id,
+        description: `بازگشت به انبار بابت ${reason} فاکتور #${order.invoiceNumber || ''} (${liveMat?.name || grp.lastTx.materialName})`,
+        date: new Date(),
+        createdAt: new Date()
+      });
+    }
+
+    triggerServerDbSync(200);
+    return;
+  }
+
+  // 2. Fallback for legacy orders with no recorded stockTransactions
+  if (!order.items || order.items.length === 0) return;
 
   // Resolve target warehouse identically to deductProductionStockForOrder
-  let whId = order.productionWarehouseId;
   let productionWh: Warehouse | undefined;
-  if (whId) {
-    productionWh = await db.warehouses.get(whId);
+  if (order.productionWarehouseId) {
+    productionWh = await db.warehouses.get(Number(order.productionWarehouseId));
   }
   if (!productionWh) {
     const allWh = await db.warehouses.toArray();
-    productionWh = allWh.find(w => Boolean(w.isProductionDefault) && Boolean(w.isActive) !== false);
-    if (!productionWh) {
-      productionWh = allWh.find(w => w.type === 'kitchen_production' || w.type === 'central');
-    }
-    if (!productionWh && allWh.length > 0) {
-      productionWh = allWh[0];
-    }
+    productionWh = allWh.find(w => Boolean(w.isProductionDefault) && w.isActive !== false)
+      || allWh.find(w => Boolean(w.isProductionDefault))
+      || allWh.find(w => w.type === 'kitchen_production' && w.isActive !== false)
+      || allWh.find(w => w.type === 'kitchen_production')
+      || allWh.find(w => w.isActive !== false)
+      || allWh[0];
   }
 
   if (!productionWh || !productionWh.id) return;
@@ -3060,12 +3186,17 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
       });
     }
     if (!recipe && cleanItemName) {
-      if (cleanItemName.includes('پیتزا')) {
+      if (cleanItemName.includes('پیتزا') || cleanItemName.includes('pizza')) {
         recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('پیتزا') && r.isActive !== false);
-      } else if (cleanItemName.includes('کباب') || cleanItemName.includes('چلو') || cleanItemName.includes('جوجه')) {
-        recipe = allRecipes.find(r => (normalizePersianText(r.menuItemName).includes('کباب') || normalizePersianText(r.menuItemName).includes('جوجه')) && r.isActive !== false);
-      } else if (cleanItemName.includes('برگر') || cleanItemName.includes('ساندویچ')) {
+      } else if (cleanItemName.includes('برگر') || cleanItemName.includes('burger')) {
         recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false);
+      } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
+        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false);
+      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه') || cleanItemName.includes('نون')) {
+        recipe = allRecipes.find(r => {
+          const rNorm = normalizePersianText(r.menuItemName);
+          return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false;
+        });
       }
     }
 
@@ -3121,6 +3252,7 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
           totalCost: Math.round(lineCost),
           referenceId: String(order.invoiceNumber || order.id || ''),
           referenceType: 'order_sale',
+          orderId: order.id,
           description: `بازگشت به انبار بابت ${reason} فاکتور #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
           date: new Date(),
           createdAt: new Date()
@@ -3133,14 +3265,18 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
       });
 
       if (!directMat && cleanItemName) {
-        if (cleanItemName.includes('کباب') || cleanItemName.includes('برگ') || cleanItemName.includes('چنجه')) {
-          directMat = materialsList.find(m => normalizePersianText(m.name).includes('گوشت'));
-        } else if (cleanItemName.includes('جوجه') || cleanItemName.includes('مرغ') || cleanItemName.includes('شنیسل')) {
-          directMat = materialsList.find(m => normalizePersianText(m.name).includes('مرغ'));
-        } else if (cleanItemName.includes('پیتزا') || cleanItemName.includes('لازانیا')) {
-          directMat = materialsList.find(m => normalizePersianText(m.name).includes('پنیر'));
-        } else if (cleanItemName.includes('نوشابه') || cleanItemName.includes('دوغ') || cleanItemName.includes('دلستر')) {
-          directMat = materialsList.find(m => normalizePersianText(m.name).includes('نوشابه') || normalizePersianText(m.name).includes('دوغ'));
+        if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
+          directMat = materialsList.find(m => {
+            const mNorm = normalizePersianText(m.name);
+            return mNorm.includes('مرغ') || mNorm.includes('جوجه');
+          });
+        } else if (cleanItemName.includes('گوشت') || cleanItemName.includes('کباب') || cleanItemName.includes('کوبیده')) {
+          directMat = materialsList.find(m => {
+            const mNorm = normalizePersianText(m.name);
+            return mNorm.includes('گوشت') || mNorm.includes('کباب');
+          });
+        } else if (cleanItemName.includes('برنج') || cleanItemName.includes('چلو')) {
+          directMat = materialsList.find(m => normalizePersianText(m.name).includes('برنج'));
         }
       }
 
@@ -3187,6 +3323,7 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
           totalCost: Math.round(lineCost),
           referenceId: String(order.invoiceNumber || order.id || ''),
           referenceType: 'order_sale',
+          orderId: order.id,
           description: `بازگشت به انبار بابت ${reason} فاکتور #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
           date: new Date(),
           createdAt: new Date()
@@ -3194,6 +3331,8 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
       }
     }
   }
+
+  triggerServerDbSync(200);
 }
 
 /**
@@ -3203,11 +3342,12 @@ export async function deleteOrderAndRestoreStock(orderId: number, reason = 'اب
   const order = await db.orders.get(orderId);
   if (!order) return false;
 
-  if (order.status === 'paid') {
+  if (order.status !== 'cancelled') {
     await restoreProductionStockForOrder(order, reason);
   }
 
   await db.orders.delete(orderId);
+  triggerServerDbSync(200);
   return true;
 }
 
@@ -3218,8 +3358,8 @@ export async function updateOrderAndSyncStock(orderId: number, updatedFields: Pa
   const existingOrder = await db.orders.get(orderId);
   if (!existingOrder) return null;
 
-  // Step 1: Restore stock for previous items if paid
-  if (existingOrder.status === 'paid') {
+  // Step 1: Restore stock for previous items if not cancelled
+  if (existingOrder.status !== 'cancelled') {
     await restoreProductionStockForOrder(existingOrder, 'ویرایش مجدد');
   }
 
@@ -3257,10 +3397,14 @@ export async function updateOrderAndSyncStock(orderId: number, updatedFields: Pa
 
   // Step 4: Re-apply stock deduction if status is paid
   if (mergedOrder.status === 'paid') {
-    const { totalCOGS } = await deductProductionStockForOrder(mergedOrder);
+    const { totalCOGS, productionWarehouseId } = await deductProductionStockForOrder(mergedOrder);
     mergedOrder.cogsAmount = totalCOGS;
+    if (productionWarehouseId) {
+      mergedOrder.productionWarehouseId = productionWarehouseId;
+    }
   }
 
+  triggerServerDbSync(200);
   return mergedOrder;
 }
 
