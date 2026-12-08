@@ -714,17 +714,15 @@ function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tab
         if (!prev) {
           byPair.set(naturalKey, compactRecordPayload(item));
         } else {
-          // Same primary ID from incoming always wins; otherwise compare lastUpdated timestamp
+          // Compare lastUpdated timestamp first so an older stale retry never overwrites a newer stock balance
           const sameId = item.id !== undefined && prev.id !== undefined && String(item.id) === String(prev.id);
-          if (isIncoming && sameId) {
+          const prevTime = prev.lastUpdated ? new Date(prev.lastUpdated).getTime() : 0;
+          const nextTime = item.lastUpdated ? new Date(item.lastUpdated).getTime() : 0;
+          const pickIncoming =
+            nextTime > prevTime ||
+            (nextTime === prevTime && (sameId || isIncoming || (Number(item.id) || 0) >= (Number(prev.id) || 0)));
+          if (pickIncoming) {
             byPair.set(naturalKey, compactRecordPayload(item));
-          } else {
-            const prevTime = prev.lastUpdated ? new Date(prev.lastUpdated).getTime() : 0;
-            const nextTime = item.lastUpdated ? new Date(item.lastUpdated).getTime() : 0;
-            const pickIncoming = nextTime > prevTime || (nextTime === prevTime && (isIncoming || (Number(item.id) || 0) >= (Number(prev.id) || 0)));
-            if (pickIncoming) {
-              byPair.set(naturalKey, compactRecordPayload(item));
-            }
           }
         }
       }
@@ -985,72 +983,83 @@ app.get('/api/db/sync', (req, res) => {
   });
 });
 
+let syncWriteMutex = Promise.resolve();
+function runSerializedSyncWrite(task) {
+  const next = syncWriteMutex.then(task, task);
+  syncWriteMutex = next.catch(() => {});
+  return next;
+}
+
 app.post('/api/db/sync', async (req, res) => {
   try {
-    const payload = req.body || {};
-    const clientData = payload.data || {};
-    const deleted = payload.deleted || {};
-    const replaceAll = payload.replaceAll === true;
+    const result = await runSerializedSyncWrite(async () => {
+      const payload = req.body || {};
+      const clientData = payload.data || {};
+      const deleted = payload.deleted || {};
+      const replaceAll = payload.replaceAll === true;
 
-    if (clientData && typeof clientData === 'object') {
-      if (replaceAll) {
-        // Save a safety snapshot before full replace/restore
-        if (isPostgresActive()) {
-          await recordPgBackupSnapshot('pre_restore_auto', serverDbState).catch(() => {});
-        }
-        const replacedData = {};
-        for (const [tableName, rows] of Object.entries(clientData)) {
-          if (tableName === 'isRawClean' || tableName === 'version' || tableName === 'exportedAt' || tableName === 'data' || tableName === 'storageEngine' || tableName === 'database') continue;
-          if (Array.isArray(rows)) {
-            replacedData[tableName] = rows;
+      if (clientData && typeof clientData === 'object') {
+        if (replaceAll) {
+          // Save a safety snapshot before full replace/restore
+          if (isPostgresActive()) {
+            await recordPgBackupSnapshot('pre_restore_auto', serverDbState).catch(() => {});
           }
-        }
-        serverDbState.data = replacedData;
-        ensureDefaultSeedData(serverDbState);
-        serverDbState.version = (serverDbState.version || 0) + 100;
-        serverDbState.lastUpdated = Date.now();
-        await saveServerDb({ fullReplace: true, recordSnapshotType: 'ui_restore_commit' });
-        broadcastDbChange();
-      } else {
-        const allTableNames = new Set([
-          ...Object.keys(serverDbState.data || {}),
-          ...Object.keys(clientData),
-          ...Object.keys(deleted)
-        ]);
-        const changedTables = {};
-
-        for (const tableName of allTableNames) {
-          if (tableName === 'isRawClean') continue;
-          const incomingTable = clientData[tableName];
-          const existingTable = serverDbState.data[tableName] || [];
-          const deletedIds = deleted[tableName] || [];
-
-          // If client sent table or deletions, merge them
-          if (Array.isArray(incomingTable) || deletedIds.length > 0) {
-            const merged = mergeTableData(existingTable, incomingTable, deletedIds, tableName);
-            serverDbState.data[tableName] = merged;
-            changedTables[tableName] = merged;
+          const replacedData = {};
+          for (const [tableName, rows] of Object.entries(clientData)) {
+            if (tableName === 'isRawClean' || tableName === 'version' || tableName === 'exportedAt' || tableName === 'data' || tableName === 'storageEngine' || tableName === 'database') continue;
+            if (Array.isArray(rows)) {
+              replacedData[tableName] = rows;
+            }
           }
-        }
+          serverDbState.data = replacedData;
+          ensureDefaultSeedData(serverDbState);
+          serverDbState.version = (serverDbState.version || 0) + 100;
+          serverDbState.lastUpdated = Date.now();
+          await saveServerDb({ fullReplace: true, recordSnapshotType: 'ui_restore_commit' });
+          broadcastDbChange();
+        } else {
+          const allTableNames = new Set([
+            ...Object.keys(serverDbState.data || {}),
+            ...Object.keys(clientData),
+            ...Object.keys(deleted)
+          ]);
+          const changedTables = {};
 
-        if (Array.isArray(serverDbState.data.users) && serverDbState.data.users.length > 0) {
-          delete serverDbState.data.isRawClean;
-        }
+          for (const tableName of allTableNames) {
+            if (tableName === 'isRawClean') continue;
+            const incomingTable = clientData[tableName];
+            const existingTable = serverDbState.data[tableName] || [];
+            const deletedIds = deleted[tableName] || [];
 
-        serverDbState.version = (serverDbState.version || 0) + 1;
-        serverDbState.lastUpdated = Date.now();
-        await saveServerDb({ changedTables, deletedMap: deleted });
-        broadcastDbChange();
+            // If client sent table or deletions, merge them
+            if (Array.isArray(incomingTable) || deletedIds.length > 0) {
+              const merged = mergeTableData(existingTable, incomingTable, deletedIds, tableName);
+              serverDbState.data[tableName] = merged;
+              changedTables[tableName] = merged;
+            }
+          }
+
+          if (Array.isArray(serverDbState.data.users) && serverDbState.data.users.length > 0) {
+            delete serverDbState.data.isRawClean;
+          }
+
+          serverDbState.version = (serverDbState.version || 0) + 1;
+          serverDbState.lastUpdated = Date.now();
+          await saveServerDb({ changedTables, deletedMap: deleted });
+          broadcastDbChange();
+        }
       }
-    }
 
-    res.json({
-      status: 'ok',
-      version: serverDbState.version,
-      lastUpdated: serverDbState.lastUpdated,
-      storageEngine: isPostgresActive() ? 'postgresql' : 'json-fallback',
-      isRawClean: !!(serverDbState.data && serverDbState.data.isRawClean === true)
+      return {
+        status: 'ok',
+        version: serverDbState.version,
+        lastUpdated: serverDbState.lastUpdated,
+        storageEngine: isPostgresActive() ? 'postgresql' : 'json-fallback',
+        isRawClean: !!(serverDbState.data && serverDbState.data.isRawClean === true)
+      };
     });
+
+    res.json(result);
   } catch (err) {
     res.status(500).json({ error: 'Failed to sync database', details: String(err) });
   }
@@ -1058,9 +1067,10 @@ app.post('/api/db/sync', async (req, res) => {
 
 app.post('/api/db/reset', async (req, res) => {
   try {
-    if (isPostgresActive()) {
-      await recordPgBackupSnapshot('pre_reset_safety', serverDbState).catch(() => {});
-    }
+    await runSerializedSyncWrite(async () => {
+      if (isPostgresActive()) {
+        await recordPgBackupSnapshot('pre_reset_safety', serverDbState).catch(() => {});
+      }
     serverDbState = {
       version: (serverDbState.version || 0) + 1,
       lastUpdated: Date.now(),
@@ -1098,8 +1108,9 @@ app.post('/api/db/reset', async (req, res) => {
         fiscalYears: []
       }
     };
-    await saveServerDb({ fullReplace: true, recordSnapshotType: 'post_reset' });
-    broadcastDbChange(true);
+      await saveServerDb({ fullReplace: true, recordSnapshotType: 'post_reset' });
+      broadcastDbChange(true);
+    });
     res.json({ status: 'ok', message: 'Central server database reset successful to 100% raw clean state' });
   } catch (err) {
     res.status(500).json({ error: 'Failed to reset database', details: String(err) });

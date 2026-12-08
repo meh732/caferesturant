@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { db, Warehouse, RawMaterial, WarehouseStock, adjustWarehouseStock, zeroOutResidualWarehouseStocks } from '../../lib/db';
+import { db, Warehouse, RawMaterial, WarehouseStock, stepWarehouseStockDelta, zeroOutResidualWarehouseStocks } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel, toSafeQty } from '../../lib/utils';
 import { useAuth } from '../../context/AuthContext';
@@ -296,12 +296,10 @@ export default function WarehousesInventoryTab({
           warehouses.find(w => isMaterialVisibleInWarehouse(mat, w.id)) ||
           warehouses[0];
     if (!targetWh?.id) return;
-    const cur = stockMap.get(`${targetWh.id}_${mat.id}`) || 0;
-    const next = Math.max(0, Math.round((cur + delta) * 1000) / 1000);
-    await adjustWarehouseStock({
+    await stepWarehouseStockDelta({
       warehouseId: targetWh.id,
       materialId: mat.id,
-      newQuantity: next,
+      delta,
       reason: delta > 0 ? `افزایش سریع موجودی (${mat.name})` : `کاهش سریع موجودی (${mat.name})`,
       referenceId: 'QUICK-ADJ',
     });

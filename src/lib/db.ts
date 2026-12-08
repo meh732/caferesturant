@@ -2224,6 +2224,7 @@ export async function resetDatabaseToRawCleanStateLocally(): Promise<void> {
       localStorage.removeItem('arka_user');
       localStorage.removeItem('arka_lan_ip');
       localStorage.removeItem('arka_last_read_chat_time');
+      localStorage.removeItem('arka_sync_outbox_v1');
       localStorage.setItem('user_wants_raw_clean', 'true');
     } catch (e) {}
 
@@ -2385,18 +2386,20 @@ export async function upsertConsolidatedWarehouseStock(
   const matId = Number(materialId);
   const { row, totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(whId, matId);
   const newQty = safeRoundStockQty(nextQuantity);
+  const prevMs = row?.lastUpdated ? new Date(row.lastUpdated).getTime() : 0;
+  const monotonicUpdated = new Date(Math.max(Date.now(), prevMs + 1));
 
   if (row && row.id !== undefined) {
     await db.warehouseStocks.update(row.id, {
       quantity: newQty,
-      lastUpdated: new Date(),
+      lastUpdated: monotonicUpdated,
     });
   } else {
     await db.warehouseStocks.add({
       warehouseId: whId,
       materialId: matId,
       quantity: newQty,
-      lastUpdated: new Date(),
+      lastUpdated: monotonicUpdated,
     });
   }
 
@@ -2415,18 +2418,20 @@ export async function applyDeltaToWarehouseStock(
   const matId = Number(materialId);
   const { row, totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(whId, matId);
   const newQty = safeRoundStockQty(prevQty + (Number(delta) || 0));
+  const prevMs = row?.lastUpdated ? new Date(row.lastUpdated).getTime() : 0;
+  const monotonicUpdated = new Date(Math.max(Date.now(), prevMs + 1));
 
   if (row && row.id !== undefined) {
     await db.warehouseStocks.update(row.id, {
       quantity: newQty,
-      lastUpdated: new Date(),
+      lastUpdated: monotonicUpdated,
     });
   } else {
     await db.warehouseStocks.add({
       warehouseId: whId,
       materialId: matId,
       quantity: newQty,
-      lastUpdated: new Date(),
+      lastUpdated: monotonicUpdated,
     });
   }
 
@@ -3495,39 +3500,99 @@ export async function adjustWarehouseStock(params: {
 }): Promise<void> {
   const { warehouseId, materialId, newQuantity, reason, referenceId } = params;
 
-  const wh = await db.warehouses.get(warehouseId);
-  const mat = await db.rawMaterials.get(materialId);
+  await db.transaction(
+    'rw',
+    [db.warehouses, db.rawMaterials, db.warehouseStocks, db.stockTransactions],
+    async () => {
+      const wh = await db.warehouses.get(warehouseId);
+      const mat = await db.rawMaterials.get(materialId);
 
-  if (!wh || !mat) return;
+      if (!wh || !mat) return;
 
-  const targetQty = safeRoundStockQty(newQuantity);
-  const { totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(warehouseId, materialId);
-  const diff = safeRoundStockQty(targetQty - prevQty);
-  if (Math.abs(diff) <= 0.0001) return;
+      const targetQty = safeRoundStockQty(newQuantity);
+      const { totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(warehouseId, materialId);
+      const diff = safeRoundStockQty(targetQty - prevQty);
+      if (Math.abs(diff) <= 0.0001) return;
 
-  await upsertConsolidatedWarehouseStock(warehouseId, materialId, targetQty);
+      await upsertConsolidatedWarehouseStock(warehouseId, materialId, targetQty);
 
-  const unitCost = mat.weightedAveragePrice || mat.unitPrice;
-  const transType: StockTransactionType = diff < 0 ? 'waste_out' : 'manual_adjust';
+      const unitCost = mat.weightedAveragePrice || mat.unitPrice;
+      const transType: StockTransactionType = diff < 0 ? 'waste_out' : 'manual_adjust';
 
-  await db.stockTransactions.add({
-    warehouseId,
-    warehouseName: wh.name,
-    materialId,
-    materialName: mat.name,
-    unit: mat.unit,
-    type: transType,
-    quantityChange: diff,
-    quantityBefore: prevQty,
-    quantityAfter: targetQty,
-    unitCost,
-    totalCost: Math.abs(Math.round(diff * unitCost)),
-    referenceId: referenceId || 'ADJ',
-    referenceType: 'adjustment',
-    description: reason || (diff < 0 ? 'کسر موجودی و ثبت ضایعات انبار' : 'تعدیل مثبت انبارگردانی'),
-    date: new Date(),
-    createdAt: new Date()
-  });
+      await db.stockTransactions.add({
+        warehouseId,
+        warehouseName: wh.name,
+        materialId,
+        materialName: mat.name,
+        unit: mat.unit,
+        type: transType,
+        quantityChange: diff,
+        quantityBefore: prevQty,
+        quantityAfter: targetQty,
+        unitCost,
+        totalCost: Math.abs(Math.round(diff * unitCost)),
+        referenceId: referenceId || 'ADJ',
+        referenceType: 'adjustment',
+        description: reason || (diff < 0 ? 'کسر موجودی و ثبت ضایعات انبار' : 'تعدیل مثبت انبارگردانی'),
+        date: new Date(),
+        createdAt: new Date()
+      });
+    }
+  );
+}
+
+/**
+ * Atomically steps warehouse stock by a relative delta (+/-), clamping at 0, inside a rw transaction
+ * so rapid UI + / - clicks never lose updates due to stale React state.
+ */
+export async function stepWarehouseStockDelta(params: {
+  warehouseId: number;
+  materialId: number;
+  delta: number;
+  reason?: string;
+  referenceId?: string;
+}): Promise<void> {
+  const { warehouseId, materialId, delta, reason, referenceId } = params;
+  if (!Number.isFinite(delta) || Math.abs(delta) <= 0.0001) return;
+
+  await db.transaction(
+    'rw',
+    [db.warehouses, db.rawMaterials, db.warehouseStocks, db.stockTransactions],
+    async () => {
+      const wh = await db.warehouses.get(warehouseId);
+      const mat = await db.rawMaterials.get(materialId);
+      if (!wh || !mat) return;
+
+      const { totalQuantity: prevQty } = await getAndConsolidateWarehouseStockRow(warehouseId, materialId);
+      const targetQty = safeRoundStockQty(Math.max(0, prevQty + delta));
+      const diff = safeRoundStockQty(targetQty - prevQty);
+      if (Math.abs(diff) <= 0.0001) return;
+
+      await upsertConsolidatedWarehouseStock(warehouseId, materialId, targetQty);
+
+      const unitCost = mat.weightedAveragePrice || mat.unitPrice;
+      const transType: StockTransactionType = diff < 0 ? 'waste_out' : 'manual_adjust';
+
+      await db.stockTransactions.add({
+        warehouseId,
+        warehouseName: wh.name,
+        materialId,
+        materialName: mat.name,
+        unit: mat.unit,
+        type: transType,
+        quantityChange: diff,
+        quantityBefore: prevQty,
+        quantityAfter: targetQty,
+        unitCost,
+        totalCost: Math.abs(Math.round(diff * unitCost)),
+        referenceId: referenceId || 'QUICK-ADJ',
+        referenceType: 'adjustment',
+        description: reason || (diff < 0 ? 'کاهش سریع موجودی' : 'افزایش سریع موجودی'),
+        date: new Date(),
+        createdAt: new Date()
+      });
+    }
+  );
 }
 
 /**

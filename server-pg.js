@@ -277,6 +277,38 @@ function computeStats(dataObj = {}) {
   };
 }
 
+async function batchInsertTableRecords(client, tableName, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+
+  // Deduplicate by recordId keeping the latest occurrence so UNNEST upsert never hits SQLSTATE 21000
+  const deduped = new Map();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row || typeof row !== 'object') continue;
+    const compactedRow = compactRecordPayload(row);
+    const recordId = extractRecordId(tableName, compactedRow, i);
+    deduped.set(recordId, JSON.stringify(compactedRow));
+  }
+
+  if (deduped.size === 0) return;
+  const entries = Array.from(deduped.entries());
+  const CHUNK_SIZE = 500;
+
+  for (let offset = 0; offset < entries.length; offset += CHUNK_SIZE) {
+    const chunk = entries.slice(offset, offset + CHUNK_SIZE);
+    const ids = chunk.map(([id]) => id);
+    const payloads = chunk.map(([, payload]) => payload);
+    await client.query(
+      `INSERT INTO arka_records (table_name, record_id, payload, updated_at)
+       SELECT $1, u.record_id, u.payload::jsonb, NOW()
+       FROM UNNEST($2::text[], $3::text[]) AS u(record_id, payload)
+       ON CONFLICT (table_name, record_id)
+       DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+      [tableName, ids, payloads]
+    );
+  }
+}
+
 async function writeFullStateTx(client, state, { recordSnapshotType = null } = {}) {
   const version = Number(state.version || 1);
   const lastUpdated = Number(state.lastUpdated || Date.now());
@@ -287,19 +319,7 @@ async function writeFullStateTx(client, state, { recordSnapshotType = null } = {
 
   for (const [tableName, rows] of Object.entries(data)) {
     if (tableName === 'isRawClean' || !isValidTableName(tableName) || !Array.isArray(rows)) continue;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (!row || typeof row !== 'object') continue;
-      const compactedRow = compactRecordPayload(row);
-      const recordId = extractRecordId(tableName, compactedRow, i);
-      await client.query(
-        `INSERT INTO arka_records (table_name, record_id, payload, updated_at)
-         VALUES ($1, $2, $3::jsonb, NOW())
-         ON CONFLICT (table_name, record_id)
-         DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-        [tableName, recordId, JSON.stringify(compactedRow)]
-      );
-    }
+    await batchInsertTableRecords(client, tableName, rows);
   }
 
   await client.query(
@@ -403,21 +423,9 @@ export async function upsertTablesToPg(tablesObj, deletedMap = {}, meta = {}) {
       for (const [tableName, rows] of Object.entries(tablesObj || {})) {
         if (tableName === 'isRawClean' || !isValidTableName(tableName) || !Array.isArray(rows)) continue;
 
-        // For settings and chartOfAccounts or full merged table arrays, replace that table cleanly within transaction
+        // Replace that table cleanly within the transaction using fast batched UNNEST upsert
         await client.query('DELETE FROM arka_records WHERE table_name = $1', [tableName]);
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          if (!row || typeof row !== 'object') continue;
-          const compactedRow = compactRecordPayload(row);
-          const recordId = extractRecordId(tableName, compactedRow, i);
-          await client.query(
-            `INSERT INTO arka_records (table_name, record_id, payload, updated_at)
-             VALUES ($1, $2, $3::jsonb, NOW())
-             ON CONFLICT (table_name, record_id)
-             DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-            [tableName, recordId, JSON.stringify(compactedRow)]
-          );
-        }
+        await batchInsertTableRecords(client, tableName, rows);
       }
 
       for (const [tableName, deletedIds] of Object.entries(deletedMap || {})) {

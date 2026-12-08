@@ -126,6 +126,13 @@ export interface RecordActivityInput {
  * Safely writes an activity log outside any active Dexie transaction so it
  * never triggers NotFoundError when another rw transaction omits activityLogs.
  */
+let lastAuditLogId = 0;
+function nextAuditLogId(): number {
+  const candidate = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+  lastAuditLogId = Math.max(candidate, lastAuditLogId + 1);
+  return lastAuditLogId;
+}
+
 export function recordUserActivity(input: RecordActivityInput): void {
   if (typeof window === 'undefined') return;
   const actor = input.actorOverride ?? getActiveAuditActor();
@@ -136,7 +143,7 @@ export function recordUserActivity(input: RecordActivityInput): void {
   };
 
   const entry: ActivityLog = {
-    id: Date.now() * 1000 + Math.floor(Math.random() * 1000),
+    id: nextAuditLogId(),
     userId: resolvedActor.id,
     username: resolvedActor.username || 'system',
     userName: resolvedActor.name || 'سیستم',

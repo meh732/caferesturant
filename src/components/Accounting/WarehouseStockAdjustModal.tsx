@@ -31,6 +31,7 @@ export default function WarehouseStockAdjustModal({
   const [actualQuantity, setActualQuantity] = useState<number | undefined>(undefined);
   const [reason, setReason] = useState('انبارگردانی و تطبیق موجودی فیزیکی');
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -41,6 +42,7 @@ export default function WarehouseStockAdjustModal({
   useEffect(() => {
     if (!isOpen) {
       wasOpenRef.current = false;
+      setIsSubmitting(false);
       return;
     }
     if (!isDataLoaded || wasOpenRef.current) return;
@@ -87,6 +89,7 @@ export default function WarehouseStockAdjustModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setError(null);
 
     if (!warehouseId || !materialId) {
@@ -99,6 +102,7 @@ export default function WarehouseStockAdjustModal({
       return;
     }
 
+    setIsSubmitting(true);
     try {
       await adjustWarehouseStock({
         warehouseId,
@@ -110,6 +114,8 @@ export default function WarehouseStockAdjustModal({
     } catch (err: any) {
       console.error(err);
       setError('خطا در ثبت تعدیل انبارگردانی.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -238,10 +244,11 @@ export default function WarehouseStockAdjustModal({
             </button>
             <button
               type="submit"
-              className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-500/20 flex items-center gap-2 cursor-pointer"
+              disabled={isSubmitting}
+              className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-blue-500/20 flex items-center gap-2 cursor-pointer"
             >
               <Save size={16} />
-              <span>ثبت تعدیل انبارگردانی</span>
+              <span>{isSubmitting ? 'در حال ثبت...' : 'ثبت تعدیل انبارگردانی'}</span>
             </button>
           </div>
         </form>

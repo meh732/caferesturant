@@ -61,6 +61,7 @@ export default function RawMaterialModal({
   }, [dbCategories.length]);
 
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const lastInitKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -71,6 +72,7 @@ export default function RawMaterialModal({
   useEffect(() => {
     if (!isOpen) {
       lastInitKeyRef.current = null;
+      setIsSubmitting(false);
       return;
     }
     if (!isStockDataReady) {
@@ -168,6 +170,7 @@ export default function RawMaterialModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setError(null);
 
     if (!name.trim()) {
@@ -191,110 +194,119 @@ export default function RawMaterialModal({
       warehouses
     );
 
+    setIsSubmitting(true);
     try {
-      if (initialMaterial?.id) {
-        const existingMat = await db.rawMaterials.get(initialMaterial.id);
-        if (existingMat) {
-          const updatedRecord: RawMaterial = {
-            ...existingMat,
-            name: name.trim(),
-            code: code.trim().toUpperCase(),
-            category,
-            unit,
-            unitPrice: Number(unitPrice),
-            weightedAveragePrice: Number(unitPrice),
-            minStockAlert: Number(minStockAlert),
-            notes: notes.trim(),
-          };
-          if (normalizedAllowedWarehouseIds === undefined) {
-            delete updatedRecord.allowedWarehouseIds;
+      await db.transaction(
+        'rw',
+        [db.warehouses, db.rawMaterials, db.warehouseStocks, db.stockTransactions],
+        async () => {
+          if (initialMaterial?.id) {
+            const existingMat = await db.rawMaterials.get(initialMaterial.id);
+            if (existingMat) {
+              const updatedRecord: RawMaterial = {
+                ...existingMat,
+                name: name.trim(),
+                code: code.trim().toUpperCase(),
+                category,
+                unit,
+                unitPrice: Number(unitPrice),
+                weightedAveragePrice: Number(unitPrice),
+                minStockAlert: Number(minStockAlert),
+                notes: notes.trim(),
+              };
+              if (normalizedAllowedWarehouseIds === undefined) {
+                delete updatedRecord.allowedWarehouseIds;
+              } else {
+                updatedRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
+              }
+              await db.rawMaterials.put(updatedRecord);
+            }
+
+            // Sync any modified warehouse stock quantities
+            for (const wh of warehouses) {
+              if (!wh.id) continue;
+              const newQty = toSafeQty(warehouseQuantities[wh.id]);
+              const oldQty = toSafeQty(
+                allStocks
+                  .filter(s => s.warehouseId === wh.id && s.materialId === initialMaterial.id)
+                  .reduce((sum, s) => sum + (Number(s.quantity) || 0), 0)
+              );
+              if (Math.abs(newQty - oldQty) > 0.0001) {
+                await adjustWarehouseStock({
+                  warehouseId: wh.id,
+                  materialId: initialMaterial.id,
+                  newQuantity: newQty,
+                  reason: `ویرایش موجودی از پنجره ویرایش کالا (${name.trim()})`,
+                  referenceId: `EDIT-MAT-${initialMaterial.id}`
+                });
+              }
+            }
           } else {
-            updatedRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
-          }
-          await db.rawMaterials.put(updatedRecord);
-        }
-
-        // Sync any modified warehouse stock quantities
-        for (const wh of warehouses) {
-          if (!wh.id) continue;
-          const newQty = toSafeQty(warehouseQuantities[wh.id]);
-          const oldQty = toSafeQty(
-            allStocks
-              .filter(s => s.warehouseId === wh.id && s.materialId === initialMaterial.id)
-              .reduce((sum, s) => sum + (Number(s.quantity) || 0), 0)
-          );
-          if (Math.abs(newQty - oldQty) > 0.0001) {
-            await adjustWarehouseStock({
-              warehouseId: wh.id,
-              materialId: initialMaterial.id,
-              newQuantity: newQty,
-              reason: `ویرایش موجودی از پنجره ویرایش کالا (${name.trim()})`,
-              referenceId: `EDIT-MAT-${initialMaterial.id}`
-            });
-          }
-        }
-      } else {
-        const newRecord: Omit<RawMaterial, 'id'> = {
-          name: name.trim(),
-          code: code.trim().toUpperCase(),
-          category,
-          unit,
-          unitPrice: Number(unitPrice),
-          weightedAveragePrice: Number(unitPrice),
-          minStockAlert: Number(minStockAlert),
-          notes: notes.trim(),
-          createdAt: new Date(),
-        };
-        if (normalizedAllowedWarehouseIds !== undefined) {
-          newRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
-        }
-        const newId = await db.rawMaterials.add(newRecord as RawMaterial);
-
-        // Save initial stocks for allowed warehouses with quantity > 0
-        for (const wh of warehouses) {
-          if (!wh.id) continue;
-          if (
-            normalizedAllowedWarehouseIds !== undefined &&
-            !normalizedAllowedWarehouseIds.includes(wh.id)
-          ) {
-            continue;
-          }
-          const initQty = Number(warehouseQuantities[wh.id]) || 0;
-          if (initQty > 0) {
-            await db.warehouseStocks.add({
-              warehouseId: wh.id,
-              materialId: newId,
-              quantity: initQty,
-              lastUpdated: new Date()
-            });
-
-            await db.stockTransactions.add({
-              warehouseId: wh.id,
-              warehouseName: wh.name,
-              materialId: newId,
-              materialName: name.trim(),
+            const newRecord: Omit<RawMaterial, 'id'> = {
+              name: name.trim(),
+              code: code.trim().toUpperCase(),
+              category,
               unit,
-              type: 'manual_adjust',
-              quantityChange: initQty,
-              quantityBefore: 0,
-              quantityAfter: initQty,
-              unitCost: Number(unitPrice),
-              totalCost: Math.round(initQty * Number(unitPrice)),
-              referenceId: 'INIT-BALANCE',
-              referenceType: 'adjustment',
-              description: 'ثبت موجودی ابتدای دوره در انبار',
-              date: new Date(),
-              createdAt: new Date()
-            });
+              unitPrice: Number(unitPrice),
+              weightedAveragePrice: Number(unitPrice),
+              minStockAlert: Number(minStockAlert),
+              notes: notes.trim(),
+              createdAt: new Date(),
+            };
+            if (normalizedAllowedWarehouseIds !== undefined) {
+              newRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
+            }
+            const newId = await db.rawMaterials.add(newRecord as RawMaterial);
+
+            // Save initial stocks for allowed warehouses with quantity > 0
+            for (const wh of warehouses) {
+              if (!wh.id) continue;
+              if (
+                normalizedAllowedWarehouseIds !== undefined &&
+                !normalizedAllowedWarehouseIds.includes(wh.id)
+              ) {
+                continue;
+              }
+              const initQty = Number(warehouseQuantities[wh.id]) || 0;
+              if (initQty > 0) {
+                await db.warehouseStocks.add({
+                  warehouseId: wh.id,
+                  materialId: newId,
+                  quantity: initQty,
+                  lastUpdated: new Date()
+                });
+
+                await db.stockTransactions.add({
+                  warehouseId: wh.id,
+                  warehouseName: wh.name,
+                  materialId: newId,
+                  materialName: name.trim(),
+                  unit,
+                  type: 'manual_adjust',
+                  quantityChange: initQty,
+                  quantityBefore: 0,
+                  quantityAfter: initQty,
+                  unitCost: Number(unitPrice),
+                  totalCost: Math.round(initQty * Number(unitPrice)),
+                  referenceId: 'INIT-BALANCE',
+                  referenceType: 'adjustment',
+                  description: 'ثبت موجودی ابتدای دوره در انبار',
+                  date: new Date(),
+                  createdAt: new Date()
+                });
+              }
+            }
           }
         }
-      }
+      );
 
       triggerServerDbSync(50);
       onClose();
     } catch (err) {
       console.error(err);
       setError('خطا در ذخیره‌سازی اطلاعات کالا.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -699,11 +711,11 @@ export default function RawMaterialModal({
               </button>
               <button
                 type="submit"
-                disabled={!isStockDataReady}
+                disabled={!isStockDataReady || isSubmitting}
                 className="px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-amber-500/20 flex items-center gap-2 cursor-pointer"
               >
                 <Save size={16} />
-                <span>ذخیره تغییرات</span>
+                <span>{isSubmitting ? 'در حال ذخیره...' : 'ذخیره تغییرات'}</span>
               </button>
             </div>
           </div>

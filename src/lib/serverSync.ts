@@ -46,6 +46,16 @@ let syncInterval: any = null;
 let hooksAttached = false;
 let eventSource: EventSource | null = null;
 let pushDebounceTimer: any = null;
+let pushRetryAttempt = 0;
+let lastGeneratedUniqueId = 0;
+let outboxHydrated = false;
+let lifecycleFlushAttached = false;
+
+const SYNC_OUTBOX_STORAGE_KEY = 'arka_sync_outbox_v1';
+
+// Track dirty tables and per-table mutation sequences so pushes only send changed tables cleanly
+const dirtySyncTables = new Set<string>();
+const tableMutationSeq: Record<string, number> = {};
 
 // Interactive edit protection: while modals/bulk editors are open, pause incoming background pulls
 // (outgoing local pushes still run immediately so other clients see saves right away).
@@ -76,9 +86,125 @@ export function getActiveSyncHoldCount(): number {
 }
 
 // Track pending deleted item IDs to sync deletions to the server
-const pendingDeletedIds: Record<string, number[]> = {};
+const pendingDeletedIds: Record<string, any[]> = {};
 // Track locally created/updated IDs not yet confirmed pushed to server
 const unsyncedUpsertIds: Record<string, Set<any>> = {};
+
+export function nextUniqueSyncId(): number {
+  const candidate = Date.now() * 1000 + Math.floor(Math.random() * 1000);
+  lastGeneratedUniqueId = Math.max(candidate, lastGeneratedUniqueId + 1);
+  return lastGeneratedUniqueId;
+}
+
+function persistSyncOutbox(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const upserts: Record<string, any[]> = {};
+    let hasItems = false;
+    for (const [tbl, set] of Object.entries(unsyncedUpsertIds)) {
+      if (set && set.size > 0) {
+        upserts[tbl] = Array.from(set);
+        hasItems = true;
+      }
+    }
+    const deleted: Record<string, any[]> = {};
+    for (const [tbl, arr] of Object.entries(pendingDeletedIds)) {
+      if (Array.isArray(arr) && arr.length > 0) {
+        deleted[tbl] = arr;
+        hasItems = true;
+      }
+    }
+    const dirtyTables = Array.from(dirtySyncTables);
+    if (dirtyTables.length > 0) hasItems = true;
+
+    if (!hasItems && !pendingPushQueued) {
+      localStorage.removeItem(SYNC_OUTBOX_STORAGE_KEY);
+      return;
+    }
+
+    localStorage.setItem(
+      SYNC_OUTBOX_STORAGE_KEY,
+      JSON.stringify({
+        upserts,
+        deleted,
+        dirtyTables,
+        pendingPush: pendingPushQueued,
+        updatedAt: Date.now()
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearSyncOutbox(): void {
+  for (const key of Object.keys(pendingDeletedIds)) {
+    pendingDeletedIds[key] = [];
+  }
+  for (const key of Object.keys(unsyncedUpsertIds)) {
+    unsyncedUpsertIds[key]?.clear();
+  }
+  dirtySyncTables.clear();
+  pendingPushQueued = false;
+  pushRetryAttempt = 0;
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(SYNC_OUTBOX_STORAGE_KEY);
+    } catch {}
+  }
+}
+
+function hydrateOutboxFromStorage(): void {
+  if (outboxHydrated || typeof window === 'undefined') return;
+  outboxHydrated = true;
+  try {
+    const raw = localStorage.getItem(SYNC_OUTBOX_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+
+    if (parsed.upserts && typeof parsed.upserts === 'object') {
+      for (const [tbl, ids] of Object.entries(parsed.upserts)) {
+        if (!Array.isArray(ids) || ids.length === 0) continue;
+        if (!unsyncedUpsertIds[tbl]) unsyncedUpsertIds[tbl] = new Set();
+        ids.forEach((id) => unsyncedUpsertIds[tbl].add(id));
+        dirtySyncTables.add(tbl);
+      }
+    }
+    if (parsed.deleted && typeof parsed.deleted === 'object') {
+      for (const [tbl, ids] of Object.entries(parsed.deleted)) {
+        if (!Array.isArray(ids) || ids.length === 0) continue;
+        const cur = new Set(pendingDeletedIds[tbl] || []);
+        ids.forEach((id) => cur.add(id));
+        pendingDeletedIds[tbl] = Array.from(cur);
+        dirtySyncTables.add(tbl);
+      }
+    }
+    if (Array.isArray(parsed.dirtyTables)) {
+      parsed.dirtyTables.forEach((tbl: any) => {
+        if (typeof tbl === 'string' && TABLES_TO_SYNC.includes(tbl as any)) {
+          dirtySyncTables.add(tbl);
+        }
+      });
+    }
+    if (parsed.pendingPush || dirtySyncTables.size > 0 || hasPendingSyncOutboxItems()) {
+      pendingPushQueued = true;
+    }
+  } catch {
+    // Ignore malformed outbox cache
+  }
+}
+
+function hasPendingSyncOutboxItems(): boolean {
+  if (dirtySyncTables.size > 0) return true;
+  for (const set of Object.values(unsyncedUpsertIds)) {
+    if (set && set.size > 0) return true;
+  }
+  for (const arr of Object.values(pendingDeletedIds)) {
+    if (Array.isArray(arr) && arr.length > 0) return true;
+  }
+  return false;
+}
 
 const MASTER_SALT = 'ARKA_ENTERPRISE_OFFLINE_SECRET_2026_HARDWARE_LOCK_#POS_SALT!';
 
@@ -898,10 +1024,10 @@ function areSyncValuesEqual(a: any, b: any): boolean {
   return true;
 }
 
-// Read entire local Dexie DB into a plain JSON object
-export async function exportLocalDbToData(): Promise<Record<string, any[]>> {
+// Read selected or all local Dexie DB tables into a plain JSON object
+export async function exportLocalDbTablesToData(tableNames: readonly string[]): Promise<Record<string, any[]>> {
   const data: Record<string, any[]> = {};
-  for (const tableName of TABLES_TO_SYNC) {
+  for (const tableName of tableNames) {
     try {
       const table = (db as any)[tableName];
       if (table) {
@@ -914,15 +1040,14 @@ export async function exportLocalDbToData(): Promise<Record<string, any[]>> {
   return data;
 }
 
+// Read entire local Dexie DB into a plain JSON object
+export async function exportLocalDbToData(): Promise<Record<string, any[]>> {
+  return exportLocalDbTablesToData(TABLES_TO_SYNC);
+}
+
 // Push a complete restored backup to the central server with replaceAll: true
 export async function pushFullRestoreToServer(restoredData?: Record<string, any[]>): Promise<boolean> {
-  for (const key of Object.keys(pendingDeletedIds)) {
-    pendingDeletedIds[key] = [];
-  }
-  for (const key of Object.keys(unsyncedUpsertIds)) {
-    unsyncedUpsertIds[key]?.clear();
-  }
-  pendingPushQueued = false;
+  clearSyncOutbox();
 
   const data = restoredData || await exportLocalDbToData();
   let tauriReplaced = false;
@@ -949,7 +1074,7 @@ export async function pushFullRestoreToServer(restoredData?: Record<string, any[
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ data, replaceAll: true }),
-      signal: safeTimeoutSignal(12000)
+      signal: safeTimeoutSignal(25000)
     });
     if (res.ok) {
       const result = await res.json().catch(() => null);
@@ -969,19 +1094,22 @@ export async function pushFullRestoreToServer(restoredData?: Record<string, any[
   return tauriReplaced;
 }
 
-// Push local Dexie DB snapshot and deletions to central server
-export async function pushLocalDbToServer(): Promise<boolean> {
+// Push local Dexie DB snapshot (incremental dirty tables when tracked, or full on bootstrap) to central server
+export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Promise<boolean> {
   if (isLocalDbIndependent() || isImportingServerData) return false;
+  hydrateOutboxFromStorage();
+
   if (isPushing) {
     // Queue another push right after the current one finishes so no local save is ever lost
     pendingPushQueued = true;
+    persistSyncOutbox();
     return false;
   }
 
   isPushing = true;
   const seqAtStart = localMutationSeq;
 
-  // Snapshot unsynced upserts at the start of this push
+  // Snapshot unsynced upserts, deletions, and dirty tables + per-table seq at the start of this push
   const upsertsSnapshot: Record<string, any[]> = {};
   for (const tName of Object.keys(unsyncedUpsertIds)) {
     if (unsyncedUpsertIds[tName]?.size > 0) {
@@ -989,22 +1117,34 @@ export async function pushLocalDbToServer(): Promise<boolean> {
     }
   }
 
-  try {
-    const data = await exportLocalDbToData();
-
-    // Snapshot current deletions
-    const deletedSnapshot: Record<string, number[]> = {};
-    for (const key of Object.keys(pendingDeletedIds)) {
-      if (pendingDeletedIds[key]?.length > 0) {
-        deletedSnapshot[key] = [...pendingDeletedIds[key]];
-      }
+  const deletedSnapshot: Record<string, any[]> = {};
+  for (const key of Object.keys(pendingDeletedIds)) {
+    if (pendingDeletedIds[key]?.length > 0) {
+      deletedSnapshot[key] = [...pendingDeletedIds[key]];
     }
+  }
+
+  const snapDirtySet = new Set<string>(dirtySyncTables);
+  for (const t of Object.keys(upsertsSnapshot)) snapDirtySet.add(t);
+  for (const t of Object.keys(deletedSnapshot)) snapDirtySet.add(t);
+
+  const useFullExport = options?.forceFull === true || snapDirtySet.size === 0;
+  const targetTables: readonly string[] = useFullExport ? TABLES_TO_SYNC : Array.from(snapDirtySet);
+
+  const snapTableSeq: Record<string, number> = {};
+  for (const t of targetTables) {
+    snapTableSeq[t] = tableMutationSeq[t] || 0;
+  }
+
+  let succeeded = false;
+  try {
+    const data = await exportLocalDbTablesToData(targetTables);
 
     const res = await serverFetch('/api/db/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ data, deleted: deletedSnapshot }),
-      signal: safeTimeoutSignal(8000)
+      signal: safeTimeoutSignal(25000)
     });
 
     if (res.ok) {
@@ -1016,8 +1156,9 @@ export async function pushLocalDbToServer(): Promise<boolean> {
 
       // Clear recorded deletions that were successfully sent
       for (const key of Object.keys(deletedSnapshot)) {
+        const sentSet = new Set(deletedSnapshot[key].map(String));
         pendingDeletedIds[key] = (pendingDeletedIds[key] || []).filter(
-          id => !deletedSnapshot[key].includes(id)
+          id => !sentSet.has(String(id))
         );
       }
 
@@ -1031,29 +1172,53 @@ export async function pushLocalDbToServer(): Promise<boolean> {
         }
       }
 
-      // Only mark queue clean if no new local mutations happened while the POST was in flight
-      if (localMutationSeq === seqAtStart) {
-        pendingPushQueued = false;
+      // Remove tables from dirtySyncTables only if no newer mutations occurred on them while POST was in flight
+      for (const tName of snapDirtySet) {
+        const noMidFlightWrites = (tableMutationSeq[tName] || 0) === (snapTableSeq[tName] || 0);
+        const noRemainingUpserts = (unsyncedUpsertIds[tName]?.size || 0) === 0;
+        const noRemainingDeletes = (pendingDeletedIds[tName]?.length || 0) === 0;
+        if (noMidFlightWrites && noRemainingUpserts && noRemainingDeletes) {
+          dirtySyncTables.delete(tName);
+        }
       }
+
+      pushRetryAttempt = 0;
+
+      // Only mark queue clean if no new local mutations happened while the POST was in flight
+      if (localMutationSeq === seqAtStart && !hasPendingSyncOutboxItems()) {
+        pendingPushQueued = false;
+      } else {
+        pendingPushQueued = true;
+      }
+      persistSyncOutbox();
 
       if (syncBroadcast) {
         try {
           syncBroadcast.postMessage({ type: 'db_updated', version: knownServerVersion, timestamp: Date.now() });
         } catch (e) {}
       }
-      isPushing = false;
-      if (pendingPushQueued) {
-        triggerServerDbSync(150);
-      }
+      succeeded = true;
       return true;
+    } else {
+      pendingPushQueued = true;
+      pushRetryAttempt = Math.min(pushRetryAttempt + 1, 5);
+      persistSyncOutbox();
     }
   } catch (e) {
-    // Server push failed or offline; keep pendingPushQueued = true so we don't overwrite local DB with stale server data
+    // Server push failed or offline; keep pendingPushQueued = true so local changes are preserved & retried
     pendingPushQueued = true;
+    pushRetryAttempt = Math.min(pushRetryAttempt + 1, 5);
+    persistSyncOutbox();
   } finally {
     isPushing = false;
-    if (pendingPushQueued && localMutationSeq !== seqAtStart) {
-      triggerServerDbSync(200);
+    if (pendingPushQueued) {
+      const retryDelayMs =
+        localMutationSeq !== seqAtStart
+          ? 150
+          : succeeded
+            ? 150
+            : Math.min(15000, 1500 * Math.pow(2, Math.max(0, pushRetryAttempt - 1)));
+      triggerServerDbSync(retryDelayMs);
     }
   }
   return false;
@@ -1233,6 +1398,7 @@ export async function importServerDataToLocalDb(data: Record<string, any[]>): Pr
 export function attachSyncHooks() {
   if (hooksAttached) return;
   hooksAttached = true;
+  hydrateOutboxFromStorage();
 
   try {
     TABLES_TO_SYNC.forEach((tableName) => {
@@ -1246,18 +1412,21 @@ export function attachSyncHooks() {
           if (tableName === 'settings') {
             if (obj) obj.id = 1;
           } else if (obj && !obj.id) {
-            // Prevent primary key collisions across multiple distributed client devices
-            const uniqueId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
-            obj.id = uniqueId;
+            // Strictly monotonic unique ID prevents intra-millisecond batch primary key collisions
+            obj.id = nextUniqueSyncId();
           }
           if (!isImportingServerData) {
             if (obj?.id !== undefined) {
               if (!unsyncedUpsertIds[tableName]) unsyncedUpsertIds[tableName] = new Set();
               unsyncedUpsertIds[tableName].add(obj.id);
             }
+            dirtySyncTables.add(tableName);
+            tableMutationSeq[tableName] = (tableMutationSeq[tableName] || 0) + 1;
             localMutationSeq++;
             lastLocalMutationAt = Date.now();
             pendingPushQueued = true;
+            pushRetryAttempt = 0;
+            persistSyncOutbox();
             triggerServerDbSync(200);
           }
         });
@@ -1272,9 +1441,13 @@ export function attachSyncHooks() {
               if (!unsyncedUpsertIds[tableName]) unsyncedUpsertIds[tableName] = new Set();
               unsyncedUpsertIds[tableName].add(targetId);
             }
+            dirtySyncTables.add(tableName);
+            tableMutationSeq[tableName] = (tableMutationSeq[tableName] || 0) + 1;
             localMutationSeq++;
             lastLocalMutationAt = Date.now();
             pendingPushQueued = true;
+            pushRetryAttempt = 0;
+            persistSyncOutbox();
             triggerServerDbSync(200);
           }
         });
@@ -1286,9 +1459,13 @@ export function attachSyncHooks() {
               pendingDeletedIds[tableName].push(Number(primKey) || primKey);
               unsyncedUpsertIds[tableName]?.delete(primKey);
             }
+            dirtySyncTables.add(tableName);
+            tableMutationSeq[tableName] = (tableMutationSeq[tableName] || 0) + 1;
             localMutationSeq++;
             lastLocalMutationAt = Date.now();
             pendingPushQueued = true;
+            pushRetryAttempt = 0;
+            persistSyncOutbox();
             triggerServerDbSync(200);
           }
         });
@@ -1441,26 +1618,30 @@ function setupLiveSseConnection() {
 
 let activeInitialSyncPromise: Promise<boolean> | null = null;
 
-// Initial sync on startup: pulls central authoritative server DB first, or merges/pushes local DB on Server host
+// Initial sync on startup: rescues any pending durable outbox changes first, then pulls/merges central server DB
 export async function initialTwoWaySync(): Promise<boolean> {
   if (isLocalDbIndependent()) return false;
   if (activeInitialSyncPromise) return activeInitialSyncPromise;
 
   activeInitialSyncPromise = (async () => {
     try {
+      hydrateOutboxFromStorage();
       const isHostServer = getAppExecutionMode() === 'server' && !isRemoteLanClientBrowser();
       const localUsersCount = await db.users.count();
 
-      // If this machine is the Tauri Desktop Server and already has local data in IndexedDB,
-      // push/merge it to the local LAN server first so mobile clients immediately see all server data
-      if (isHostServer && isTauriNative() && localUsersCount > 0) {
-        const pushed = await pushLocalDbToServer();
+      // If previous session closed before all local mutations finished syncing, push the outbox FIRST
+      if (hasPendingSyncOutboxItems() || (pendingPushQueued && localUsersCount > 0)) {
+        await pushLocalDbToServer().catch(() => false);
+      } else if (isHostServer && isTauriNative() && localUsersCount > 0) {
+        // If this machine is the Tauri Desktop Server and already has local data in IndexedDB,
+        // push/merge it to the local LAN server first so mobile clients immediately see all server data
+        const pushed = await pushLocalDbToServer({ forceFull: true });
         if (pushed) {
           return true;
         }
       }
 
-      const syncRes = await serverFetch('/api/db/sync', { signal: safeTimeoutSignal(8000) });
+      const syncRes = await serverFetch('/api/db/sync', { signal: safeTimeoutSignal(12000) });
       if (syncRes.ok) {
         const syncData = await syncRes.json();
         const serverData = syncData.data || {};
@@ -1474,13 +1655,16 @@ export async function initialTwoWaySync(): Promise<boolean> {
           if (syncData.version) {
             knownServerVersion = syncData.version;
           }
+          if (hasPendingSyncOutboxItems()) {
+            setTimeout(() => { void pushLocalDbToServer(); }, 80);
+          }
           return true;
         } else {
           if (syncData.version) {
             knownServerVersion = syncData.version;
           }
           if (localUsersCount > 0) {
-            await pushLocalDbToServer();
+            await pushLocalDbToServer({ forceFull: true });
           }
           return true;
         }
@@ -1494,6 +1678,43 @@ export async function initialTwoWaySync(): Promise<boolean> {
   })();
 
   return activeInitialSyncPromise;
+}
+
+// Attempt immediate flush when tab hides or page closes so pending mutations survive abrupt exits
+function flushPendingSyncOnExit() {
+  if (typeof window === 'undefined' || isLocalDbIndependent()) return;
+  if (!pendingPushQueued && !hasPendingSyncOutboxItems() && pushDebounceTimer === null) return;
+
+  persistSyncOutbox();
+  if (pushDebounceTimer) {
+    clearTimeout(pushDebounceTimer);
+    pushDebounceTimer = null;
+  }
+
+  // Trigger async push AND best-effort keepalive flush for small dirty tables
+  void pushLocalDbToServer();
+  const dirtyList = Array.from(dirtySyncTables);
+  if (dirtyList.length > 0) {
+    exportLocalDbTablesToData(dirtyList)
+      .then((data) => {
+        const deletedSnapshot: Record<string, any[]> = {};
+        for (const key of Object.keys(pendingDeletedIds)) {
+          if (pendingDeletedIds[key]?.length > 0) {
+            deletedSnapshot[key] = [...pendingDeletedIds[key]];
+          }
+        }
+        const body = JSON.stringify({ data, deleted: deletedSnapshot });
+        if (body.length <= 60000) {
+          serverFetch('/api/db/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+            keepalive: true
+          }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 // Start continuous background real-time sync with Linux/Windows server
@@ -1521,15 +1742,45 @@ export async function startServerDbSync(customIntervalMs?: number): Promise<bool
     pullServerDbIfNewer();
   }, effectiveIntervalMs);
 
-  // Sync when window regains focus or device goes online
-  window.addEventListener('focus', () => {
-    pullServerDbIfNewer();
-  });
+  if (!lifecycleFlushAttached) {
+    lifecycleFlushAttached = true;
 
-  window.addEventListener('online', () => {
-    pullServerDbIfNewer();
-    if (!eventSource) setupLiveSseConnection();
-  });
+    // Sync when window regains focus or device goes online
+    window.addEventListener('focus', () => {
+      if (pendingPushQueued && !isPushing) {
+        void pushLocalDbToServer();
+      } else {
+        pullServerDbIfNewer();
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (pendingPushQueued || hasPendingSyncOutboxItems()) {
+        void pushLocalDbToServer();
+      } else {
+        pullServerDbIfNewer();
+      }
+      if (!eventSource) setupLiveSseConnection();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSyncOnExit();
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      flushPendingSyncOnExit();
+    });
+
+    window.addEventListener('beforeunload', (e) => {
+      if (pendingPushQueued || isPushing || pushDebounceTimer !== null || hasPendingSyncOutboxItems()) {
+        flushPendingSyncOnExit();
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+  }
 
   return synced;
 }
@@ -1538,6 +1789,7 @@ export async function startServerDbSync(customIntervalMs?: number): Promise<bool
 export function triggerServerDbSync(delayMs = 200) {
   pendingPushQueued = true;
   lastLocalMutationAt = Date.now();
+  persistSyncOutbox();
   if (pushDebounceTimer) clearTimeout(pushDebounceTimer);
   pushDebounceTimer = setTimeout(() => {
     pushDebounceTimer = null;

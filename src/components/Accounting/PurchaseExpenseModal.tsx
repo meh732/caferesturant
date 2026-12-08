@@ -94,6 +94,7 @@ export default function PurchaseExpenseModal({
   const [warehouseId, setWarehouseId] = useState<number | undefined>(undefined);
   const [materialId, setMaterialId] = useState<number | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const lastSessionKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -104,6 +105,7 @@ export default function PurchaseExpenseModal({
   useEffect(() => {
     if (!isOpen) {
       lastSessionKeyRef.current = null;
+      setIsSubmitting(false);
       return;
     }
     const sessionKey = initialExpense?.id ? `edit:${initialExpense.id}` : `new:${defaultType}`;
@@ -222,6 +224,7 @@ export default function PurchaseExpenseModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setError(null);
 
     if (!title.trim()) {
@@ -275,6 +278,7 @@ export default function PurchaseExpenseModal({
       createdAt: initialExpense?.createdAt || new Date(),
     };
 
+    setIsSubmitting(true);
     try {
       if (initialExpense?.date) {
         await assertFiscalYearOpenForDate(initialExpense.date, 'ویرایش فاکتور خرید/هزینه');
@@ -326,6 +330,8 @@ export default function PurchaseExpenseModal({
     } catch (err: any) {
       console.error(err);
       setError(err?.message || 'خطا در ذخیره‌سازی داده‌ها.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -809,10 +815,11 @@ export default function PurchaseExpenseModal({
             </button>
             <button
               type="submit"
-              className="py-2.5 px-6 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-500/20 flex items-center gap-2 cursor-pointer"
+              disabled={isSubmitting}
+              className="py-2.5 px-6 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs shadow-md shadow-blue-500/20 flex items-center gap-2 cursor-pointer"
             >
               <Save size={16} />
-              <span>{initialExpense?.id ? 'بروزرسانی اطلاعات' : 'ثبت فاکتور'}</span>
+              <span>{isSubmitting ? 'در حال ثبت...' : (initialExpense?.id ? 'بروزرسانی اطلاعات' : 'ثبت فاکتور')}</span>
             </button>
           </div>
         </form>
