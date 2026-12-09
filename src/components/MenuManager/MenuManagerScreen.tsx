@@ -1,7 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, Category, MenuItem, getMenuItemIngredients, updateMenuItemsOrder, updateCategoriesOrder, deleteCategorySafely, deleteMenuItemSafely, getMenuItemSalesCount, cleanupOrphanedMenuItemsAndRecipes } from '../../lib/db';
+import { db, Category, MenuItem, RawMaterial, getMenuItemIngredients, updateMenuItemsOrder, updateCategoriesOrder, deleteCategorySafely, deleteMenuItemSafely, getMenuItemSalesCount, cleanupOrphanedMenuItemsAndRecipes } from '../../lib/db';
 import { formatPosCurrency, getPosCurrencyLabel, getPosCurrencyUnit } from '../../lib/utils';
+import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { useAuth } from '../../context/AuthContext';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import { compressImageFile } from '../../lib/dbCompression';
@@ -11,7 +12,7 @@ import {
   Plus, Edit2, Trash2, CheckCircle2, Circle, UtensilsCrossed, 
   Lock, Upload, Image as ImageIcon, AlertCircle, X, Sparkles,
   GripVertical, ArrowUp, ArrowDown, ArrowUpToLine, Move,
-  ChevronLeft, ChevronRight, Layers, ArrowRight, Percent, RotateCcw
+  ChevronLeft, ChevronRight, Layers, ArrowRight, Percent, RotateCcw, Package
 } from 'lucide-react';
 
 const COMMON_INGREDIENT_CHIPS = [
@@ -37,6 +38,16 @@ export default function MenuManagerScreen() {
   const rawCategories = useLiveQuery(() => db.categories.toArray());
   const menuItems = useLiveQuery(() => db.menuItems.toArray());
   const recipes = useLiveQuery(() => db.recipes.toArray()) || [];
+  const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
+  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray()) || [];
+
+  const rawMaterialsMap = useMemo(() => {
+    const map = new Map<number, RawMaterial>();
+    rawMaterials.forEach(m => {
+      if (m.id) map.set(Number(m.id), m);
+    });
+    return map;
+  }, [rawMaterials]);
   
   const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(null);
   const [mobileTab, setMobileTab] = useState<'categories' | 'items'>('categories');
@@ -296,14 +307,36 @@ export default function MenuManagerScreen() {
       return;
     }
 
+    const effectiveSaleMode: 'recipe' | 'direct' = editingItem.saleMode === 'direct' ? 'direct' : 'recipe';
+    const linkedMatId = editingItem.linkedMaterialId ? Number(editingItem.linkedMaterialId) : undefined;
+    const directQtyNum = Number(editingItem.directSaleQuantity ?? 1);
+
+    if (effectiveSaleMode === 'direct') {
+      if (!linkedMatId) {
+        setItemError('در حالت «خرید و فروش مستقیم»، کالای متناظر در انبار را انتخاب کنید.');
+        return;
+      }
+      if (isNaN(directQtyNum) || directQtyNum <= 0) {
+        setItemError('مقدار کسر از انبار به ازای هر فروش باید بزرگ‌تر از صفر باشد.');
+        return;
+      }
+    }
+
+    const linkedMat = linkedMatId ? rawMaterialsMap.get(linkedMatId) : undefined;
+
     try {
-      const itemData = {
+      const itemData: Partial<MenuItem> = {
         name: trimmedName,
         price: priceNum,
         categoryId: Number(targetCatId),
         isActive: editingItem.isActive !== undefined ? editingItem.isActive : true,
         image: editingItem.image || '',
-        description: (editingItem.description || '').trim()
+        description: (editingItem.description || '').trim(),
+        saleMode: effectiveSaleMode,
+        linkedMaterialId: effectiveSaleMode === 'direct' ? linkedMatId : undefined,
+        directSaleQuantity: effectiveSaleMode === 'direct' ? directQtyNum : undefined,
+        directSaleUnit: effectiveSaleMode === 'direct' ? (editingItem.directSaleUnit || linkedMat?.unit || 'عدد') : undefined,
+        directWarehouseId: effectiveSaleMode === 'direct' && editingItem.directWarehouseId ? Number(editingItem.directWarehouseId) : undefined,
       };
 
       if (editingItem.id) {
@@ -960,6 +993,15 @@ export default function MenuManagerScreen() {
                           <h3 className="font-bold text-sm text-neutral-900 leading-snug">{item.name}</h3>
                         </div>
                         <p className="text-[#007AFF] font-bold text-base font-mono">{formatPosCurrency(item.price)}</p>
+                        {item.saleMode === 'direct' && item.linkedMaterialId && (
+                          <div className="mt-1.5 flex items-center gap-1.5 text-[10px] font-bold text-teal-800 bg-teal-50 border border-teal-200/80 px-2 py-1 rounded-lg">
+                            <Package size={12} className="shrink-0 text-teal-600" />
+                            <span className="truncate">
+                              فروش مستقیم: {rawMaterialsMap.get(Number(item.linkedMaterialId))?.name || 'کالای انبار'}
+                              {' '}({item.directSaleQuantity || 1} {item.directSaleUnit || rawMaterialsMap.get(Number(item.linkedMaterialId))?.unit || 'عدد'})
+                            </span>
+                          </div>
+                        )}
                         {(() => {
                           const rec = recipes.find(r => r.menuItemId === item.id);
                           const ing = getMenuItemIngredients(item, rec);
@@ -1197,6 +1239,164 @@ export default function MenuManagerScreen() {
                     placeholder="0"
                     dir="ltr"
                   />
+                </div>
+
+                {/* Inventory Deduction Mode: Production Recipe vs Direct Buy & Sell */}
+                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      نحوه کسر از انبار و محاسبه قیمت تمام‌شده
+                    </label>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      برای کالاهای آماده که مستقیماً خرید و فروش می‌شوند (مثل نوشیدنی، کیک بسته‌ای، تنقلات و...) گزینه «خرید و فروش مستقیم» را بزنید تا بدون نیاز به فرمول ساخت، مستقیم از انبار کسر شوند.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingItem({ ...editingItem, saleMode: 'recipe' });
+                        if (itemError) setItemError(null);
+                      }}
+                      className={`min-h-[40px] px-3 py-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                        editingItem.saleMode !== 'direct'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-indigo-50'
+                      }`}
+                    >
+                      تولیدی / پختنی (با فرمول ساخت)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingItem(prev => prev ? ({
+                          ...prev,
+                          saleMode: 'direct',
+                          directSaleQuantity: prev.directSaleQuantity || 1,
+                        }) : null);
+                        if (itemError) setItemError(null);
+                      }}
+                      className={`min-h-[40px] px-3 py-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                        editingItem.saleMode === 'direct'
+                          ? 'bg-teal-600 text-white border-teal-600 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-teal-50'
+                      }`}
+                    >
+                      خرید و فروش مستقیم (بدون فرمول)
+                    </button>
+                  </div>
+
+                  {editingItem.saleMode === 'direct' && (() => {
+                    const selectedLinkedMat = editingItem.linkedMaterialId
+                      ? rawMaterialsMap.get(Number(editingItem.linkedMaterialId))
+                      : undefined;
+                    const eligibleWarehouses = selectedLinkedMat
+                      ? warehouses.filter(w => w.id && isMaterialVisibleInWarehouse(selectedLinkedMat, w.id))
+                      : warehouses;
+                    const unitOptions = Array.from(new Set([
+                      selectedLinkedMat?.unit || 'عدد',
+                      'عدد',
+                      'بسته',
+                      'بطری',
+                      'قوطی',
+                      'کیلوگرم',
+                      'گرم',
+                      'لیتر',
+                      'میلی‌لیتر',
+                      'پرس',
+                    ]));
+
+                    return (
+                      <div className="space-y-2.5 p-3 rounded-xl bg-teal-50/70 border border-teal-200/80">
+                        <div>
+                          <label className="block text-[11px] font-bold text-teal-950 mb-1">
+                            کالای متناظر در انبار (جهت کسر موجودی هنگام فروش) *
+                          </label>
+                          <select
+                            value={editingItem.linkedMaterialId || ''}
+                            onChange={(e) => {
+                              const nextMatId = Number(e.target.value) || undefined;
+                              const nextMat = nextMatId ? rawMaterialsMap.get(nextMatId) : undefined;
+                              setEditingItem(prev => prev ? ({
+                                ...prev,
+                                linkedMaterialId: nextMatId,
+                                directSaleUnit: nextMat?.unit || prev.directSaleUnit || 'عدد',
+                                directSaleQuantity: prev.directSaleQuantity || 1,
+                                name: (!prev.name?.trim() && nextMat?.name) ? nextMat.name : prev.name,
+                                directWarehouseId: (nextMat && prev.directWarehouseId && !isMaterialVisibleInWarehouse(nextMat, prev.directWarehouseId))
+                                  ? undefined
+                                  : prev.directWarehouseId,
+                              }) : null);
+                              if (itemError) setItemError(null);
+                            }}
+                            className="w-full px-3 py-2 rounded-xl border border-teal-200 bg-white text-xs font-bold text-slate-800 outline-none"
+                          >
+                            <option value="">-- انتخاب کالا از انبار --</option>
+                            {rawMaterials.map(m => (
+                              <option key={m.id} value={m.id}>
+                                {m.name} ({m.code} - واحد: {m.unit})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-bold text-teal-900 mb-1">
+                              مقدار کسر در هر فروش
+                            </label>
+                            <input
+                              type="number"
+                              step="any"
+                              min="0.001"
+                              value={editingItem.directSaleQuantity ?? 1}
+                              onChange={e => setEditingItem({
+                                ...editingItem,
+                                directSaleQuantity: parseFloat(e.target.value) || 0,
+                              })}
+                              className="w-full px-2.5 py-2 rounded-xl border border-teal-200 bg-white text-center font-mono font-bold text-xs outline-none"
+                              dir="ltr"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-[10px] font-bold text-teal-900 mb-1">
+                              واحد کسر
+                            </label>
+                            <select
+                              value={editingItem.directSaleUnit || selectedLinkedMat?.unit || 'عدد'}
+                              onChange={e => setEditingItem({ ...editingItem, directSaleUnit: e.target.value })}
+                              className="w-full px-2.5 py-2 rounded-xl border border-teal-200 bg-white text-xs font-bold outline-none"
+                            >
+                              {unitOptions.map(u => (
+                                <option key={u} value={u}>{u}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-[10px] font-bold text-teal-900 mb-1">
+                              انبار کسر موجودی
+                            </label>
+                            <select
+                              value={editingItem.directWarehouseId || ''}
+                              onChange={e => setEditingItem({
+                                ...editingItem,
+                                directWarehouseId: e.target.value ? Number(e.target.value) : undefined,
+                              })}
+                              className="w-full px-2.5 py-2 rounded-xl border border-teal-200 bg-white text-xs font-bold outline-none"
+                            >
+                              <option value="">خودکار (انبار دارای موجودی)</option>
+                              {eligibleWarehouses.map(w => (
+                                <option key={w.id} value={w.id}>{w.name}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Ingredients / Description Textarea with Quick-insert Chips */}

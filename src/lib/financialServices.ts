@@ -1,4 +1,4 @@
-import { Order, Expense, SalaryPayment, Recipe, RawMaterial, WarehouseStock, computeIngredientCostAndQty, normalizePersianText } from './db';
+import { Order, Expense, SalaryPayment, Recipe, RawMaterial, WarehouseStock, MenuItem, computeIngredientCostAndQty, normalizePersianText, resolveMenuItemStockMode } from './db';
 import { toSafeMoney, toSafeQty, toSafePercent, posToAccountingAmount } from './utils';
 
 export interface FinancialMetrics {
@@ -44,8 +44,9 @@ export function calculateFinancialMetrics(params: {
   recipes: Recipe[];
   rawMaterials: RawMaterial[];
   warehouseStocks: WarehouseStock[];
+  menuItems?: MenuItem[];
 }): FinancialMetrics {
-  const { orders, expenses, salaries, recipes, rawMaterials, warehouseStocks } = params;
+  const { orders, expenses, salaries, recipes, rawMaterials, warehouseStocks, menuItems = [] } = params;
 
   // Filter only paid orders
   const paidOrders = orders.filter(o => o && o.status === 'paid');
@@ -81,22 +82,38 @@ export function calculateFinancialMetrics(params: {
     }
 
     // Fallback per-item calculation if order.cogsAmount was not stored at order time
+    const materialsMap = new Map<number, RawMaterial>();
+    rawMaterials.forEach(m => { if (m.id) materialsMap.set(Number(m.id), m); });
+    const menuItemsMap = new Map<number, MenuItem>();
+    const menuItemsByName = new Map<string, MenuItem>();
+    menuItems.forEach(mi => {
+      if (mi.id) menuItemsMap.set(Number(mi.id), mi);
+      if (mi.name) menuItemsByName.set(normalizePersianText(mi.name), mi);
+    });
+
     let orderCogs = 0;
     (order.items || []).forEach(item => {
       const cleanName = normalizePersianText(item.name || '');
-      const recipe = recipes.find(r => 
-        Number(r.menuItemId) === Number(item.menuItemId) || 
-        normalizePersianText(r.menuItemName) === cleanName ||
-        normalizePersianText(r.menuItemName).includes(cleanName)
-      );
+      const matchedMenuItem =
+        (item.menuItemId ? menuItemsMap.get(Number(item.menuItemId)) : undefined)
+        || (cleanName ? menuItemsByName.get(cleanName) : undefined);
+      const resolved = resolveMenuItemStockMode({
+        menuItem: matchedMenuItem,
+        itemName: item.name,
+        itemMenuItemId: item.menuItemId,
+        allRecipes: recipes,
+        materialsList: rawMaterials,
+        materialsMap,
+      });
 
       const itemQty = toSafeQty(item.quantity) || 1;
       const itemPrice = posToAccountingAmount(item.price, order.currencyUnit);
 
-      if (recipe && recipe.ingredients && recipe.ingredients.length > 0) {
+      if (resolved.kind === 'recipe') {
+        const recipe = resolved.recipe;
         let singleItemCost = 0;
         recipe.ingredients.forEach(ing => {
-          const mat = rawMaterials.find(m => m.id === ing.materialId);
+          const mat = materialsMap.get(Number(ing.materialId));
           const unitPrice = mat
             ? toSafeMoney(mat.weightedAveragePrice || mat.unitPrice || ing.unitCost)
             : toSafeMoney(ing.unitCost);
@@ -106,8 +123,18 @@ export function calculateFinancialMetrics(params: {
         singleItemCost += toSafeMoney(recipe.overheadCost);
         const yieldQty = Math.max(1, toSafeQty(recipe.yieldQuantity) || 1);
         orderCogs += (singleItemCost / yieldQty) * itemQty;
+      } else if (resolved.kind === 'direct') {
+        const mat = resolved.material;
+        const unitPrice = toSafeMoney(mat.weightedAveragePrice || mat.unitPrice);
+        const { totalCost } = computeIngredientCostAndQty(
+          resolved.quantityPerSale,
+          resolved.saleUnit,
+          unitPrice,
+          mat.unit
+        );
+        orderCogs += toSafeMoney(totalCost) * itemQty;
       } else {
-        // Fallback estimate (25% estimated COGS for sold items without explicitly mapped recipes)
+        // Fallback estimate (25% estimated COGS for sold items without recipes or direct warehouse links)
         orderCogs += itemPrice * itemQty * 0.25;
       }
     });

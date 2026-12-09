@@ -240,6 +240,7 @@ export default function AccountingScreen() {
   const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
   const warehouseTransfers = useLiveQuery(() => db.warehouseTransfers.toArray()) || [];
   const recipes = useLiveQuery(() => db.recipes.toArray()) || [];
+  const menuItems = useLiveQuery(() => db.menuItems.toArray()) || [];
   const warehouseStocks = useLiveQuery(() => db.warehouseStocks.toArray()) || [];
   const bankAccounts = useLiveQuery(() => db.bankAccounts.toArray()) || [];
   const cashBoxes = useLiveQuery(() => db.cashBoxes.toArray()) || [];
@@ -402,8 +403,9 @@ export default function AccountingScreen() {
       recipes,
       rawMaterials,
       warehouseStocks,
+      menuItems,
     });
-  }, [periodOrders, periodExpenses, periodSalaries, recipes, rawMaterials, warehouseStocks]);
+  }, [periodOrders, periodExpenses, periodSalaries, recipes, rawMaterials, warehouseStocks, menuItems]);
 
   // Unsettled debts (payables) in active fiscal year
   const totalPendingPayables = useMemo(() => {

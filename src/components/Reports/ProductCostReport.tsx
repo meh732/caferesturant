@@ -1,11 +1,11 @@
 import React, { useState, useMemo } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, MenuItem, Recipe, RawMaterial, Category, computeIngredientCostAndQty, resetDatabaseToRawCleanState } from '../../lib/db';
+import { db, MenuItem, Recipe, RawMaterial, Category, computeIngredientCostAndQty, resolveMenuItemStockMode, resetDatabaseToRawCleanState } from '../../lib/db';
 import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel, toSafeMoney, toSafeQty, posToAccountingAmount } from '../../lib/utils';
 import { exportToExcel, printReportPDF } from '../../lib/reportExporter';
 import { 
   Calculator, Search, Download, Printer, Filter, ChevronDown, ChevronUp,
-  AlertTriangle, CheckCircle2, TrendingUp, DollarSign, Utensils, PieChart, Info, RefreshCw
+  AlertTriangle, CheckCircle2, TrendingUp, DollarSign, Utensils, PieChart, Info, RefreshCw, Store
 } from 'lucide-react';
 
 export default function ProductCostReport() {
@@ -16,7 +16,7 @@ export default function ProductCostReport() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<number | 'all'>('all');
-  const [costStatusFilter, setCostStatusFilter] = useState<'all' | 'high_cost' | 'missing_recipe' | 'healthy'>('all');
+  const [costStatusFilter, setCostStatusFilter] = useState<'all' | 'high_cost' | 'direct_sale' | 'missing_recipe' | 'healthy'>('all');
   const [expandedItemId, setExpandedItemId] = useState<number | null>(null);
 
   // Map category names
@@ -57,10 +57,20 @@ export default function ProductCostReport() {
   // Detailed Cost Calculation per Menu Item
   const itemCostDetails = useMemo(() => {
     return menuItems.map(item => {
-      const recipe = item.id ? recipeMap.get(item.id) : undefined;
+      const resolved = resolveMenuItemStockMode({
+        menuItem: item,
+        allRecipes: recipes,
+        materialsList: rawMaterials,
+        materialsMap: rawMaterialMap,
+      });
+
+      let recipe: Recipe | undefined = item.id ? recipeMap.get(item.id) : undefined;
       let rawMaterialCost = 0;
       let overheadCost = 0;
       let totalCogs = 0;
+      let hasRecipe = false;
+      let isDirectSale = false;
+      let directMaterialName: string | undefined;
       let ingredientDetails: {
         name: string;
         quantity: number;
@@ -69,7 +79,9 @@ export default function ProductCostReport() {
         totalCost: number;
       }[] = [];
 
-      if (recipe && recipe.ingredients.length > 0) {
+      if (resolved.kind === 'recipe') {
+        recipe = resolved.recipe;
+        hasRecipe = true;
         overheadCost = toSafeMoney(recipe.overheadCost);
         const yieldQty = Math.max(1, toSafeQty(recipe.yieldQuantity) || 1);
 
@@ -104,11 +116,33 @@ export default function ProductCostReport() {
         rawMaterialCost = Math.round(rawMaterialCost / yieldQty);
         overheadCost = Math.round(overheadCost / yieldQty);
         totalCogs = toSafeMoney(rawMaterialCost + overheadCost);
-      } else {
-        // Fallback if recipe cost was pre-calculated or estimated
-        totalCogs = 0;
+      } else if (resolved.kind === 'direct') {
+        isDirectSale = true;
+        directMaterialName = resolved.material.name;
+        const activeUnitPrice = toSafeMoney(
+          resolved.material.weightedAveragePrice || resolved.material.unitPrice || 0
+        );
+        const { totalCost } = computeIngredientCostAndQty(
+          resolved.quantityPerSale,
+          resolved.saleUnit,
+          activeUnitPrice,
+          resolved.material.unit || 'عدد'
+        );
+        rawMaterialCost = toSafeMoney(totalCost);
+        overheadCost = 0;
+        totalCogs = rawMaterialCost;
+        ingredientDetails = [
+          {
+            name: resolved.material.name,
+            quantity: resolved.quantityPerSale,
+            unit: resolved.saleUnit,
+            unitPrice: activeUnitPrice,
+            totalCost: rawMaterialCost,
+          },
+        ];
       }
 
+      const hasCostData = hasRecipe || isDirectSale;
       const sellingPrice = posToAccountingAmount(item.price);
       const grossProfit = toSafeMoney(sellingPrice - totalCogs);
       const foodCostPercentage = sellingPrice > 0 && totalCogs > 0
@@ -132,18 +166,22 @@ export default function ProductCostReport() {
         grossProfit,
         foodCostPercentage,
         grossMarginPercentage,
-        hasRecipe: !!recipe && recipe.ingredients.length > 0,
+        hasRecipe,
+        isDirectSale,
+        hasCostData,
+        directMaterialName,
         ingredientDetails
       };
     });
-  }, [menuItems, recipeMap, rawMaterialMap, categoryMap]);
+  }, [menuItems, recipes, recipeMap, rawMaterials, rawMaterialMap, categoryMap]);
 
   // Filtered List
   const filteredDetails = useMemo(() => {
     return itemCostDetails.filter(detail => {
       // Search
       const matchesSearch = detail.item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                            detail.categoryName.toLowerCase().includes(searchQuery.toLowerCase());
+                            detail.categoryName.toLowerCase().includes(searchQuery.toLowerCase()) ||
+                            (detail.directMaterialName?.toLowerCase().includes(searchQuery.toLowerCase()) || false);
       if (!matchesSearch) return false;
 
       // Category
@@ -153,13 +191,16 @@ export default function ProductCostReport() {
 
       // Cost Status Filter
       if (costStatusFilter === 'high_cost') {
-        return detail.hasRecipe && detail.foodCostPercentage > 35;
+        return detail.hasCostData && detail.foodCostPercentage > 35;
+      }
+      if (costStatusFilter === 'direct_sale') {
+        return detail.isDirectSale;
       }
       if (costStatusFilter === 'missing_recipe') {
-        return !detail.hasRecipe;
+        return !detail.hasCostData;
       }
       if (costStatusFilter === 'healthy') {
-        return detail.hasRecipe && detail.foodCostPercentage <= 30;
+        return detail.hasCostData && detail.foodCostPercentage <= 30;
       }
 
       return true;
@@ -169,25 +210,28 @@ export default function ProductCostReport() {
   // Executive Stats Summary
   const stats = useMemo(() => {
     const totalItems = itemCostDetails.length;
+    const itemsWithCost = itemCostDetails.filter(d => d.hasCostData);
     const itemsWithRecipe = itemCostDetails.filter(d => d.hasRecipe);
-    const missingRecipeCount = totalItems - itemsWithRecipe.length;
-    const highCostCount = itemsWithRecipe.filter(d => d.foodCostPercentage > 35).length;
+    const directSaleCount = itemCostDetails.filter(d => d.isDirectSale).length;
+    const missingRecipeCount = totalItems - itemsWithCost.length;
+    const highCostCount = itemsWithCost.filter(d => d.foodCostPercentage > 35).length;
 
-    const avgFoodCost = itemsWithRecipe.length > 0
-      ? itemsWithRecipe.reduce((sum, d) => sum + d.foodCostPercentage, 0) / itemsWithRecipe.length
+    const avgFoodCost = itemsWithCost.length > 0
+      ? itemsWithCost.reduce((sum, d) => sum + d.foodCostPercentage, 0) / itemsWithCost.length
       : 0;
 
-    let highestProfitItem = itemsWithRecipe.length > 0
-      ? itemsWithRecipe.reduce((max, d) => d.grossProfit > max.grossProfit ? d : max, itemsWithRecipe[0])
+    let highestProfitItem = itemsWithCost.length > 0
+      ? itemsWithCost.reduce((max, d) => d.grossProfit > max.grossProfit ? d : max, itemsWithCost[0])
       : null;
 
-    let lowestFoodCostItem = itemsWithRecipe.length > 0
-      ? itemsWithRecipe.reduce((min, d) => d.foodCostPercentage < min.foodCostPercentage ? d : min, itemsWithRecipe[0])
+    let lowestFoodCostItem = itemsWithCost.length > 0
+      ? itemsWithCost.reduce((min, d) => d.foodCostPercentage < min.foodCostPercentage ? d : min, itemsWithCost[0])
       : null;
 
     return {
       totalItems,
       itemsWithRecipeCount: itemsWithRecipe.length,
+      directSaleCount,
       missingRecipeCount,
       highCostCount,
       avgFoodCost,
@@ -210,7 +254,7 @@ export default function ProductCostReport() {
       [`سود ناخالص هر پرس (${curLabel})`]: Math.round(d.grossProfit),
       'درصد Food Cost': `${d.foodCostPercentage.toFixed(1)}%`,
       'حاشیه سود %': `${d.grossMarginPercentage.toFixed(1)}%`,
-      'وضعیت فرمول ساخت': d.hasRecipe ? 'ثبت شده' : 'فاقد فرمول'
+      'وضعیت فرمول ساخت': d.hasRecipe ? 'دارای فرمول تولید' : d.isDirectSale ? 'خرید و فروش مستقیم' : 'فاقد فرمول'
     }));
 
     exportToExcel(
@@ -224,18 +268,18 @@ export default function ProductCostReport() {
   const handlePrintPDF = () => {
     const headers = [
       'نام کالا', 'دسته', 'قیمت فروش', 'قیمت تمام شده (COGS)', 
-      'سود ناخالص', 'Food Cost %', 'حاشیه سود %', 'وضعیت رسپی'
+      'سود ناخالص', 'Food Cost %', 'حاشیه سود %', 'نوع کسر انبار'
     ];
 
     const rows = filteredDetails.map(d => [
       d.item.name,
       d.categoryName,
       formatCurrency(d.sellingPrice),
-      d.hasRecipe ? formatCurrency(Math.round(d.totalCogs)) : 'نامشخص',
-      d.hasRecipe ? formatCurrency(Math.round(d.grossProfit)) : 'نامشخص',
-      d.hasRecipe ? `${d.foodCostPercentage.toFixed(1)}%` : '-',
-      d.hasRecipe ? `${d.grossMarginPercentage.toFixed(1)}%` : '-',
-      d.hasRecipe ? 'کامل' : 'نیازمند فرمول'
+      d.hasCostData ? formatCurrency(Math.round(d.totalCogs)) : 'نامشخص',
+      d.hasCostData ? formatCurrency(Math.round(d.grossProfit)) : 'نامشخص',
+      d.hasCostData ? `${d.foodCostPercentage.toFixed(1)}%` : '-',
+      d.hasCostData ? `${d.grossMarginPercentage.toFixed(1)}%` : '-',
+      d.hasRecipe ? 'فرمول تولید' : d.isDirectSale ? 'فروش مستقیم' : 'نیازمند تنظیم'
     ]);
 
     printReportPDF(
@@ -245,7 +289,7 @@ export default function ProductCostReport() {
         { label: 'کل اقلام بررسی شده', value: `${filteredDetails.length} کالا` },
         { label: 'میانگین درصد هزینه مواد (Food Cost)', value: `${stats.avgFoodCost.toFixed(1)}%` },
         { label: 'کالاهای با Food Cost بحرانی (>۳۵٪)', value: `${stats.highCostCount} کالا` },
-        { label: 'اقلام فاقد رسپی رسمی', value: `${stats.missingRecipeCount} کالا` }
+        { label: 'اقلام نیازمند فرمول یا اتصال', value: `${stats.missingRecipeCount} کالا` }
       ],
       [
         {
@@ -269,7 +313,7 @@ export default function ProductCostReport() {
             <span className="text-xs font-semibold text-neutral-500">تعداد اقلام منو</span>
             <div className="text-2xl font-black text-neutral-900 mt-1">{stats.totalItems}</div>
             <p className="text-[10px] text-neutral-400 mt-0.5">
-              {stats.itemsWithRecipeCount} کالا دارای رسپی و فرمول پخت
+              {stats.itemsWithRecipeCount} فرمول پخت • {stats.directSaleCount} فروش مستقیم
             </p>
           </div>
           <div className="w-12 h-12 rounded-2xl bg-[#007AFF]/10 text-[#007AFF] flex items-center justify-center shrink-0">
@@ -365,7 +409,8 @@ export default function ProductCostReport() {
             <option value="all">همه وضعیت‌های هزینه</option>
             <option value="high_cost">هزینه بالا (&gt;۳۵٪)</option>
             <option value="healthy">استاندارد و سودآور (&le;۳۰٪)</option>
-            <option value="missing_recipe">فاقد رسپی و فرمول ساخت</option>
+            <option value="direct_sale">خرید و فروش مستقیم ({stats.directSaleCount})</option>
+            <option value="missing_recipe">فاقد فرمول یا اتصال انبار ({stats.missingRecipeCount})</option>
           </select>
         </div>
 
@@ -476,28 +521,28 @@ export default function ProductCostReport() {
 
                         {/* Raw Material Cost */}
                         <td className="p-3.5 text-neutral-700">
-                          {detail.hasRecipe ? formatCurrency(Math.round(detail.rawMaterialCost)) : '—'}
+                          {detail.hasCostData ? formatCurrency(Math.round(detail.rawMaterialCost)) : '—'}
                         </td>
 
                         {/* Overhead Cost */}
                         <td className="p-3.5 text-neutral-500">
-                          {detail.hasRecipe ? formatCurrency(Math.round(detail.overheadCost)) : '—'}
+                          {detail.hasCostData ? formatCurrency(Math.round(detail.overheadCost)) : '—'}
                         </td>
 
                         {/* Total COGS */}
                         <td className="p-3.5 font-black text-neutral-900">
-                          {detail.hasRecipe ? (
+                          {detail.hasCostData ? (
                             <span className="text-[#FF9500]">
                               {formatCurrency(Math.round(detail.totalCogs))}
                             </span>
                           ) : (
-                            <span className="text-neutral-400 text-[10px]">بدون رسپی</span>
+                            <span className="text-neutral-400 text-[10px]">بدون فرمول/اتصال</span>
                           )}
                         </td>
 
                         {/* Gross Profit */}
                         <td className="p-3.5 font-bold">
-                          {detail.hasRecipe ? (
+                          {detail.hasCostData ? (
                             <span className={detail.grossProfit > 0 ? 'text-[#34C759]' : 'text-[#FF3B30]'}>
                               {formatCurrency(Math.round(detail.grossProfit))}
                             </span>
@@ -508,7 +553,7 @@ export default function ProductCostReport() {
 
                         {/* Food Cost % Badge */}
                         <td className="p-3.5">
-                          {detail.hasRecipe ? (
+                          {detail.hasCostData ? (
                             <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
                               detail.foodCostPercentage > 38 
                                 ? 'bg-[#FF3B30]/10 text-[#FF3B30]' 
@@ -525,7 +570,7 @@ export default function ProductCostReport() {
 
                         {/* Profit Margin % */}
                         <td className="p-3.5 font-bold text-neutral-800">
-                          {detail.hasRecipe ? `${detail.grossMarginPercentage.toFixed(1)}%` : '—'}
+                          {detail.hasCostData ? `${detail.grossMarginPercentage.toFixed(1)}%` : '—'}
                         </td>
 
                         {/* Expand Details Button */}
@@ -538,6 +583,14 @@ export default function ProductCostReport() {
                               <span>{isExpanded ? 'بستن' : 'ترکیبات'}</span>
                               {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                             </button>
+                          ) : detail.isDirectSale ? (
+                            <button
+                              onClick={() => setExpandedItemId(isExpanded ? null : (detail.item.id || null))}
+                              className="px-2.5 py-1 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-semibold transition-all inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Store size={12} />
+                              <span>فروش مستقیم</span>
+                            </button>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-[#FF3B30] text-[10px] font-medium bg-[#FF3B30]/10 px-2 py-0.5 rounded-md">
                               <AlertTriangle size={11} />
@@ -549,14 +602,20 @@ export default function ProductCostReport() {
                       </tr>
 
                       {/* Expandable Ingredients Breakdown Row */}
-                      {isExpanded && detail.hasRecipe && (
+                      {isExpanded && detail.hasCostData && (
                         <tr className="bg-[#007AFF]/[0.02]">
                           <td colSpan={9} className="p-4 pr-12 pl-6">
                             <div className="bg-white rounded-2xl p-4 border border-black/[0.08] shadow-2xs space-y-3">
                               <div className="flex items-center justify-between text-xs font-bold text-neutral-800 pb-2 border-b border-black/[0.06]">
-                                <span>ریز آنالیز مواد اولیه فرمول پخت ({detail.item.name})</span>
+                                <span>
+                                  {detail.isDirectSale
+                                    ? `جزئیات خرید و فروش مستقیم انبار (${detail.item.name})`
+                                    : `ریز آنالیز مواد اولیه فرمول پخت (${detail.item.name})`}
+                                </span>
                                 <span className="text-[10px] text-neutral-500">
-                                  بازدهی فرمول: {detail.recipe?.yieldQuantity || 1} پرس
+                                  {detail.isDirectSale
+                                    ? 'بدون نیاز به فرمول پخت'
+                                    : `بازدهی فرمول: ${detail.recipe?.yieldQuantity || 1} پرس`}
                                 </span>
                               </div>
 

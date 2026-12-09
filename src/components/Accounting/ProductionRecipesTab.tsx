@@ -1,12 +1,22 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { db, MenuItem, Recipe, RawMaterial, calculateRecipeCost, cleanupOrphanedMenuItemsAndRecipes } from '../../lib/db';
+import {
+  db,
+  MenuItem,
+  Recipe,
+  RawMaterial,
+  calculateRecipeCost,
+  cleanupOrphanedMenuItemsAndRecipes,
+  resolveMenuItemStockMode,
+  computeIngredientCostAndQty
+} from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { formatCurrency, formatQuantityWithSubUnit, posToAccountingAmount } from '../../lib/utils';
+import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { useAuth } from '../../context/AuthContext';
 import { triggerServerDbSync } from '../../lib/serverSync';
 import { 
   Utensils, Plus, Edit2, Trash2, Search, CheckCircle2, AlertCircle, 
-  TrendingUp, DollarSign, Percent, ChevronDown, ChevronUp, Layers, Sparkles 
+  TrendingUp, DollarSign, Percent, ChevronDown, ChevronUp, Layers, Sparkles, Store, X, Save, Link2
 } from 'lucide-react';
 
 interface ProductionRecipesTabProps {
@@ -21,10 +31,19 @@ export default function ProductionRecipesTab({
   const recipes = useLiveQuery(() => db.recipes.toArray()) || [];
   const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
   const categories = useLiveQuery(() => db.categories.toArray()) || [];
+  const warehouses = useLiveQuery(() => db.warehouses.filter(w => w.isActive !== false).toArray()) || [];
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterStatus, setFilterStatus] = useState<'all' | 'has_recipe' | 'no_recipe'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'has_recipe' | 'direct_sale' | 'no_recipe'>('all');
   const [expandedItemId, setExpandedItemId] = useState<number | null>(null);
+
+  // Quick Direct Warehouse Link Modal state
+  const [directLinkItem, setDirectLinkItem] = useState<MenuItem | null>(null);
+  const [directMatId, setDirectMatId] = useState<number | undefined>(undefined);
+  const [directQty, setDirectQty] = useState<number>(1);
+  const [directUnit, setDirectUnit] = useState<string>('عدد');
+  const [directWhId, setDirectWhId] = useState<number | undefined>(undefined);
+  const [directSaving, setDirectSaving] = useState(false);
 
   // Materials lookup
   const materialsMap = useMemo(() => {
@@ -72,16 +91,53 @@ export default function ProductionRecipesTab({
   // Computed data for each valid menu item
   const itemsAnalysis = useMemo(() => {
     return menuItems.map(item => {
-      const recipe = item.id ? recipesMap.get(item.id) : undefined;
+      const resolved = resolveMenuItemStockMode({
+        menuItem: item,
+        allRecipes: recipes,
+        materialsList: rawMaterials,
+        materialsMap,
+      });
+
+      let recipe: Recipe | undefined = item.id ? recipesMap.get(item.id) : undefined;
       let cogs = 0;
       let overhead = 0;
       let breakdown: any[] = [];
+      let hasRecipe = false;
+      let isDirectSale = false;
+      let directMaterial: RawMaterial | undefined;
+      let directSaleQty = 1;
+      let directSaleUnit = 'عدد';
+      let isExplicitDirect = false;
 
-      if (recipe && recipe.ingredients && recipe.ingredients.length > 0) {
-        const costData = calculateRecipeCost(recipe, materialsMap);
+      if (resolved.kind === 'recipe') {
+        recipe = resolved.recipe;
+        hasRecipe = true;
+        const costData = calculateRecipeCost(resolved.recipe, materialsMap);
         cogs = costData.totalCost;
         overhead = costData.overheadCost;
         breakdown = costData.breakdown;
+      } else if (resolved.kind === 'direct') {
+        isDirectSale = true;
+        directMaterial = resolved.material;
+        directSaleQty = resolved.quantityPerSale;
+        directSaleUnit = resolved.saleUnit;
+        isExplicitDirect = resolved.isExplicitLink;
+        const unitCost = Number(resolved.material.weightedAveragePrice || resolved.material.unitPrice || 0);
+        const { totalCost } = computeIngredientCostAndQty(
+          resolved.quantityPerSale,
+          resolved.saleUnit,
+          unitCost,
+          resolved.material.unit || 'عدد'
+        );
+        cogs = Math.round(totalCost);
+        breakdown = [
+          {
+            materialName: resolved.material.name,
+            quantity: resolved.quantityPerSale,
+            unit: resolved.saleUnit,
+            total: cogs,
+          },
+        ];
       }
 
       const sellingPrice = posToAccountingAmount(item.price);
@@ -93,7 +149,13 @@ export default function ProductionRecipesTab({
       return {
         item,
         recipe,
-        hasRecipe: Boolean(recipe && recipe.ingredients && recipe.ingredients.length > 0),
+        hasRecipe,
+        isDirectSale,
+        hasCostConfigured: hasRecipe || isDirectSale,
+        directMaterial,
+        directSaleQty,
+        directSaleUnit,
+        isExplicitDirect,
         cogs,
         overhead,
         breakdown,
@@ -101,19 +163,21 @@ export default function ProductionRecipesTab({
         margin
       };
     });
-  }, [menuItems, recipesMap, materialsMap]);
+  }, [menuItems, recipes, recipesMap, rawMaterials, materialsMap]);
 
   // Filtered items
   const filteredAnalysis = useMemo(() => {
     return itemsAnalysis.filter(data => {
       if (filterStatus === 'has_recipe' && !data.hasRecipe) return false;
-      if (filterStatus === 'no_recipe' && data.hasRecipe) return false;
+      if (filterStatus === 'direct_sale' && !data.isDirectSale) return false;
+      if (filterStatus === 'no_recipe' && data.hasCostConfigured) return false;
 
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
         const matchesName = data.item.name.toLowerCase().includes(q);
         const catName = categoriesMap.get(data.item.categoryId)?.toLowerCase() || '';
-        return matchesName || catName.includes(q);
+        const directMatName = data.directMaterial?.name.toLowerCase() || '';
+        return matchesName || catName.includes(q) || directMatName.includes(q);
       }
 
       return true;
@@ -122,8 +186,11 @@ export default function ProductionRecipesTab({
 
   // Overall Stats
   const itemsWithRecipeCount = itemsAnalysis.filter(i => i.hasRecipe).length;
+  const directSaleCount = itemsAnalysis.filter(i => i.isDirectSale).length;
+  const coveredCount = itemsWithRecipeCount + directSaleCount;
+  const unconfiguredCount = itemsAnalysis.length - coveredCount;
   const avgMargin = useMemo(() => {
-    const valid = itemsAnalysis.filter(i => i.hasRecipe && i.margin > 0);
+    const valid = itemsAnalysis.filter(i => i.hasCostConfigured && i.margin > 0);
     if (valid.length === 0) return 0;
     const sum = valid.reduce((acc, v) => acc + v.margin, 0);
     return (sum / valid.length).toFixed(1);
@@ -162,6 +229,53 @@ export default function ProductionRecipesTab({
     }
   };
 
+  const openDirectLinkDialog = (data: (typeof itemsAnalysis)[number]) => {
+    const preMatId = data.item.linkedMaterialId || data.directMaterial?.id || rawMaterials[0]?.id;
+    const preMat = preMatId ? materialsMap.get(preMatId) : undefined;
+    setDirectLinkItem(data.item);
+    setDirectMatId(preMatId);
+    setDirectQty(data.item.directSaleQuantity || data.directSaleQty || 1);
+    setDirectUnit(data.item.directSaleUnit || preMat?.unit || 'عدد');
+    setDirectWhId(data.item.directWarehouseId);
+  };
+
+  const handleSaveDirectLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directLinkItem?.id || !directMatId || directSaving) return;
+    setDirectSaving(true);
+    try {
+      await db.menuItems.update(directLinkItem.id, {
+        saleMode: 'direct',
+        linkedMaterialId: Number(directMatId),
+        directSaleQuantity: Math.max(0.0001, Number(directQty) || 1),
+        directSaleUnit: directUnit || materialsMap.get(directMatId)?.unit || 'عدد',
+        directWarehouseId: directWhId ? Number(directWhId) : undefined,
+      });
+      triggerServerDbSync(50);
+      setDirectLinkItem(null);
+    } finally {
+      setDirectSaving(false);
+    }
+  };
+
+  const handleClearDirectMode = async () => {
+    if (!directLinkItem?.id || directSaving) return;
+    setDirectSaving(true);
+    try {
+      await db.menuItems.update(directLinkItem.id, {
+        saleMode: 'recipe',
+        linkedMaterialId: undefined,
+        directSaleQuantity: undefined,
+        directSaleUnit: undefined,
+        directWarehouseId: undefined,
+      });
+      triggerServerDbSync(50);
+      setDirectLinkItem(null);
+    } finally {
+      setDirectSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {orphanedMenuItems.length > 0 && (
@@ -192,12 +306,14 @@ export default function ProductionRecipesTab({
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between">
           <div>
-            <span className="text-xs font-semibold text-slate-500">پوشش فرمول تولید</span>
+            <span className="text-xs font-semibold text-slate-500">پوشش فرمول و فروش مستقیم</span>
             <h3 className="text-xl font-bold text-slate-900 mt-1 font-mono">
-              {itemsWithRecipeCount} از {menuItems.length} غذا
+              {coveredCount} از {menuItems.length} کالا
             </h3>
             <span className="text-[11px] text-indigo-600 font-bold mt-1 block">
-              {menuItems.length > 0 ? `${Math.round((itemsWithRecipeCount / menuItems.length) * 100)}% منو دارای فرمول دقیق` : 'منو خالی'}
+              {menuItems.length > 0
+                ? `${itemsWithRecipeCount} فرمول تولید • ${directSaleCount} فروش مستقیم`
+                : 'منو خالی'}
             </span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -227,7 +343,7 @@ export default function ProductionRecipesTab({
               فعال و هوشمند
             </h3>
             <span className="text-[11px] text-teal-600 font-bold mt-1 block">
-              کسر لحظه‌ای مواد با صدور فاکتور
+              کسر فرمول پخت و فروش مستقیم با صدور فاکتور
             </span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
@@ -244,7 +360,7 @@ export default function ProductionRecipesTab({
               type="text"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder="جستجوی نام غذا یا دسته‌بندی..."
+              placeholder="جستجوی نام غذا، دسته‌بندی یا کالای انبار..."
               className="w-full pl-3 pr-9 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 outline-none text-xs"
             />
             <Search size={15} className="absolute right-3 top-2.5 text-slate-400" />
@@ -255,9 +371,10 @@ export default function ProductionRecipesTab({
             onChange={e => setFilterStatus(e.target.value as any)}
             className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 font-bold text-xs outline-none"
           >
-            <option value="all">همه غذاهای منو</option>
+            <option value="all">همه اقلام منو ({menuItems.length})</option>
             <option value="has_recipe">دارای فرمول ساخت ({itemsWithRecipeCount})</option>
-            <option value="no_recipe">فاقد فرمول ساخت ({menuItems.length - itemsWithRecipeCount})</option>
+            <option value="direct_sale">خرید و فروش مستقیم ({directSaleCount})</option>
+            <option value="no_recipe">نیازمند تعریف فرمول یا اتصال ({unconfiguredCount})</option>
           </select>
         </div>
 
@@ -297,7 +414,20 @@ export default function ProductionRecipesTab({
                 </tr>
               ) : (
                 filteredAnalysis.map(data => {
-                  const { item, recipe, hasRecipe, cogs, profit, margin, breakdown } = data;
+                  const {
+                    item,
+                    recipe,
+                    hasRecipe,
+                    isDirectSale,
+                    hasCostConfigured,
+                    directMaterial,
+                    directSaleQty,
+                    directSaleUnit,
+                    cogs,
+                    profit,
+                    margin,
+                    breakdown,
+                  } = data;
                   const isExpanded = expandedItemId === item.id;
 
                   return (
@@ -321,6 +451,11 @@ export default function ProductionRecipesTab({
                                 <span>{isExpanded ? 'بستن ریز اقلام' : `مشاهده ${recipe?.ingredients.length} قلم مواد`}</span>
                                 {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                               </button>
+                            )}
+                            {isDirectSale && directMaterial && (
+                              <span className="text-[10px] text-teal-700 font-bold block mt-0.5">
+                                کسر مستقیم {formatQuantityWithSubUnit(directSaleQty, directSaleUnit)} از «{directMaterial.name}»
+                              </span>
                             )}
                           </div>
                         </td>
@@ -352,23 +487,41 @@ export default function ProductionRecipesTab({
 
                         <td className="py-3 px-4 text-center">
                           {hasRecipe ? (
-                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 flex items-center justify-center gap-1 w-max mx-auto">
+                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 inline-flex items-center justify-center gap-1 w-max mx-auto">
                               <CheckCircle2 size={13} />
                               <span>دارای فرمول تولید</span>
                             </span>
+                          ) : isDirectSale ? (
+                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-800 border border-teal-200 inline-flex items-center justify-center gap-1 w-max mx-auto">
+                              <Store size={13} />
+                              <span>خرید و فروش مستقیم (بدون نیاز به فرمول)</span>
+                            </span>
                           ) : (
-                            <button
-                              onClick={() => onOpenRecipeModal(null, item.id)}
-                              className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors flex items-center justify-center gap-1 w-max mx-auto cursor-pointer"
-                            >
-                              <Plus size={13} />
-                              <span>تعریف فرمول ساخت</span>
-                            </button>
+                            <div className="flex flex-wrap items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onOpenRecipeModal(null, item.id)}
+                                className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors inline-flex items-center justify-center gap-1 cursor-pointer"
+                              >
+                                <Plus size={12} />
+                                <span>تعریف فرمول ساخت</span>
+                              </button>
+                              {can('recipe_manage') && (
+                                <button
+                                  type="button"
+                                  onClick={() => openDirectLinkDialog(data)}
+                                  className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-800 border border-teal-200 hover:bg-teal-100 transition-colors inline-flex items-center justify-center gap-1 cursor-pointer"
+                                >
+                                  <Link2 size={12} />
+                                  <span>اتصال فروش مستقیم انبار</span>
+                                </button>
+                              )}
+                            </div>
                           )}
                         </td>
 
                         <td className="py-3 px-4 text-left font-mono font-bold">
-                          {hasRecipe ? (
+                          {hasCostConfigured ? (
                             <span className="text-amber-900">{formatCurrency(cogs)}</span>
                           ) : (
                             <span className="text-slate-400">-</span>
@@ -376,7 +529,7 @@ export default function ProductionRecipesTab({
                         </td>
 
                         <td className="py-3 px-4 text-left font-mono font-bold">
-                          {hasRecipe ? (
+                          {hasCostConfigured ? (
                             <span className="text-emerald-900">{formatCurrency(profit)}</span>
                           ) : (
                             <span className="text-slate-400">-</span>
@@ -384,7 +537,7 @@ export default function ProductionRecipesTab({
                         </td>
 
                         <td className="py-3 px-4 text-center">
-                          {hasRecipe ? (
+                          {hasCostConfigured ? (
                             <span className={`px-2 py-0.5 rounded-md font-mono font-black text-xs ${
                               margin >= 45 ? 'bg-emerald-100 text-emerald-800' :
                               margin >= 25 ? 'bg-blue-100 text-blue-800' :
@@ -401,6 +554,18 @@ export default function ProductionRecipesTab({
                           <div className="flex items-center justify-center gap-1">
                             {can('recipe_manage') ? (
                               <>
+                                <button
+                                  type="button"
+                                  onClick={() => openDirectLinkDialog(data)}
+                                  title="تنظیم اتصال فروش مستقیم انبار"
+                                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                                    isDirectSale
+                                      ? 'text-teal-700 bg-teal-50 hover:bg-teal-100'
+                                      : 'text-slate-400 hover:text-teal-600 hover:bg-teal-50'
+                                  }`}
+                                >
+                                  <Store size={16} />
+                                </button>
                                 <button
                                   onClick={() => onOpenRecipeModal(recipe, item.id)}
                                   title={hasRecipe ? "ویرایش فرمول تولید" : "تعریف فرمول تولید"}
@@ -459,6 +624,137 @@ export default function ProductionRecipesTab({
           </table>
         </div>
       </div>
+
+      {/* Quick Direct Buy & Sell Warehouse Link Modal */}
+      {directLinkItem && (
+        <div className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-5 bg-slate-900/60 backdrop-blur-xs" dir="rtl">
+          <div className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-slate-100 relative">
+            <button
+              type="button"
+              onClick={() => setDirectLinkItem(null)}
+              className="absolute left-4 top-4 p-2 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              <X size={18} />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 rounded-2xl bg-teal-100 text-teal-700 flex items-center justify-center shrink-0">
+                <Store size={20} />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">اتصال فروش مستقیم انبار</h3>
+                <p className="text-xs text-slate-500">کالای منو: <strong>{directLinkItem.name}</strong> (بدون نیاز به فرمول پخت)</p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveDirectLink} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">انبار کسر موجودی (اختیاری)</label>
+                <select
+                  value={directWhId || ''}
+                  onChange={e => setDirectWhId(e.target.value ? Number(e.target.value) : undefined)}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold outline-none"
+                >
+                  <option value="">هوشمند / خودکار (انبار دارای موجودی این کالا)</option>
+                  {warehouses.map(wh => (
+                    <option key={wh.id} value={wh.id}>
+                      {wh.name} ({wh.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">کالای متناظر در انبار *</label>
+                <select
+                  value={directMatId || ''}
+                  onChange={e => {
+                    const id = e.target.value ? Number(e.target.value) : undefined;
+                    setDirectMatId(id);
+                    const mat = id ? materialsMap.get(id) : undefined;
+                    if (mat?.unit) setDirectUnit(mat.unit);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold outline-none"
+                  required
+                >
+                  <option value="">-- انتخاب کالای انبار --</option>
+                  {rawMaterials
+                    .filter(m => !directWhId || isMaterialVisibleInWarehouse(m, directWhId))
+                    .map(m => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.code} - {m.unit})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">مقدار کسر در هر فروش *</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    value={directQty}
+                    onChange={e => setDirectQty(Math.max(0.0001, parseFloat(e.target.value) || 1))}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold outline-none"
+                    dir="ltr"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">واحد کسر</label>
+                  <select
+                    value={directUnit}
+                    onChange={e => setDirectUnit(e.target.value)}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold outline-none"
+                  >
+                    {Array.from(new Set([directUnit, 'عدد', 'کیلوگرم', 'گرم', 'لیتر', 'میلی‌لیتر', 'بسته', 'قوطی', 'بطری', 'پرس']))
+                      .filter(Boolean)
+                      .map(u => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                {directLinkItem.saleMode === 'direct' ? (
+                  <button
+                    type="button"
+                    onClick={handleClearDirectMode}
+                    disabled={directSaving}
+                    className="px-3 py-2 rounded-xl text-rose-600 bg-rose-50 hover:bg-rose-100 text-xs font-bold cursor-pointer"
+                  >
+                    تغییر به فرمولی
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDirectLinkItem(null)}
+                    className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 text-xs font-bold cursor-pointer"
+                  >
+                    انصراف
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={directSaving || !directMatId}
+                    className="px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Save size={15} />
+                    <span>ذخیره اتصال مستقیم</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

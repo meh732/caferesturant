@@ -22,6 +22,11 @@ export interface MenuItem {
   image?: string;
   description?: string; // ترکیبات و مواد تشکیل‌دهنده (جهت نمایش به مشتری)
   order?: number; // ترتیب نمایش دلخواه با درگ اند دراپ
+  saleMode?: 'recipe' | 'direct'; // 'recipe' = تولیدی (فرمول ساخت) | 'direct' = خرید و فروش مستقیم (کسر از انبار)
+  linkedMaterialId?: number; // شناسه کالای متصل در انبار برای فروش مستقیم
+  directSaleQuantity?: number; // مقدار کسر به ازای هر ۱ واحد فروش (پیش‌فرض ۱)
+  directSaleUnit?: string; // واحد مصرف در فروش مستقیم (در صورت خالی بودن، واحد کالا در انبار)
+  directWarehouseId?: number; // شناسه انبار اختصاصی کسر فروش مستقیم (اختیاری)
 }
 
 export interface OrderItem {
@@ -2523,7 +2528,7 @@ export async function recordPurchaseStock(params: {
   totalAmount: number;
   date: Date;
   supplierName?: string;
-}): Promise<void> {
+}): Promise<{ materialId: number; warehouseId: number } | undefined> {
   const {
     expenseId,
     invoiceNumber,
@@ -2624,6 +2629,65 @@ export async function recordPurchaseStock(params: {
   });
 
   triggerServerDbSync(200);
+  return { materialId: finalMaterialId, warehouseId: targetWhId };
+}
+
+export async function upsertDirectSaleMenuLink(params: {
+  materialId: number;
+  materialName: string;
+  price: number;
+  categoryId: number;
+  unit?: string;
+  warehouseId?: number;
+  directSaleQuantity?: number;
+  existingMenuItemId?: number;
+}): Promise<number> {
+  const cleanQty = Math.max(0.0001, Math.round(((Number(params.directSaleQuantity) || 1) + Number.EPSILON) * 10000) / 10000);
+  const cleanPrice = Math.max(0, Math.round(Number(params.price) || 0));
+  const targetWhId = params.warehouseId ? Number(params.warehouseId) : undefined;
+  const normalizedName = normalizePersianText(params.materialName);
+
+  const allMenuItems = await db.menuItems.toArray();
+  let targetItem = params.existingMenuItemId
+    ? allMenuItems.find(m => Number(m.id) === Number(params.existingMenuItemId))
+    : undefined;
+  if (!targetItem) {
+    targetItem = allMenuItems.find(m => m.saleMode === 'direct' && Number(m.linkedMaterialId) === Number(params.materialId));
+  }
+  if (!targetItem && normalizedName) {
+    targetItem = allMenuItems.find(m => normalizePersianText(m.name) === normalizedName);
+  }
+
+  if (targetItem?.id) {
+    await db.menuItems.update(targetItem.id, {
+      saleMode: 'direct',
+      linkedMaterialId: Number(params.materialId),
+      directSaleQuantity: cleanQty,
+      directSaleUnit: params.unit || targetItem.directSaleUnit,
+      directWarehouseId: targetWhId ?? targetItem.directWarehouseId,
+      ...(cleanPrice > 0 ? { price: cleanPrice } : {}),
+      ...(params.categoryId ? { categoryId: Number(params.categoryId) } : {}),
+      isActive: true,
+    });
+    triggerServerDbSync(50);
+    return Number(targetItem.id);
+  }
+
+  const maxOrder = allMenuItems.reduce((mx, m) => Math.max(mx, Number(m.order ?? m.id ?? 0)), 0);
+  const newId = await db.menuItems.add({
+    categoryId: Number(params.categoryId),
+    name: params.materialName.trim(),
+    price: cleanPrice,
+    isActive: true,
+    order: maxOrder + 1,
+    saleMode: 'direct',
+    linkedMaterialId: Number(params.materialId),
+    directSaleQuantity: cleanQty,
+    directSaleUnit: params.unit,
+    directWarehouseId: targetWhId,
+  } as MenuItem);
+  triggerServerDbSync(50);
+  return Number(newId);
 }
 
 /**
@@ -2862,10 +2926,146 @@ export async function updateWarehouseTransfer(
   });
 }
 
+export type ResolvedMenuItemStockMode =
+  | { kind: 'recipe'; recipe: Recipe }
+  | {
+      kind: 'direct';
+      material: RawMaterial;
+      quantityPerSale: number;
+      saleUnit: string;
+      preferredWarehouseId?: number;
+      isExplicitLink: boolean;
+    }
+  | { kind: 'none' };
+
 /**
- * Automatically deducts raw materials from the kitchen/production warehouse
- * based on each sold menu item's recipe (فرمول تولید), calculates the exact
- * Cost of Goods Sold (قیمت تمام شده), and logs perpetual inventory transactions.
+ * Single source of truth for resolving how a sold/menu item affects inventory & COGS:
+ * - Explicit direct buy-and-sell items (saleMode === 'direct') NEVER require a recipe.
+ * - Un-reciped items whose name matches a warehouse material resolve directly to that material (1 full unit unless overridden).
+ */
+export function resolveMenuItemStockMode(params: {
+  menuItem?: MenuItem;
+  itemName?: string;
+  itemMenuItemId?: number;
+  allRecipes: Recipe[];
+  materialsList: RawMaterial[];
+  materialsMap?: Map<number, RawMaterial>;
+}): ResolvedMenuItemStockMode {
+  const { menuItem, itemName, itemMenuItemId, allRecipes, materialsList } = params;
+  const cleanItemName = normalizePersianText(itemName || menuItem?.name || '');
+  const resolvedMenuId = Number(itemMenuItemId || menuItem?.id || 0);
+
+  const lookupMat = (matId?: number): RawMaterial | undefined => {
+    if (!matId) return undefined;
+    if (params.materialsMap) return params.materialsMap.get(Number(matId));
+    return materialsList.find(m => Number(m.id) === Number(matId));
+  };
+
+  // 1. Explicit Direct Buy & Sell Mode: bypass recipes completely
+  if (menuItem?.saleMode === 'direct') {
+    const linked =
+      lookupMat(menuItem.linkedMaterialId) ||
+      (cleanItemName ? materialsList.find(m => normalizePersianText(m.name) === cleanItemName) : undefined);
+    if (linked && linked.id) {
+      const qty = Math.round(((Number(menuItem.directSaleQuantity) || 1) + Number.EPSILON) * 10000) / 10000;
+      return {
+        kind: 'direct',
+        material: linked,
+        quantityPerSale: qty > 0 ? qty : 1,
+        saleUnit: menuItem.directSaleUnit || linked.unit || 'عدد',
+        preferredWarehouseId: menuItem.directWarehouseId ? Number(menuItem.directWarehouseId) : undefined,
+        isExplicitLink: true,
+      };
+    }
+    return { kind: 'none' };
+  }
+
+  // 2. Explicit active recipe by menuItemId or exact normalized name
+  let recipe: Recipe | undefined;
+  if (resolvedMenuId) {
+    recipe = allRecipes.find(r => Number(r.menuItemId) === resolvedMenuId && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
+  }
+  if (!recipe && cleanItemName) {
+    recipe = allRecipes.find(r => normalizePersianText(r.menuItemName) === cleanItemName && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
+  }
+  if (recipe) {
+    return { kind: 'recipe', recipe };
+  }
+
+  // 3. Direct exact RawMaterial name match BEFORE fuzzy/keyword recipe guesses
+  // (So ready-made items bought & sold under the same name never get hijacked by a dish keyword recipe)
+  if (cleanItemName) {
+    const exactDirectMat = materialsList.find(m => normalizePersianText(m.name) === cleanItemName);
+    if (exactDirectMat && exactDirectMat.id) {
+      const qty = Math.round(((Number(menuItem?.directSaleQuantity) || 1) + Number.EPSILON) * 10000) / 10000;
+      return {
+        kind: 'direct',
+        material: exactDirectMat,
+        quantityPerSale: qty > 0 ? qty : 1,
+        saleUnit: menuItem?.directSaleUnit || exactDirectMat.unit || 'عدد',
+        preferredWarehouseId: menuItem?.directWarehouseId ? Number(menuItem.directWarehouseId) : undefined,
+        isExplicitLink: Boolean(menuItem?.linkedMaterialId),
+      };
+    }
+  }
+
+  // 4. Partial recipe name & dish category fallback for unlinked restaurant dishes
+  if (cleanItemName) {
+    recipe = allRecipes.find(r => {
+      if (r.isActive === false || !Array.isArray(r.ingredients) || r.ingredients.length === 0) return false;
+      const rName = normalizePersianText(r.menuItemName);
+      return rName.includes(cleanItemName) || cleanItemName.includes(rName);
+    });
+    if (!recipe) {
+      if (cleanItemName.includes('پیتزا') || cleanItemName.includes('pizza')) {
+        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('پیتزا') && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
+      } else if (cleanItemName.includes('برگر') || cleanItemName.includes('burger')) {
+        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
+      } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
+        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
+      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
+        recipe = allRecipes.find(r => {
+          const rNorm = normalizePersianText(r.menuItemName);
+          return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0;
+        });
+      }
+    }
+    if (recipe) {
+      return { kind: 'recipe', recipe };
+    }
+  }
+
+  // 5. Partial countable RawMaterial fallback (packaged retail goods with length >= 4)
+  if (cleanItemName.length >= 4) {
+    const isWeightOrVolUnit = (u?: string) => {
+      const nu = normalizePersianText(u || '');
+      return nu.includes('کیلو') || nu === 'kg' || nu.includes('گرم') || nu.includes('لیتر') || nu.includes('میلی');
+    };
+    const partialMat = materialsList.find(m => {
+      if (isWeightOrVolUnit(m.unit)) return false;
+      const mNorm = normalizePersianText(m.name);
+      return mNorm.length >= 4 && (mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm));
+    });
+    if (partialMat && partialMat.id) {
+      const qty = Math.round(((Number(menuItem?.directSaleQuantity) || 1) + Number.EPSILON) * 10000) / 10000;
+      return {
+        kind: 'direct',
+        material: partialMat,
+        quantityPerSale: qty > 0 ? qty : 1,
+        saleUnit: menuItem?.directSaleUnit || partialMat.unit || 'عدد',
+        preferredWarehouseId: menuItem?.directWarehouseId ? Number(menuItem.directWarehouseId) : undefined,
+        isExplicitLink: false,
+      };
+    }
+  }
+
+  return { kind: 'none' };
+}
+
+/**
+ * Automatically deducts raw materials from warehouse inventory based on each sold item:
+ * - Direct buy-and-sell items deduct directly from the linked/purchased warehouse & material without requiring a recipe.
+ * - Manufactured menu items deduct BOM ingredients from the kitchen/production warehouse based on Recipe.
  */
 export async function deductProductionStockForOrder(order: Order, preferredWhId?: number): Promise<{
   totalCOGS: number;
@@ -2878,10 +3078,13 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
     return mat.allowedWarehouseIds.some(id => Number(id) === Number(targetWhId));
   };
 
-  // 1. Find Kitchen / Production Warehouse & load active warehouse/stock caches
-  const [allWh, allExistingStocks] = await Promise.all([
+  // 1. Load active warehouses, live stocks, menu items, raw materials, and recipes
+  const [allWh, allExistingStocks, allMenuItems, materialsList, allRecipes] = await Promise.all([
     db.warehouses.toArray(),
-    db.warehouseStocks.toArray()
+    db.warehouseStocks.toArray(),
+    db.menuItems.toArray(),
+    db.rawMaterials.toArray(),
+    db.recipes.toArray()
   ]);
 
   const activeNonWasteWhs = allWh.filter(w => w.id && w.isActive !== false && w.type !== 'waste');
@@ -2904,7 +3107,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
   }
 
   if (!productionWh || !productionWh.id) {
-    console.warn('No active warehouse found to deduct production raw materials.');
+    console.warn('No active warehouse found to deduct stock.');
     return { totalCOGS: 0, productionWarehouseId: 0, deductedCount: 0 };
   }
 
@@ -2917,7 +3120,10 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
     stockQtyMap.set(key, roundQty4((stockQtyMap.get(key) || 0) + (Number(s.quantity) || 0)));
   }
 
-  const resolveWarehouseForMaterial = (mat: RawMaterial | undefined): Warehouse | null => {
+  const resolveWarehouseForMaterial = (
+    mat: RawMaterial | undefined,
+    opts?: { isDirectSale?: boolean; explicitDirectWhId?: number }
+  ): Warehouse | null => {
     const matId = mat?.id ? Number(mat.id) : 0;
     const allowedWhs = mat
       ? candidatePool.filter(w => w.id && isMatAllowedInWh(mat, Number(w.id)))
@@ -2928,21 +3134,41 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
       return null;
     }
 
-    // 1. Respect explicit preferredWhId only if allowed for this material
-    if (preferredWhId) {
-      const prefAllowed = allowedWhs.find(w => Number(w.id) === Number(preferredWhId));
-      if (prefAllowed) return prefAllowed;
+    // 1. Caller-passed explicit preferredWhId or menuItem.directWarehouseId wins if allowed
+    const explicitWhId = preferredWhId ? Number(preferredWhId) : opts?.explicitDirectWhId;
+    if (explicitWhId) {
+      const explicitAllowed = allowedWhs.find(w => Number(w.id) === explicitWhId);
+      if (explicitAllowed) return explicitAllowed;
     }
 
-    // 2. If default production warehouse is allowed for this material:
+    // 2. For direct buy-and-sell items: deduct from the warehouse that actually holds stock
+    //    (e.g. if item was bought into isPurchaseDefault/Central warehouse and kitchen has 0, do NOT drive kitchen negative while leaving purchase stock untouched!)
+    if (opts?.isDirectSale && matId) {
+      const defAllowed = allowedWhs.find(w => Number(w.id) === defaultWhId);
+      const defQty = defAllowed ? (stockQtyMap.get(`${defaultWhId}::${matId}`) || 0) : 0;
+      const purchaseAllowed = allowedWhs.find(w => Boolean(w.isPurchaseDefault));
+      const purchaseQty = purchaseAllowed ? (stockQtyMap.get(`${Number(purchaseAllowed.id)}::${matId}`) || 0) : 0;
+
+      // Prefer a stocked warehouse: if purchase-default has stock while production-default doesn't, use purchase-default;
+      // otherwise pick any stocked non-central allowed warehouse, then any stocked allowed warehouse.
+      if (defAllowed && defQty > 0) return defAllowed;
+      if (purchaseAllowed && purchaseQty > 0) return purchaseAllowed;
+      const stockedAllowed =
+        allowedWhs.find(w => w.type !== 'central' && (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0)
+        || allowedWhs.find(w => (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0);
+      if (stockedAllowed) return stockedAllowed;
+      if (purchaseAllowed) return purchaseAllowed;
+      if (defAllowed) return defAllowed;
+      return allowedWhs[0];
+    }
+
+    // 3. For recipe production ingredients: use default production warehouse when allowed
     const defAllowed = allowedWhs.find(w => Number(w.id) === defaultWhId);
     if (defAllowed) {
       const defQty = matId ? (stockQtyMap.get(`${defaultWhId}::${matId}`) || 0) : 0;
       if (hasExplicitProdWh || defQty > 0) {
         return defAllowed;
       }
-      // If NO explicit kitchen/production default warehouse was configured,
-      // prefer an allowed warehouse that actually holds positive stock instead of creating -grams in allWh[0]
       if (matId) {
         const stockedWh = allowedWhs.find(w => (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0);
         if (stockedWh) return stockedWh;
@@ -2950,8 +3176,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
       return defAllowed;
     }
 
-    // 3. Default production warehouse is NOT allowed for this material -> never touch it!
-    // Pick from allowed warehouses (preferring one that holds stock > 0)
+    // 4. Production warehouse is NOT allowed for this material -> pick stocked allowed warehouse
     if (matId) {
       const stockedAllowed =
         allowedWhs.find(w => w.type !== 'central' && (stockQtyMap.get(`${Number(w.id)}::${matId}`) || 0) > 0)
@@ -2965,60 +3190,43 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
   let deductedCount = 0;
   let firstDeductedWhId = 0;
 
-  // Cache materials for fast price resolution
-  const materialsList = await db.rawMaterials.toArray();
   const materialsMap = new Map<number, RawMaterial>();
   materialsList.forEach(m => {
     if (m.id) materialsMap.set(Number(m.id), m);
   });
 
-  const allRecipes = await db.recipes.toArray();
+  const menuItemsMap = new Map<number, MenuItem>();
+  const menuItemsByName = new Map<string, MenuItem>();
+  allMenuItems.forEach(mi => {
+    if (mi.id) menuItemsMap.set(Number(mi.id), mi);
+    if (mi.name) menuItemsByName.set(normalizePersianText(mi.name), mi);
+  });
 
   for (const orderItem of order.items) {
     const itemQty = Number(orderItem.quantity) || 1;
     const cleanItemName = normalizePersianText(orderItem.name || '');
+    const matchedMenuItem =
+      (orderItem.menuItemId ? menuItemsMap.get(Number(orderItem.menuItemId)) : undefined)
+      || (cleanItemName ? menuItemsByName.get(cleanItemName) : undefined);
 
-    // 1. Find recipe for this menu item:
-    // a. By menuItemId
-    let recipe: Recipe | undefined;
-    if (orderItem.menuItemId) {
-      recipe = allRecipes.find(r => Number(r.menuItemId) === Number(orderItem.menuItemId) && r.isActive !== false);
-    }
-    // b. By exact normalized name
-    if (!recipe && cleanItemName) {
-      recipe = allRecipes.find(r => normalizePersianText(r.menuItemName) === cleanItemName && r.isActive !== false);
-    }
-    // c. By partial normalized name
-    if (!recipe && cleanItemName) {
-      recipe = allRecipes.find(r => {
-        const rName = normalizePersianText(r.menuItemName);
-        return (rName.includes(cleanItemName) || cleanItemName.includes(rName)) && r.isActive !== false;
-      });
-    }
-    // d. Dish category fallback
-    if (!recipe && cleanItemName) {
-      if (cleanItemName.includes('پیتزا') || cleanItemName.includes('pizza')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('پیتزا') && r.isActive !== false);
-      } else if (cleanItemName.includes('برگر') || cleanItemName.includes('burger')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false);
-      } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false);
-      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
-        recipe = allRecipes.find(r => {
-          const rNorm = normalizePersianText(r.menuItemName);
-          return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false;
-        });
-      }
-    }
+    const resolved = resolveMenuItemStockMode({
+      menuItem: matchedMenuItem,
+      itemName: orderItem.name,
+      itemMenuItemId: orderItem.menuItemId,
+      allRecipes,
+      materialsList,
+      materialsMap,
+    });
 
-    if (recipe && recipe.ingredients && recipe.ingredients.length > 0) {
+    if (resolved.kind === 'recipe') {
+      const recipe = resolved.recipe;
       let itemSingleUnitCost = 0;
 
       for (const ingredient of recipe.ingredients) {
         const ingMatId = Number(ingredient.materialId);
         const liveMat = materialsMap.get(ingMatId);
         const unitPrice = liveMat ? (Number(liveMat.weightedAveragePrice) || Number(liveMat.unitPrice) || Number(ingredient.unitCost)) : Number(ingredient.unitCost);
-        
+
         // Use smart ingredient cost and quantity conversion
         const { normalizedQty: singleNormQty, totalCost: singleCost } = computeIngredientCostAndQty(
           ingredient.quantity,
@@ -3070,64 +3278,57 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
 
       const overhead = (Number(recipe.overheadCost) || 0) * itemQty;
       totalCOGS += (itemSingleUnitCost * itemQty) + overhead;
-    } else {
-      // Direct raw material match ONLY for exact name or countable packaged items (never guess 0.220 kg on un-reciped weighted foods)
-      const isWeightOrVolUnit = (u?: string) => {
-        const nu = normalizePersianText(u || '');
-        return nu.includes('کیلو') || nu === 'kg' || nu.includes('گرم') || nu.includes('لیتر') || nu.includes('میلی');
-      };
-
-      let directMat = materialsList.find(m => normalizePersianText(m.name) === cleanItemName);
-
-      if (!directMat && cleanItemName.length >= 4) {
-        directMat = materialsList.find(m => {
-          if (isWeightOrVolUnit(m.unit)) return false;
-          const mNorm = normalizePersianText(m.name);
-          return mNorm.length >= 4 && (mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm));
-        });
+    } else if (resolved.kind === 'direct') {
+      const directMat = resolved.material;
+      const matId = Number(directMat.id);
+      const targetWh = resolveWarehouseForMaterial(directMat, {
+        isDirectSale: true,
+        explicitDirectWhId: resolved.preferredWarehouseId,
+      });
+      if (!targetWh || !targetWh.id) {
+        continue;
       }
+      const whId = Number(targetWh.id);
+      const whName = targetWh.name;
+      if (!firstDeductedWhId) firstDeductedWhId = whId;
 
-      if (directMat && directMat.id) {
-        const matId = Number(directMat.id);
-        const targetWh = resolveWarehouseForMaterial(directMat);
-        if (!targetWh || !targetWh.id) {
-          continue;
-        }
-        const whId = Number(targetWh.id);
-        const whName = targetWh.name;
-        if (!firstDeductedWhId) firstDeductedWhId = whId;
+      const unitCost = Number(directMat.weightedAveragePrice) || Number(directMat.unitPrice) || 0;
+      const { normalizedQty: singleNormQty, totalCost: singleCost } = computeIngredientCostAndQty(
+        resolved.quantityPerSale,
+        resolved.saleUnit,
+        unitCost,
+        directMat.unit
+      );
+      const totalUsedQty = roundQty4(singleNormQty * itemQty);
+      if (totalUsedQty <= 0) continue;
 
-        const unitCost = Number(directMat.weightedAveragePrice) || Number(directMat.unitPrice) || 0;
-        const perPortionFactor = isWeightOrVolUnit(directMat.unit) ? 0.220 : 1;
-        const totalUsedQty = roundQty4(itemQty * perPortionFactor);
-        const lineCost = totalUsedQty * unitCost;
-        totalCOGS += lineCost;
+      const lineCost = singleCost > 0 ? singleCost * itemQty : totalUsedQty * unitCost;
+      totalCOGS += lineCost;
 
-        const { prevQty, newQty } = await applyDeltaToWarehouseStock(whId, matId, -totalUsedQty);
-        stockQtyMap.set(`${whId}::${matId}`, newQty);
+      const { prevQty, newQty } = await applyDeltaToWarehouseStock(whId, matId, -totalUsedQty);
+      stockQtyMap.set(`${whId}::${matId}`, newQty);
 
-        await db.stockTransactions.add({
-          warehouseId: whId,
-          warehouseName: whName,
-          materialId: matId,
-          materialName: directMat.name,
-          unit: directMat.unit,
-          type: 'sale_production_out',
-          quantityChange: -totalUsedQty,
-          quantityBefore: prevQty,
-          quantityAfter: newQty,
-          unitCost: unitCost,
-          totalCost: Math.round(lineCost),
-          referenceId: String(order.invoiceNumber || order.id || 'فروش'),
-          referenceType: 'order_sale',
-          orderId: order.id,
-          description: `کسر مصرف در فروش #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
-          date: order.createdAt || new Date(),
-          createdAt: new Date()
-        });
+      await db.stockTransactions.add({
+        warehouseId: whId,
+        warehouseName: whName,
+        materialId: matId,
+        materialName: directMat.name,
+        unit: directMat.unit,
+        type: 'sale_production_out',
+        quantityChange: -totalUsedQty,
+        quantityBefore: prevQty,
+        quantityAfter: newQty,
+        unitCost: unitCost,
+        totalCost: Math.round(lineCost),
+        referenceId: String(order.invoiceNumber || order.id || 'فروش'),
+        referenceType: 'order_sale',
+        orderId: order.id,
+        description: `کسر فروش مستقیم کالا در فاکتور #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
+        date: order.createdAt || new Date(),
+        createdAt: new Date()
+      });
 
-        deductedCount++;
-      }
+      deductedCount++;
     }
   }
 
@@ -3280,47 +3481,40 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
   const targetWhId = Number(productionWh.id);
   const whName = productionWh.name;
 
-  const materialsList = await db.rawMaterials.toArray();
+  const [materialsList, allRecipes, allMenuItems] = await Promise.all([
+    db.rawMaterials.toArray(),
+    db.recipes.toArray(),
+    db.menuItems.toArray(),
+  ]);
   const materialsMap = new Map<number, RawMaterial>();
   materialsList.forEach(m => {
     if (m.id) materialsMap.set(Number(m.id), m);
   });
-
-  const allRecipes = await db.recipes.toArray();
+  const menuItemsMap = new Map<number, MenuItem>();
+  const menuItemsByName = new Map<string, MenuItem>();
+  allMenuItems.forEach(mi => {
+    if (mi.id) menuItemsMap.set(Number(mi.id), mi);
+    if (mi.name) menuItemsByName.set(normalizePersianText(mi.name), mi);
+  });
 
   for (const orderItem of order.items) {
     const itemQty = Number(orderItem.quantity) || 1;
     const cleanItemName = normalizePersianText(orderItem.name || '');
+    const matchedMenuItem =
+      (orderItem.menuItemId ? menuItemsMap.get(Number(orderItem.menuItemId)) : undefined)
+      || (cleanItemName ? menuItemsByName.get(cleanItemName) : undefined);
 
-    let recipe: Recipe | undefined;
-    if (orderItem.menuItemId) {
-      recipe = allRecipes.find(r => Number(r.menuItemId) === Number(orderItem.menuItemId) && r.isActive !== false);
-    }
-    if (!recipe && cleanItemName) {
-      recipe = allRecipes.find(r => normalizePersianText(r.menuItemName) === cleanItemName && r.isActive !== false);
-    }
-    if (!recipe && cleanItemName) {
-      recipe = allRecipes.find(r => {
-        const rName = normalizePersianText(r.menuItemName);
-        return (rName.includes(cleanItemName) || cleanItemName.includes(rName)) && r.isActive !== false;
-      });
-    }
-    if (!recipe && cleanItemName) {
-      if (cleanItemName.includes('پیتزا') || cleanItemName.includes('pizza')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('پیتزا') && r.isActive !== false);
-      } else if (cleanItemName.includes('برگر') || cleanItemName.includes('burger')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false);
-      } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false);
-      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
-        recipe = allRecipes.find(r => {
-          const rNorm = normalizePersianText(r.menuItemName);
-          return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false;
-        });
-      }
-    }
+    const resolved = resolveMenuItemStockMode({
+      menuItem: matchedMenuItem,
+      itemName: orderItem.name,
+      itemMenuItemId: orderItem.menuItemId,
+      allRecipes,
+      materialsList,
+      materialsMap,
+    });
 
-    if (recipe && recipe.ingredients && recipe.ingredients.length > 0) {
+    if (resolved.kind === 'recipe') {
+      const recipe = resolved.recipe;
       for (const ingredient of recipe.ingredients) {
         const ingMatId = Number(ingredient.materialId);
         const liveMat = materialsMap.get(ingMatId);
@@ -3361,54 +3555,47 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
           createdAt: new Date()
         });
       }
-    } else {
-      const isWeightOrVolUnit = (u?: string) => {
-        const nu = normalizePersianText(u || '');
-        return nu.includes('کیلو') || nu === 'kg' || nu.includes('گرم') || nu.includes('لیتر') || nu.includes('میلی');
-      };
-
-      let directMat = materialsList.find(m => normalizePersianText(m.name) === cleanItemName);
-
-      if (!directMat && cleanItemName.length >= 4) {
-        directMat = materialsList.find(m => {
-          if (isWeightOrVolUnit(m.unit)) return false;
-          const mNorm = normalizePersianText(m.name);
-          return mNorm.length >= 4 && (mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm));
-        });
+    } else if (resolved.kind === 'direct') {
+      const directMat = resolved.material;
+      const effectiveWhId = (resolved.preferredWarehouseId && (!Array.isArray(directMat.allowedWarehouseIds) || directMat.allowedWarehouseIds.some(id => Number(id) === resolved.preferredWarehouseId)))
+        ? resolved.preferredWarehouseId
+        : targetWhId;
+      if (Array.isArray(directMat.allowedWarehouseIds) && !directMat.allowedWarehouseIds.some(id => Number(id) === effectiveWhId)) {
+        continue;
       }
+      const effectiveWh = effectiveWhId === targetWhId ? productionWh : await db.warehouses.get(effectiveWhId);
+      const matId = Number(directMat.id);
+      const unitCost = Number(directMat.weightedAveragePrice) || Number(directMat.unitPrice) || 0;
+      const { normalizedQty: singleNormQty, totalCost: singleCost } = computeIngredientCostAndQty(
+        resolved.quantityPerSale,
+        resolved.saleUnit,
+        unitCost,
+        directMat.unit
+      );
+      const totalUsedQty = Math.round(((singleNormQty * itemQty) + Number.EPSILON) * 10000) / 10000;
+      const lineCost = singleCost > 0 ? singleCost * itemQty : totalUsedQty * unitCost;
 
-      if (directMat && directMat.id) {
-        if (Array.isArray(directMat.allowedWarehouseIds) && !directMat.allowedWarehouseIds.some(id => Number(id) === targetWhId)) {
-          continue;
-        }
-        const matId = Number(directMat.id);
-        const unitCost = Number(directMat.weightedAveragePrice) || Number(directMat.unitPrice) || 0;
-        const perPortionFactor = isWeightOrVolUnit(directMat.unit) ? 0.220 : 1;
-        const totalUsedQty = Math.round(((itemQty * perPortionFactor) + Number.EPSILON) * 10000) / 10000;
-        const lineCost = totalUsedQty * unitCost;
+      const { prevQty, newQty } = await applyDeltaToWarehouseStock(effectiveWhId, matId, totalUsedQty);
 
-        const { prevQty, newQty } = await applyDeltaToWarehouseStock(targetWhId, matId, totalUsedQty);
-
-        await db.stockTransactions.add({
-          warehouseId: targetWhId,
-          warehouseName: whName,
-          materialId: matId,
-          materialName: directMat.name,
-          unit: directMat.unit,
-          type: 'manual_adjust',
-          quantityChange: totalUsedQty,
-          quantityBefore: prevQty,
-          quantityAfter: newQty,
-          unitCost: unitCost,
-          totalCost: Math.round(lineCost),
-          referenceId: String(order.invoiceNumber || order.id || ''),
-          referenceType: 'order_sale',
-          orderId: order.id,
-          description: `بازگشت به انبار بابت ${reason} فاکتور #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
-          date: new Date(),
-          createdAt: new Date()
-        });
-      }
+      await db.stockTransactions.add({
+        warehouseId: effectiveWhId,
+        warehouseName: effectiveWh?.name || whName,
+        materialId: matId,
+        materialName: directMat.name,
+        unit: directMat.unit,
+        type: 'manual_adjust',
+        quantityChange: totalUsedQty,
+        quantityBefore: prevQty,
+        quantityAfter: newQty,
+        unitCost: unitCost,
+        totalCost: Math.round(lineCost),
+        referenceId: String(order.invoiceNumber || order.id || ''),
+        referenceType: 'order_sale',
+        orderId: order.id,
+        description: `بازگشت به انبار بابت ${reason} فاکتور #${order.invoiceNumber || ''} (${orderItem.name} × ${itemQty})`,
+        date: new Date(),
+        createdAt: new Date()
+      });
     }
   }
 

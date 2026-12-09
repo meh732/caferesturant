@@ -205,6 +205,7 @@ const MONEY_FIELDS_BY_TABLE: Record<string, string[]> = {
 };
 
 const QTY_FIELDS_BY_TABLE: Record<string, string[]> = {
+  menuItems: ['directSaleQuantity'],
   expenses: ['quantity'],
   rawMaterials: ['minStockAlert'],
   warehouseStocks: ['quantity'],

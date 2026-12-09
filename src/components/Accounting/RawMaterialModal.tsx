@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { db, RawMaterial, Warehouse, adjustWarehouseStock, DEFAULT_RAW_MATERIAL_CATEGORIES, ensureDefaultRawMaterialCategories } from '../../lib/db';
+import { db, RawMaterial, Warehouse, adjustWarehouseStock, DEFAULT_RAW_MATERIAL_CATEGORIES, ensureDefaultRawMaterialCategories, upsertDirectSaleMenuLink, normalizePersianText } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { X, Package, Save, AlertCircle, DollarSign, FolderPlus, Edit2, Plus, Minus, Trash2, Building2, Check, EyeOff } from 'lucide-react';
-import { formatCurrency, getCurrencyLabel, toSafeQty } from '../../lib/utils';
+import { X, Package, Save, AlertCircle, DollarSign, FolderPlus, Edit2, Plus, Minus, Trash2, Building2, Check, EyeOff, Store } from 'lucide-react';
+import { formatCurrency, getCurrencyLabel, getPosCurrencyLabel, accountingToPosAmount, toSafeQty } from '../../lib/utils';
 import { normalizeAllowedWarehouseIds } from '../../lib/warehouseVisibility';
 import { acquireServerSyncHold, triggerServerDbSync } from '../../lib/serverSync';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
@@ -33,6 +33,11 @@ export default function RawMaterialModal({
     ),
     []
   ) || [];
+  const menuCategories = useLiveQuery(
+    () => db.categories.toArray().then(cats => cats.sort((a, b) => (a.order ?? a.id ?? 0) - (b.order ?? b.id ?? 0))),
+    []
+  ) || [];
+  const menuItems = useLiveQuery(() => db.menuItems.toArray(), []) || [];
 
   const categoryOptions = dbCategories.length > 0
     ? dbCategories.map(c => c.name)
@@ -52,6 +57,13 @@ export default function RawMaterialModal({
   // Warehouse visibility scope: 'all' (undefined) or 'selected' (specific warehouse IDs, unlimited multi-select)
   const [warehouseScopeMode, setWarehouseScopeMode] = useState<'all' | 'selected'>('all');
   const [selectedWarehouseIds, setSelectedWarehouseIds] = useState<number[]>([]);
+
+  // Direct buy & sell POS link state
+  const [publishToDirectMenu, setPublishToDirectMenu] = useState(false);
+  const [directMenuCategoryId, setDirectMenuCategoryId] = useState<number | undefined>(undefined);
+  const [directMenuPrice, setDirectMenuPrice] = useState<number | undefined>(undefined);
+  const [directSaleQty, setDirectSaleQty] = useState<number>(1);
+  const [linkedDirectMenuItemId, setLinkedDirectMenuItemId] = useState<number | undefined>(undefined);
 
   // Auto-seed default raw material categories if empty
   useEffect(() => {
@@ -111,6 +123,23 @@ export default function RawMaterialModal({
         setWarehouseScopeMode('all');
         setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean));
       }
+
+      const existingDirect = menuItems.find(
+        m => m.saleMode === 'direct' && Number(m.linkedMaterialId) === Number(initialMaterial.id)
+      );
+      if (existingDirect) {
+        setPublishToDirectMenu(true);
+        setLinkedDirectMenuItemId(existingDirect.id);
+        setDirectMenuCategoryId(existingDirect.categoryId || menuCategories[0]?.id);
+        setDirectMenuPrice(existingDirect.price);
+        setDirectSaleQty(existingDirect.directSaleQuantity || 1);
+      } else {
+        setPublishToDirectMenu(false);
+        setLinkedDirectMenuItemId(undefined);
+        setDirectMenuCategoryId(menuCategories[0]?.id);
+        setDirectMenuPrice(undefined);
+        setDirectSaleQty(1);
+      }
     } else {
       db.rawMaterials.count().then(cnt => {
         setCode(`RM-${101 + cnt}`);
@@ -128,9 +157,14 @@ export default function RawMaterialModal({
       setWarehouseQuantities(map);
       setWarehouseScopeMode('all');
       setSelectedWarehouseIds(warehouses.map(w => w.id!).filter(Boolean));
+      setPublishToDirectMenu(false);
+      setLinkedDirectMenuItemId(undefined);
+      setDirectMenuCategoryId(menuCategories[0]?.id);
+      setDirectMenuPrice(undefined);
+      setDirectSaleQty(1);
     }
     setError(null);
-  }, [initialMaterial, isOpen, isStockDataReady, warehouses, allStocks]);
+  }, [initialMaterial, isOpen, isStockDataReady, warehouses, allStocks, menuItems.length, menuCategories.length]);
 
   if (!isOpen) return null;
 
@@ -194,8 +228,20 @@ export default function RawMaterialModal({
       warehouses
     );
 
+    if (publishToDirectMenu) {
+      if (menuCategories.length === 0 || !directMenuCategoryId) {
+        setError('برای عرضه مستقیم در منوی صندوق، ابتدا یک گروه منو تعریف و انتخاب کنید.');
+        return;
+      }
+      if (directMenuPrice === undefined || Number.isNaN(Number(directMenuPrice)) || Number(directMenuPrice) < 0) {
+        setError('لطفاً قیمت فروش معتبر برای منوی صندوق وارد کنید.');
+        return;
+      }
+    }
+
     setIsSubmitting(true);
     try {
+      let savedMaterialId: number | undefined = initialMaterial?.id ? Number(initialMaterial.id) : undefined;
       await db.transaction(
         'rw',
         [db.warehouses, db.rawMaterials, db.warehouseStocks, db.stockTransactions],
@@ -257,6 +303,7 @@ export default function RawMaterialModal({
               newRecord.allowedWarehouseIds = normalizedAllowedWarehouseIds;
             }
             const newId = await db.rawMaterials.add(newRecord as RawMaterial);
+            savedMaterialId = Number(newId);
 
             // Save initial stocks for allowed warehouses with quantity > 0
             for (const wh of warehouses) {
@@ -299,6 +346,38 @@ export default function RawMaterialModal({
           }
         }
       );
+
+      if (publishToDirectMenu && savedMaterialId && directMenuCategoryId) {
+        const cleanNameNorm = normalizePersianText(name.trim());
+        const fallbackExistingMenu = linkedDirectMenuItemId
+          ? menuItems.find(m => Number(m.id) === Number(linkedDirectMenuItemId))
+          : menuItems.find(
+              m =>
+                (m.saleMode === 'direct' && Number(m.linkedMaterialId) === savedMaterialId) ||
+                normalizePersianText(m.name) === cleanNameNorm
+            );
+        await upsertDirectSaleMenuLink({
+          materialId: savedMaterialId,
+          materialName: name.trim(),
+          price: Number(directMenuPrice) || 0,
+          categoryId: Number(directMenuCategoryId),
+          unit,
+          warehouseId:
+            normalizedAllowedWarehouseIds && normalizedAllowedWarehouseIds.length === 1
+              ? normalizedAllowedWarehouseIds[0]
+              : undefined,
+          directSaleQuantity: Number(directSaleQty) > 0 ? Number(directSaleQty) : 1,
+          existingMenuItemId: fallbackExistingMenu?.id,
+        });
+      } else if (!publishToDirectMenu && linkedDirectMenuItemId) {
+        await db.menuItems.update(linkedDirectMenuItemId, {
+          saleMode: 'recipe',
+          linkedMaterialId: undefined,
+          directSaleQuantity: undefined,
+          directSaleUnit: undefined,
+          directWarehouseId: undefined,
+        });
+      }
 
       triggerServerDbSync(50);
       onClose();
@@ -676,6 +755,91 @@ export default function RawMaterialModal({
               </div>
             </div>
           )}
+
+          {/* Direct Buy & Sell POS Menu Toggle */}
+          <div className="p-3.5 rounded-2xl border border-teal-200/80 bg-teal-50/50 space-y-3">
+            <label className="flex items-center gap-2.5 cursor-pointer select-none min-h-[36px]">
+              <input
+                type="checkbox"
+                checked={publishToDirectMenu}
+                onChange={e => {
+                  const checked = e.target.checked;
+                  setPublishToDirectMenu(checked);
+                  if (checked) {
+                    if (!directMenuCategoryId && menuCategories[0]?.id) {
+                      setDirectMenuCategoryId(menuCategories[0].id);
+                    }
+                    if (directMenuPrice === undefined && unitPrice > 0) {
+                      setDirectMenuPrice(accountingToPosAmount(unitPrice));
+                    }
+                  }
+                }}
+                className="w-4 h-4 rounded border-teal-400 text-teal-600 focus:ring-teal-500 cursor-pointer shrink-0"
+              />
+              <div>
+                <span className="text-xs font-bold text-teal-950 flex items-center gap-1.5">
+                  <Store size={15} className="text-teal-700 shrink-0" />
+                  <span>عرضه و فروش مستقیم در منوی صندوق (بدون نیاز به فرمول ساخت)</span>
+                </span>
+                <span className="text-[10px] text-teal-700/85 block mt-0.5">
+                  مناسب کالاهای آماده، نوشیدنی و اقلام خرید و فروش مستقیم؛ هنگام فروش مستقیم از انبار دارای موجودی کسر می‌شود.
+                </span>
+              </div>
+            </label>
+
+            {publishToDirectMenu && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                <div>
+                  <label className="block text-[11px] font-bold text-teal-900 mb-1">گروه در منوی صندوق *</label>
+                  <select
+                    value={directMenuCategoryId || ''}
+                    onChange={e => setDirectMenuCategoryId(e.target.value ? Number(e.target.value) : undefined)}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-teal-200 bg-white text-xs font-bold text-slate-800 outline-none"
+                  >
+                    {menuCategories.length === 0 ? (
+                      <option value="">-- ابتدا گروه منو بسازید --</option>
+                    ) : (
+                      menuCategories.map(cat => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-teal-900 mb-1">
+                    قیمت فروش در منو ({getPosCurrencyLabel()}) *
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={directMenuPrice !== undefined ? directMenuPrice : ''}
+                    onChange={e => setDirectMenuPrice(e.target.value !== '' ? parseFloat(e.target.value) : undefined)}
+                    placeholder="مثلاً 45000"
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-teal-200 bg-white text-sm font-bold outline-none"
+                    dir="ltr"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-teal-900 mb-1">
+                    مقدار کسر در هر فروش ({unit})
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    value={directSaleQty}
+                    onChange={e => setDirectSaleQty(Math.max(0.0001, parseFloat(e.target.value) || 1))}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-teal-200 bg-white text-sm font-bold outline-none"
+                    dir="ltr"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
 
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1.5">یادداشت و مشخصات فنی</label>
