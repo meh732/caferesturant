@@ -1,4 +1,4 @@
-import { db, Customer, NetworkOrder, Order } from './db';
+import { db, Customer, NetworkOrder, Order, normalizePersianText } from './db';
 
 export const CUSTOMER_TIER_LABELS: Record<NonNullable<Customer['tier']>, string> = {
   bronze: 'برنزی',
@@ -16,6 +16,70 @@ export function normalizePhoneDigits(value?: string | null): string {
     .replace(/[٠-٩]/g, (d) => String(arabicDigits.indexOf(d)))
     .replace(/[\s\-()]/g, '')
     .trim();
+}
+
+export function filterCustomersByQuery(
+  customers: Customer[] = [],
+  query: string = '',
+  limit = 20
+): Customer[] {
+  if (!Array.isArray(customers) || customers.length === 0) return [];
+  const normalizeSearchText = (val?: string | null): string =>
+    normalizePhoneDigits(normalizePersianText(val || ''))
+      .replace(/\u0626/g, '\u06CC')
+      .replace(/\u200c/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const normText = normalizeSearchText(query);
+  const normDigits = normalizePhoneDigits(query).toLowerCase();
+
+  if (!normText && !normDigits) {
+    return [...customers]
+      .sort((a, b) => (Number(b.orderCount ?? b.OrderCount ?? 0) - Number(a.orderCount ?? a.OrderCount ?? 0)) || (b.id || 0) - (a.id || 0))
+      .slice(0, limit);
+  }
+
+  const scored: { customer: Customer; score: number }[] = [];
+  for (const c of customers) {
+    if (!c) continue;
+    const normName = normalizeSearchText(c.name);
+    const normNameCompact = normName.replace(/\s+/g, '');
+    const normTextCompact = normText.replace(/\s+/g, '');
+    const normSub = normalizeSearchText(c.subscriptionCode);
+    const normSubDigits = normalizePhoneDigits(c.subscriptionCode || '').toLowerCase();
+    const normPhone = normalizePhoneDigits(c.phone || '').toLowerCase();
+
+    let score = 0;
+    if (normDigits && (normSubDigits === normDigits || normPhone === normDigits)) {
+      score = 100;
+    } else if (normText && (normName === normText || normSub === normText)) {
+      score = 95;
+    } else if (normDigits && (normSubDigits.startsWith(normDigits) || normPhone.startsWith(normDigits))) {
+      score = 80;
+    } else if (normText && (normName.startsWith(normText) || normSub.startsWith(normText))) {
+      score = 75;
+    } else if (
+      (normText && (
+        normName.includes(normText) ||
+        normNameCompact.includes(normTextCompact) ||
+        normSub.includes(normText) ||
+        normPhone.includes(normText)
+      )) ||
+      (normDigits && (normSubDigits.includes(normDigits) || normPhone.includes(normDigits)))
+    ) {
+      score = 50;
+    }
+
+    if (score > 0) {
+      scored.push({ customer: c, score });
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || (b.customer.id || 0) - (a.customer.id || 0))
+    .slice(0, limit)
+    .map((entry) => entry.customer);
 }
 
 export function findFinalizedOrderForNetwork(

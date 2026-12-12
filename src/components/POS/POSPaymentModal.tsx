@@ -5,7 +5,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { 
   X, CreditCard, Wallet, FileText, ArrowLeftRight, Check,
   AlertCircle, CheckCircle2, DollarSign, Hash,
-  UserCheck, Search, PlusCircle, BookOpen, Wifi, Loader2, RefreshCw, ShieldCheck
+  UserCheck, Users, Search, PlusCircle, BookOpen, Wifi, Loader2, RefreshCw, ShieldCheck
 } from 'lucide-react';
 import {
   formatCurrency,
@@ -23,6 +23,7 @@ import {
   getPosDriverLabel
 } from '../../lib/posTerminalService';
 import { isTypingTarget } from '../../lib/keyboardNav';
+import { filterCustomersByQuery, normalizePhoneDigits } from '../../lib/networkOrderGuard';
 import DatePicker from "react-multi-date-picker";
 import persian from "react-date-object/calendars/persian";
 import persian_fa from "react-date-object/locales/persian_fa";
@@ -56,10 +57,12 @@ interface POSPaymentModalProps {
   onClose: () => void;
   totalAmount: number;
   initialPaymentMethod?: 'card' | 'cash' | 'cheque' | 'mixed' | 'credit' | 'wallet';
+  customerId?: number;
   customerPhone?: string;
   customerName?: string;
   customerSubscriptionCode?: string;
   customerAddress?: string;
+  requireCustomerPhone?: boolean;
   onConfirm: (paymentData: POSPaymentData) => void;
 }
 
@@ -68,10 +71,12 @@ export default function POSPaymentModal({
   onClose,
   totalAmount,
   initialPaymentMethod,
+  customerId: initialCustomerId,
   customerPhone: initialPhone,
   customerName: initialName,
   customerSubscriptionCode: initialSubCode,
   customerAddress: initialAddress,
+  requireCustomerPhone = false,
   onConfirm,
 }: POSPaymentModalProps) {
   const bankAccounts = useLiveQuery(() => db.bankAccounts.filter(b => b.isActive).toArray()) || [];
@@ -102,6 +107,7 @@ export default function POSPaymentModal({
   const posTrackingInputRef = useRef<HTMLInputElement>(null);
 
   // Customer selection state inside modal
+  const [selectedCustomerId, setSelectedCustomerId] = useState<number | undefined>(initialCustomerId);
   const [custPhone, setCustPhone] = useState(initialPhone || '');
   const [custName, setCustName] = useState(initialName || '');
   const [custSubCode, setCustSubCode] = useState(initialSubCode || '');
@@ -133,18 +139,24 @@ export default function POSPaymentModal({
 
   // Find matched customer in database
   const matchedCustomer = useMemo(() => {
-    const cleanPhone = custPhone.trim();
-    const cleanSub = custSubCode.trim();
+    if (selectedCustomerId) {
+      const byId = customers.find(c => c.id === selectedCustomerId);
+      if (byId) return byId;
+    }
+    const cleanPhone = normalizePhoneDigits(custPhone);
+    const cleanSub = normalizePhoneDigits(custSubCode).toLowerCase();
     if (cleanPhone) {
-      const byPhone = customers.find(c => c.phone.trim() === cleanPhone);
+      const byPhone = customers.find(c => normalizePhoneDigits(c.phone) === cleanPhone);
       if (byPhone) return byPhone;
     }
     if (cleanSub) {
-      const bySub = customers.find(c => c.subscriptionCode && c.subscriptionCode.trim() === cleanSub);
+      const bySub = customers.find(
+        c => c.subscriptionCode && normalizePhoneDigits(c.subscriptionCode).toLowerCase() === cleanSub
+      );
       if (bySub) return bySub;
     }
     return undefined;
-  }, [customers, custPhone, custSubCode]);
+  }, [customers, selectedCustomerId, custPhone, custSubCode]);
 
   // Calculate customer's current credit (نسیه) debt
   const customerCreditDebt = useMemo(() => {
@@ -152,14 +164,14 @@ export default function POSPaymentModal({
     const creditOrdersTotal = allOrders
       .filter(o => o.status === 'paid' && o.paymentMethod === 'credit' && (
         o.customerId === matchedCustomer.id ||
-        (o.customerPhone && o.customerPhone.trim() === matchedCustomer.phone.trim())
+        (o.customerPhone && normalizePhoneDigits(o.customerPhone) === normalizePhoneDigits(matchedCustomer.phone))
       ))
       .reduce((sum, o) => sum + posToAccountingAmount(o.total || 0, o.currencyUnit), 0);
 
     const creditSettledTotal = allWalletTxs
       .filter(t => t.type === 'credit_settlement' && (
         t.customerId === matchedCustomer.id ||
-        (t.customerPhone && t.customerPhone.trim() === matchedCustomer.phone.trim())
+        (t.customerPhone && normalizePhoneDigits(t.customerPhone) === normalizePhoneDigits(matchedCustomer.phone))
       ))
       .reduce((sum, t) => sum + (t.amount || 0), 0);
 
@@ -167,14 +179,13 @@ export default function POSPaymentModal({
   }, [matchedCustomer, allOrders, allWalletTxs]);
 
   const filteredCustomersForSearch = useMemo(() => {
-    const q = customerSearchQuery.trim().toLowerCase();
-    if (!q) return customers.slice(0, 10);
-    return customers.filter(c =>
-      c.phone.includes(q) ||
-      (c.name && c.name.toLowerCase().includes(q)) ||
-      (c.subscriptionCode && c.subscriptionCode.toLowerCase().includes(q))
-    ).slice(0, 12);
+    return filterCustomersByQuery(customers, customerSearchQuery, 20);
   }, [customers, customerSearchQuery]);
+
+  const inlineNameMatches = useMemo(() => {
+    if (matchedCustomer || !custName.trim()) return [];
+    return filterCustomersByQuery(customers, custName, 5);
+  }, [customers, matchedCustomer, custName]);
 
   useEffect(() => {
     if (isOpen) {
@@ -197,16 +208,14 @@ export default function POSPaymentModal({
       setErrorMsg(null);
       setShowQuickTopUp(false);
 
+      setSelectedCustomerId(initialCustomerId);
       setCustPhone(initialPhone || '');
       setCustName(initialName || '');
       setCustSubCode(initialSubCode || '');
+      setCustBirthDate('');
       setCustAddress(initialAddress || '');
-
-      if (!initialSubCode) {
-        generateNextSubscriptionCode().then(code => {
-          setCustSubCode(prev => prev || code);
-        });
-      }
+      setCustomerSearchQuery('');
+      setShowCustomerList(false);
 
       // Set default POS bank
       const defaultBank = bankAccounts.find(b => b.isDefaultPos) || bankAccounts[0];
@@ -216,12 +225,15 @@ export default function POSPaymentModal({
       const defaultCash = cashBoxes.find(c => c.isDefault) || cashBoxes[0];
       if (defaultCash?.id) setSelectedCashBoxId(defaultCash.id);
     }
-  }, [isOpen, totalAmount, initialPaymentMethod, initialPhone, initialName, initialSubCode, initialAddress, bankAccounts.length, cashBoxes.length]);
+  }, [isOpen, totalAmount, initialPaymentMethod, initialCustomerId, initialPhone, initialName, initialSubCode, initialAddress, bankAccounts.length, cashBoxes.length]);
 
-  // Sync matchedCustomer details when phone/sub matches an existing member
+  // Sync matchedCustomer details when phone/sub/id matches an existing member
   useEffect(() => {
     if (matchedCustomer) {
-      setCustPhone(matchedCustomer.phone);
+      if (matchedCustomer.id && selectedCustomerId !== matchedCustomer.id) {
+        setSelectedCustomerId(matchedCustomer.id);
+      }
+      if (matchedCustomer.phone) setCustPhone(matchedCustomer.phone);
       if (matchedCustomer.name) setCustName(matchedCustomer.name);
       if (matchedCustomer.subscriptionCode) setCustSubCode(matchedCustomer.subscriptionCode);
       if (matchedCustomer.birthDate) setCustBirthDate(matchedCustomer.birthDate);
@@ -323,13 +335,27 @@ export default function POSPaymentModal({
   const changeReturnAmount = Math.max(0, (receivedCash || 0) - totalAmount);
 
   const handleSelectCustomer = (c: Customer) => {
-    setCustPhone(c.phone);
+    setSelectedCustomerId(c.id);
+    setCustPhone(c.phone || '');
     setCustName(c.name || '');
     setCustSubCode(c.subscriptionCode || '');
     setCustBirthDate(c.birthDate || '');
     setCustAddress(c.address || '');
     setShowCustomerList(false);
     setCustomerSearchQuery('');
+    setErrorMsg(null);
+  };
+
+  const handleClearCustomer = () => {
+    setSelectedCustomerId(undefined);
+    setCustPhone('');
+    setCustName('');
+    setCustSubCode('');
+    setCustBirthDate('');
+    setCustAddress('');
+    setCustomerSearchQuery('');
+    setShowCustomerList(false);
+    setShowQuickTopUp(false);
     setErrorMsg(null);
   };
 
@@ -384,10 +410,13 @@ export default function POSPaymentModal({
     setErrorMsg(null);
 
     if (method === 'wallet' || method === 'credit') {
-      if (!custPhone.trim()) {
+      if (!custPhone.trim() && !matchedCustomer) {
         setErrorMsg(`برای تسویه از طریق «${method === 'wallet' ? 'کیف پول' : 'نسیه به حساب مشتری'}»، وارد کردن شماره موبایل یا انتخاب مشتری از باشگاه الزامی است.`);
         return;
       }
+    } else if (requireCustomerPhone && !custPhone.trim() && !matchedCustomer) {
+      setErrorMsg('بر اساس تنظیمات فروشگاه، وارد کردن شماره موبایل مشتری یا انتخاب عضو باشگاه الزامی است.');
+      return;
     }
 
     if (method === 'wallet') {
@@ -401,12 +430,16 @@ export default function POSPaymentModal({
       }
     }
 
-    const finalSubCode = custSubCode.trim() || await generateNextSubscriptionCode();
+    const finalPhone = custPhone.trim() || matchedCustomer?.phone?.trim() || '';
+    const finalSubCode =
+      custSubCode.trim() ||
+      matchedCustomer?.subscriptionCode?.trim() ||
+      (finalPhone ? await generateNextSubscriptionCode() : undefined);
 
     const data: POSPaymentData = {
       method,
-      customerId: matchedCustomer?.id,
-      customerPhone: custPhone.trim() || undefined,
+      customerId: matchedCustomer?.id ?? selectedCustomerId,
+      customerPhone: finalPhone || undefined,
       customerName: custName.trim() || matchedCustomer?.name || undefined,
       customerSubscriptionCode: finalSubCode,
       customerBirthDate: custBirthDate.trim() || matchedCustomer?.birthDate || undefined,
@@ -443,7 +476,10 @@ export default function POSPaymentModal({
 
         {/* Total Header */}
         <div className="text-center mb-3 pb-3 border-b border-slate-100 shrink-0">
-          <span className="text-xs font-bold text-slate-400 block mb-1">مبلغ قابل تسویه فاکتور فروش</span>
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-bold mb-1.5">
+            <span>نوع عملیات: فاکتور فروش (پیش‌فرض)</span>
+          </div>
+          <span className="text-xs font-bold text-slate-400 block mb-0.5">مبلغ قابل تسویه فاکتور فروش</span>
           <div className="text-2xl sm:text-3xl font-black font-mono text-[#007AFF]">
             {formatPosCurrency(totalAmount, appCurrency)}
           </div>
@@ -451,7 +487,7 @@ export default function POSPaymentModal({
             ({posNumberToPersianWords(totalAmount, appCurrency)})
           </div>
           {(isHybridCurrencyMode() || totalAmountInAccounting !== totalAmount) && (
-            <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
+            <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
               <span>ثبت خودکار در حسابداری و بانک:</span>
               <span className="font-mono">{formatCurrency(totalAmountInAccounting)}</span>
             </div>
@@ -536,7 +572,7 @@ export default function POSPaymentModal({
           </button>
         </div>
 
-        {/* Customer Club Quick Banner / Selector (Always accessible, highlighted for Wallet & Credit) */}
+        {/* Customer Club Quick Banner / Selector & Optional Buyer Details */}
         <div className={`mb-4 p-3.5 rounded-2xl border transition-all ${
           method === 'wallet'
             ? 'bg-purple-50/70 border-purple-200'
@@ -544,48 +580,99 @@ export default function POSPaymentModal({
             ? 'bg-rose-50/70 border-rose-200'
             : 'bg-slate-50 border-slate-200/80'
         }`}>
-          <div className="flex items-center justify-between gap-2 mb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
             <div className="flex items-center gap-1.5">
               <UserCheck size={15} className={method === 'wallet' ? 'text-purple-600' : method === 'credit' ? 'text-rose-600' : 'text-blue-600'} />
               <span className="text-xs font-bold text-slate-800">
-                مشتری باشگاه / طرف‌حساب فاکتور {(method === 'wallet' || method === 'credit') && <span className="text-red-500">*</span>}
+                مشخصات خریدار و انتخاب از باشگاه مشتریان
               </span>
+              {(method === 'wallet' || method === 'credit' || requireCustomerPhone) ? (
+                <span className="text-[10px] font-bold text-rose-600 bg-rose-100 px-1.5 py-0.5 rounded">الزامی</span>
+              ) : (
+                <span className="text-[10px] font-bold text-slate-500 bg-white border border-slate-200 px-1.5 py-0.5 rounded">اختیاری</span>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={() => setShowCustomerList(!showCustomerList)}
-              className="text-[11px] font-bold text-blue-600 hover:text-blue-700 bg-white px-2.5 py-1 rounded-lg border border-blue-200 shadow-2xs flex items-center gap-1 cursor-pointer"
-            >
-              <Search size={12} />
-              <span>{showCustomerList ? 'بستن لیست اعضا' : 'انتخاب از باشگاه مشتریان'}</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              {(selectedCustomerId || custPhone.trim() || custName.trim() || custSubCode.trim()) && (
+                <button
+                  type="button"
+                  onClick={handleClearCustomer}
+                  className="min-h-[34px] text-[11px] font-bold text-slate-600 hover:text-rose-600 bg-white px-2.5 py-1 rounded-lg border border-slate-200 shadow-2xs flex items-center gap-1 cursor-pointer"
+                >
+                  <X size={12} />
+                  <span>پاک کردن</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowCustomerList(prev => !prev)}
+                className={`min-h-[34px] text-[11px] font-bold px-2.5 py-1 rounded-lg border shadow-2xs flex items-center gap-1 cursor-pointer transition-colors ${
+                  showCustomerList
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-blue-600 hover:text-blue-700 border-blue-200'
+                }`}
+              >
+                <Users size={12} />
+                <span>{showCustomerList ? 'بستن لیست اعضا' : `باشگاه مشتریان (${customers.length})`}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Always-visible Customer Club Quick Search */}
+          <div className="relative mb-2.5">
+            <Search size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              value={customerSearchQuery}
+              onChange={e => {
+                setCustomerSearchQuery(e.target.value);
+                if (e.target.value.trim() && !showCustomerList) {
+                  setShowCustomerList(true);
+                }
+              }}
+              onFocus={() => {
+                if (customers.length > 0 && !showCustomerList && customerSearchQuery.trim()) {
+                  setShowCustomerList(true);
+                }
+              }}
+              placeholder="جستجوی سریع عضو باشگاه با نام، کد اشتراک یا شماره موبایل..."
+              className="w-full min-h-[40px] pr-9 pl-3 py-2 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15"
+            />
           </div>
 
           {/* Searchable Customer Club Dropdown */}
-          {showCustomerList && (
-            <div className="mb-3 p-2.5 bg-white rounded-xl border border-slate-200 shadow-md space-y-2 animate-in fade-in">
-              <div className="relative">
-                <Search size={14} className="absolute right-2.5 top-2.5 text-slate-400" />
-                <input
-                  type="text"
-                  value={customerSearchQuery}
-                  onChange={e => setCustomerSearchQuery(e.target.value)}
-                  placeholder="جستجو با نام، شماره موبایل یا کد اشتراک..."
-                  className="w-full pr-8 pl-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs outline-none focus:bg-white focus:border-blue-500"
-                  autoFocus
-                />
+          {(showCustomerList || customerSearchQuery.trim().length > 0) && (
+            <div className="mb-3 p-2 bg-white rounded-xl border border-blue-200 shadow-md space-y-1.5 animate-in fade-in">
+              <div className="flex items-center justify-between px-1.5 text-[10px] font-bold text-slate-500">
+                <span>
+                  {customerSearchQuery.trim()
+                    ? `نتایج جستجو (${filteredCustomersForSearch.length} عضو)`
+                    : `لیست اعضای باشگاه مشتریان (${customers.length} عضو)`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCustomerList(false);
+                    setCustomerSearchQuery('');
+                  }}
+                  className="text-blue-600 hover:underline cursor-pointer"
+                >
+                  بستن
+                </button>
               </div>
-              <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">
+              <div className="max-h-44 overflow-y-auto divide-y divide-slate-100">
                 {filteredCustomersForSearch.map(c => (
                   <button
                     key={c.id}
                     type="button"
                     onClick={() => handleSelectCustomer(c)}
-                    className="w-full text-right py-2 px-2.5 hover:bg-blue-50/60 rounded-lg transition-colors flex items-center justify-between cursor-pointer"
+                    className={`w-full min-h-[44px] text-right py-2 px-2.5 hover:bg-blue-50/70 rounded-lg transition-colors flex items-center justify-between gap-2 cursor-pointer ${
+                      matchedCustomer?.id === c.id ? 'bg-blue-50 ring-1 ring-blue-300' : ''
+                    }`}
                   >
-                    <div>
-                      <div className="font-bold text-xs text-slate-800 flex items-center gap-1.5">
-                        <span>{c.name || 'مشتری بدون نام'}</span>
+                    <div className="min-w-0">
+                      <div className="font-bold text-xs text-slate-800 flex items-center gap-1.5 flex-wrap">
+                        <span className="truncate">{c.name || 'مشتری بدون نام'}</span>
                         {c.subscriptionCode && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-mono text-[10px]">
                             کد: {c.subscriptionCode}
@@ -594,56 +681,98 @@ export default function POSPaymentModal({
                       </div>
                       <div className="text-[11px] text-slate-500 font-mono" dir="ltr">{c.phone}</div>
                     </div>
-                    <div className="text-left">
+                    <div className="text-left shrink-0">
                       <span className="text-[10px] text-slate-400 block">موجودی کیف پول:</span>
                       <span className="font-mono font-bold text-xs text-purple-600">{formatCurrency(c.walletBalance || 0)}</span>
                     </div>
                   </button>
                 ))}
                 {filteredCustomersForSearch.length === 0 && (
-                  <div className="py-3 text-center text-xs text-slate-400">عضوی با این مشخصات یافت نشد.</div>
+                  <div className="py-3 text-center text-xs text-slate-400">عضوی با این مشخصات در باشگاه یافت نشد.</div>
                 )}
               </div>
             </div>
           )}
 
+          {/* Buyer Inputs: Optional Phone, Optional Name, Subscription Code */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <div className="relative">
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                نام مشتری {!requireCustomerPhone && method !== 'wallet' && method !== 'credit' ? '(اختیاری)' : ''}
+              </label>
+              <input
+                type="text"
+                value={custName}
+                onChange={e => {
+                  setCustName(e.target.value);
+                  if (matchedCustomer && e.target.value !== (matchedCustomer.name || '')) {
+                    setSelectedCustomerId(undefined);
+                  }
+                }}
+                placeholder="مثلاً: هلیا، آقای رضایی..."
+                className="w-full min-h-[40px] px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                شماره مشتری / موبایل {(requireCustomerPhone || method === 'wallet' || method === 'credit') ? '*' : '(اختیاری)'}
+              </label>
               <input
                 type="tel"
                 dir="ltr"
                 value={custPhone}
-                onChange={e => setCustPhone(e.target.value)}
-                placeholder="شماره موبایل (0912...)"
-                className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono text-left outline-none focus:border-blue-500"
+                onChange={e => {
+                  setCustPhone(e.target.value);
+                  setSelectedCustomerId(undefined);
+                }}
+                placeholder="0912..."
+                className="w-full min-h-[40px] px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono text-left outline-none focus:border-blue-500"
               />
             </div>
             <div>
-              <input
-                type="text"
-                value={custName}
-                onChange={e => setCustName(e.target.value)}
-                placeholder="نام و نام خانوادگی مشتری"
-                className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-blue-500"
-              />
-            </div>
-            <div className="relative">
+              <label className="block text-[10px] font-bold text-slate-600 mb-1">کد اشتراک باشگاه (اختیاری)</label>
               <input
                 type="text"
                 dir="ltr"
                 value={custSubCode}
-                onChange={e => setCustSubCode(e.target.value)}
-                placeholder="کد اشتراک اتوماتیک"
-                className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono text-left outline-none focus:border-blue-500"
+                onChange={e => {
+                  setCustSubCode(e.target.value);
+                  setSelectedCustomerId(undefined);
+                }}
+                placeholder="کد اشتراک (اختیاری)"
+                className="w-full min-h-[40px] px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono text-left outline-none focus:border-blue-500"
                 title="کد اشتراک باشگاه مشتریان"
               />
             </div>
           </div>
 
+          {/* 1-tap Club Suggestion Chips when typing Name directly */}
+          {inlineNameMatches.length > 0 && (
+            <div className="mt-2 flex items-center gap-1.5 flex-wrap">
+              <span className="text-[10px] font-bold text-blue-700">مشتریان مشابه در باشگاه:</span>
+              {inlineNameMatches.map(c => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => handleSelectCustomer(c)}
+                  className="px-2 py-1 rounded-lg bg-white hover:bg-blue-50 border border-blue-200 text-[11px] font-bold text-slate-700 flex items-center gap-1 cursor-pointer transition-colors"
+                >
+                  <span>{c.name || c.phone}</span>
+                  {c.subscriptionCode && (
+                    <span className="font-mono text-[10px] text-amber-700">({c.subscriptionCode})</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* Live Customer Wallet & Credit Summary */}
           {matchedCustomer ? (
             <div className="mt-2.5 pt-2.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                  عضو باشگاه: {matchedCustomer.name || matchedCustomer.phone}
+                </span>
                 <div>
                   <span className="text-slate-500 text-[11px] ml-1">موجودی کیف پول:</span>
                   <span className={`font-mono font-black ${
@@ -677,8 +806,8 @@ export default function POSPaymentModal({
               </button>
             </div>
           ) : custPhone.trim() ? (
-            <div className="mt-2 text-[11px] text-emerald-700 font-medium flex items-center justify-between">
-              <span>عضو جدید باشگاه مشتریان (کد اشتراک اتوماتیک: <strong className="font-mono">{custSubCode}</strong>)</span>
+            <div className="mt-2 text-[11px] text-emerald-700 font-medium flex items-center justify-between flex-wrap gap-2">
+              <span>مشتری جدید (با ثبت فاکتور خودکار در باشگاه ثبت می‌شود)</span>
               <button
                 type="button"
                 onClick={() => {
@@ -869,7 +998,6 @@ export default function POSPaymentModal({
                     placeholder="کد ۶ رقمی روی فیش کارتخوان (در صورت پاسخ دستگاه پر می‌شود)"
                     className="w-full pl-3 pr-8 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 outline-none text-xs font-mono"
                     dir="ltr"
-                    autoFocus
                   />
                   <Hash size={14} className="absolute right-2.5 top-2.5 text-slate-400" />
                 </div>
@@ -916,7 +1044,6 @@ export default function POSPaymentModal({
                   onChange={e => setReceivedCash(parseFloat(e.target.value) || 0)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-emerald-500 outline-none text-sm font-bold font-mono"
                   dir="ltr"
-                  autoFocus
                 />
               </div>
 

@@ -4,14 +4,14 @@ import {
   db, Category, MenuItem, Order, OrderItem, Customer, RestaurantTable, 
   NetworkOrder, deductProductionStockForOrder, getMenuItemIngredients,
   updateMenuItemsOrder, updateCategoriesOrder, deleteCategorySafely,
-  generateNextSubscriptionCode
+  generateNextSubscriptionCode, normalizePersianText
 } from '../../lib/db';
 import { formatCurrency, formatPosCurrency, getPosCurrencyUnit, toSafeMoney, toSafeQty } from '../../lib/utils';
 import { 
   Search, Plus, Minus, X, CreditCard, Receipt as ReceiptIcon, 
   Edit3, Check, ArrowLeft, ArrowRight, UtensilsCrossed, 
   BellRing, Tablet, Lock, GripVertical, ArrowUpToLine, ArrowUp, 
-  ArrowDown, Move, Layers, Edit2, Trash2, Phone, Wallet,
+  ArrowDown, Move, Layers, Edit2, Trash2, Phone, Wallet, UserCheck, Users,
   ChefHat, ClipboardList, Keyboard, CheckCircle2, XCircle, Clock, ShieldCheck, Percent, AlertTriangle
 } from 'lucide-react';
 import {
@@ -38,13 +38,15 @@ import {
   resolveCustomerDetailsForOrder,
   checkNetworkOrderInvoicedInDb,
   getCustomerDefaultDiscount,
-  normalizePhoneDigits
+  normalizePhoneDigits,
+  filterCustomersByQuery
 } from '../../lib/networkOrderGuard';
 import CustomerClubSummaryCard from '../Common/CustomerClubSummaryCard';
 
 interface OpenTab {
   id: string; // temp id for UI
   title: string;
+  customerId?: number;
   customerPhone: string;
   customerName?: string;
   customerSubscriptionCode?: string;
@@ -142,8 +144,27 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
   }, [openTabs, activeTabId]);
 
   // Customer Autocomplete & Details
-  const [matchingCustomers, setMatchingCustomers] = useState<Customer[]>([]);
+  const [clubSearchQuery, setClubSearchQuery] = useState('');
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
+  const customerPickerBoxRef = useRef<HTMLDivElement>(null);
+
+  const matchingCustomers = useMemo(
+    () => filterCustomersByQuery(customers, clubSearchQuery, 20),
+    [customers, clubSearchQuery]
+  );
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        customerPickerBoxRef.current &&
+        !customerPickerBoxRef.current.contains(event.target as Node)
+      ) {
+        setShowCustomerDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
 
   // Mobile cart view toggle
   const [showCartOnMobile, setShowCartOnMobile] = useState(false);
@@ -283,47 +304,40 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
   }, [categories, activeCategoryId]);
 
   useEffect(() => {
-    const query = activeTab?.customerPhone || '';
-    if (query.trim().length >= 2) {
-      const timer = setTimeout(() => {
-        const normQ = normalizePhoneDigits(query);
-        db.customers
-          .filter(c =>
-            c.phone.includes(query) ||
-            (c.subscriptionCode && c.subscriptionCode.includes(query)) ||
-            (normQ.length >= 3 && normalizePhoneDigits(c.phone).includes(normQ))
-          )
-          .toArray()
-          .then(res => {
-            setMatchingCustomers(res);
-          });
-      }, 250);
-      return () => clearTimeout(timer);
-    } else {
-      setMatchingCustomers([]);
-      setShowCustomerDropdown(false);
+    setClubSearchQuery('');
+    setShowCustomerDropdown(false);
+  }, [activeTabId]);
+
+  const activeTabMatchedCustomer = useMemo(() => {
+    if (!activeTab) return undefined;
+    if (activeTab.customerId) {
+      const byId = customers.find(c => Number(c.id) === Number(activeTab.customerId));
+      if (byId) return byId;
     }
-  }, [activeTab?.customerPhone]);
+    const rawPhone = (activeTab.customerPhone || '').trim();
+    const normPhone = normalizePhoneDigits(rawPhone);
+    const rawSub = (activeTab.customerSubscriptionCode || '').trim();
+    const normSub = normalizePhoneDigits(rawSub).toLowerCase();
+    if (!normPhone && !rawPhone && !rawSub) return undefined;
+
+    return customers.find(
+      c =>
+        (normPhone && normalizePhoneDigits(c.phone) === normPhone) ||
+        (rawPhone && c.phone.trim() === rawPhone) ||
+        (rawSub && c.subscriptionCode && (
+          c.subscriptionCode.trim().toLowerCase() === rawSub.toLowerCase() ||
+          (normSub && normalizePhoneDigits(c.subscriptionCode).toLowerCase() === normSub)
+        ))
+    );
+  }, [activeTab?.customerId, activeTab?.customerPhone, activeTab?.customerSubscriptionCode, customers]);
 
   // Auto-apply a matched club member's default special discount if not yet applied on this tab
   useEffect(() => {
-    if (!activeTab) return;
-    const rawPhone = (activeTab.customerPhone || '').trim();
-    const rawSub = (activeTab.customerSubscriptionCode || '').trim();
-    if (!rawPhone && !rawSub) return;
-
-    const normPhone = normalizePhoneDigits(rawPhone);
-    const matched = customers.find(
-      c =>
-        (normPhone && normalizePhoneDigits(c.phone) === normPhone) ||
-        (rawSub && c.subscriptionCode && c.subscriptionCode.trim() === rawSub)
-    );
-    if (!matched?.id) return;
-
-    const memberKey = String(matched.id);
+    if (!activeTab || !activeTabMatchedCustomer?.id) return;
+    const memberKey = String(activeTabMatchedCustomer.id);
     if (activeTab.appliedCustomerDiscountKey === memberKey) return;
 
-    const defaultDisc = getCustomerDefaultDiscount(matched);
+    const defaultDisc = getCustomerDefaultDiscount(activeTabMatchedCustomer);
     if (defaultDisc && activeTab.discountType === 'none') {
       setOpenTabs(prev =>
         prev.map(t =>
@@ -338,7 +352,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
         )
       );
     }
-  }, [activeTab?.id, activeTab?.customerPhone, activeTab?.customerSubscriptionCode, activeTab?.discountType, activeTab?.appliedCustomerDiscountKey, customers]);
+  }, [activeTab?.id, activeTab?.discountType, activeTab?.appliedCustomerDiscountKey, activeTabMatchedCustomer]);
 
   const is58mm = settings?.receiptSettings?.paperWidth === '58mm';
 
@@ -671,11 +685,6 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
       }
     }
 
-    if (settings?.requireCustomerPhone && !activeTab.customerPhone.trim()) {
-      setPosActionError('لطفا شماره موبایل مشتری را وارد کنید.');
-      return;
-    }
-
     try {
       setPosActionError(null);
       await assertFiscalYearOpenForDate(new Date(), 'ثبت فاکتور فروش جدید در صندوق');
@@ -710,40 +719,46 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
       const name = (paymentData.customerName ?? activeTab.customerName ?? '').trim();
       const address = (paymentData.customerAddress ?? activeTab.customerAddress ?? '').trim();
       let subscriptionCode = (paymentData.customerSubscriptionCode ?? activeTab.customerSubscriptionCode ?? '').trim();
-      let customerId = paymentData.customerId;
+      let customerId = paymentData.customerId ?? activeTab.customerId;
 
-      // Auto upsert customer details to Customer Club database with automatic subscriptionCode
-      if (phone) {
-        const existingCustomer = await db.customers.where('phone').equals(phone).first();
-        if (existingCustomer) {
-          customerId = existingCustomer.id;
-          if (!subscriptionCode) {
-            subscriptionCode = existingCustomer.subscriptionCode || await generateNextSubscriptionCode();
-          }
-          await db.customers.update(existingCustomer.id!, {
-            name: name || existingCustomer.name || '',
-            subscriptionCode,
-            birthDate: paymentData.customerBirthDate || existingCustomer.birthDate,
-            address: address || existingCustomer.address || ''
-          });
-        } else {
-          if (!subscriptionCode) {
-            subscriptionCode = await generateNextSubscriptionCode();
-          }
-          customerId = await db.customers.add({
-            phone,
-            name,
-            subscriptionCode,
-            birthDate: paymentData.customerBirthDate || undefined,
-            address,
-            walletBalance: 0,
-            tier: 'bronze',
-            isClubApproved: false,
-            defaultDiscountType: 'none',
-            defaultDiscountValue: 0,
-            createdAt: new Date()
-          }) as number;
+      // Auto upsert customer details to Customer Club database when matched by ID or valid phone
+      let existingCustomer = customerId ? await db.customers.get(customerId) : undefined;
+      if (!existingCustomer && phone) {
+        const normPhone = normalizePhoneDigits(phone);
+        existingCustomer =
+          (await db.customers.where('phone').equals(phone).first()) ||
+          (normPhone ? customers.find(c => normalizePhoneDigits(c.phone) === normPhone) : undefined);
+      }
+
+      if (existingCustomer?.id) {
+        customerId = existingCustomer.id;
+        if (!subscriptionCode) {
+          subscriptionCode = existingCustomer.subscriptionCode || await generateNextSubscriptionCode();
         }
+        await db.customers.update(existingCustomer.id, {
+          name: name || existingCustomer.name || '',
+          phone: phone || existingCustomer.phone || '',
+          subscriptionCode,
+          birthDate: paymentData.customerBirthDate || existingCustomer.birthDate,
+          address: address || existingCustomer.address || ''
+        });
+      } else if (phone) {
+        if (!subscriptionCode) {
+          subscriptionCode = await generateNextSubscriptionCode();
+        }
+        customerId = await db.customers.add({
+          phone,
+          name,
+          subscriptionCode,
+          birthDate: paymentData.customerBirthDate || undefined,
+          address,
+          walletBalance: 0,
+          tier: 'bronze',
+          isClubApproved: false,
+          defaultDiscountType: 'none',
+          defaultDiscountValue: 0,
+          createdAt: new Date()
+        }) as number;
       }
 
       // Get Max Invoice Number
@@ -956,6 +971,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
     const builtTab: OpenTab = {
       id: newTabId,
       title: newTabTitle,
+      customerId: resolvedCustomer.customer?.id,
       customerPhone: resolvedCustomer.phone || netOrder.customerPhone || '',
       customerName: resolvedCustomer.name || netOrder.customerName || '',
       customerSubscriptionCode: resolvedCustomer.subscriptionCode || netOrder.customerSubscriptionCode || '',
@@ -1762,94 +1778,110 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
               </select>
             </div>
             
-            {/* Quick Toggle for Mandatory Customer Phone & Phone Input */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between px-0.5">
-                <span className="text-[10px] font-bold text-neutral-500 flex items-center gap-1">
-                  <Phone size={11} className="text-[#007AFF]" />
-                  <span>موبایل و باشگاه مشتریان</span>
+            {/* Customer Club Picker & Optional Buyer Info */}
+            <div ref={customerPickerBoxRef} className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1 px-0.5">
+                <span className="text-[10px] font-bold text-neutral-600 flex items-center gap-1">
+                  <UserCheck size={12} className="text-[#007AFF]" />
+                  <span>خریدار و باشگاه مشتریان</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (settings?.id) {
-                      const nextVal = !settings.requireCustomerPhone;
-                      await db.settings.update(settings.id, { requireCustomerPhone: nextVal });
-                      triggerServerDbSync(100);
-                    }
-                  }}
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-all cursor-pointer flex items-center gap-1 border ${
-                    settings?.requireCustomerPhone
-                      ? 'bg-[#FF3B30]/10 text-[#FF3B30] border-[#FF3B30]/30'
-                      : 'bg-neutral-100 text-neutral-500 border-black/[0.06] hover:bg-neutral-200'
-                  }`}
-                  title="اجباری یا اختیاری کردن دریافت شماره موبایل هنگام ثبت فاکتور"
-                >
-                  <span className={`w-1.5 h-1.5 rounded-full ${settings?.requireCustomerPhone ? 'bg-[#FF3B30]' : 'bg-neutral-400'}`} />
-                  <span>{settings?.requireCustomerPhone ? 'موبایل: اجباری' : 'موبایل: اختیاری'}</span>
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomerDropdown(prev => !prev)}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-all cursor-pointer flex items-center gap-1 border ${
+                      showCustomerDropdown
+                        ? 'bg-[#007AFF] text-white border-[#007AFF]'
+                        : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                    }`}
+                  >
+                    <Users size={10} />
+                    <span>باشگاه ({customers.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (settings?.id) {
+                        const nextVal = !settings.requireCustomerPhone;
+                        await db.settings.update(settings.id, { requireCustomerPhone: nextVal });
+                        triggerServerDbSync(100);
+                      }
+                    }}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-all cursor-pointer flex items-center gap-1 border ${
+                      settings?.requireCustomerPhone
+                        ? 'bg-[#FF3B30]/10 text-[#FF3B30] border-[#FF3B30]/30'
+                        : 'bg-neutral-100 text-neutral-500 border-black/[0.06] hover:bg-neutral-200'
+                    }`}
+                    title="اجباری یا اختیاری کردن دریافت شماره موبایل هنگام ثبت فاکتور"
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${settings?.requireCustomerPhone ? 'bg-[#FF3B30]' : 'bg-neutral-400'}`} />
+                    <span>{settings?.requireCustomerPhone ? 'موبایل: اجباری' : 'موبایل: اختیاری'}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="relative">
-                <input 
+                <Search size={13} className="absolute right-2.5 top-2.5 text-neutral-400 pointer-events-none" />
+                <input
                   ref={customerPhoneRef}
                   type="text"
-                  placeholder={`شماره موبایل یا کد اشتراک ${settings?.requireCustomerPhone ? '(اجباری *)' : '(اختیاری)'} [F3]`}
-                  value={activeTab.customerPhone}
-                  onChange={async (e) => {
-                    const val = e.target.value;
-                    const normVal = normalizePhoneDigits(val);
-                    const existing = customers?.find(
-                      c =>
-                        c.phone === val.trim() ||
-                        (normVal.length >= 10 && normalizePhoneDigits(c.phone) === normVal) ||
-                        (c.subscriptionCode && c.subscriptionCode === val.trim())
-                    );
-                    if (existing) {
-                      const defDisc = getCustomerDefaultDiscount(existing);
-                      updateActiveTab({
-                        customerPhone: existing.phone,
-                        customerName: existing.name,
-                        customerSubscriptionCode: existing.subscriptionCode,
-                        customerAddress: existing.address,
-                        ...(defDisc
-                          ? {
-                              discountType: defDisc.discountType,
-                              discountValue: defDisc.discountValue,
-                              appliedCustomerDiscountKey: String(existing.id)
-                            }
-                          : activeTab.appliedCustomerDiscountKey
-                          ? {
-                              discountType: 'none',
-                              discountValue: 0,
-                              appliedCustomerDiscountKey: undefined
-                            }
-                          : {})
-                      });
-                    } else {
-                      const nextCode = activeTab.customerSubscriptionCode || await generateNextSubscriptionCode();
-                      updateActiveTab({
-                        customerPhone: val,
-                        customerSubscriptionCode: nextCode,
-                        ...(activeTab.appliedCustomerDiscountKey
-                          ? {
-                              discountType: 'none',
-                              discountValue: 0,
-                              appliedCustomerDiscountKey: undefined
-                            }
-                          : {})
-                      });
-                    }
+                  placeholder="جستجو در باشگاه (نام، کد اشتراک یا موبایل)... [F3]"
+                  value={clubSearchQuery}
+                  onChange={(e) => {
+                    setClubSearchQuery(e.target.value);
                     setShowCustomerDropdown(true);
                   }}
                   onFocus={() => setShowCustomerDropdown(true)}
-                  className={`w-full px-3 py-2 bg-black/[0.03] border ${settings?.requireCustomerPhone && !activeTab.customerPhone ? 'border-[#FF3B30] focus:ring-[#FF3B30]/30' : 'border-black/[0.04] focus:border-[#007AFF]'} rounded-xl outline-none focus:ring-2 focus:ring-[#007AFF]/20 transition-all text-left font-mono text-xs`}
-                  dir="ltr"
+                  onKeyDown={async (e) => {
+                    if (e.key === 'Enter' && clubSearchQuery.trim()) {
+                      e.preventDefault();
+                      if (matchingCustomers.length === 1) {
+                        const picked = matchingCustomers[0];
+                        const cDefDisc = getCustomerDefaultDiscount(picked);
+                        updateActiveTab({
+                          customerId: picked.id,
+                          customerPhone: picked.phone,
+                          customerName: picked.name,
+                          customerSubscriptionCode: picked.subscriptionCode,
+                          customerAddress: picked.address,
+                          ...(cDefDisc
+                            ? {
+                                discountType: cDefDisc.discountType,
+                                discountValue: cDefDisc.discountValue,
+                                appliedCustomerDiscountKey: String(picked.id)
+                              }
+                            : {})
+                        });
+                        setClubSearchQuery('');
+                        setShowCustomerDropdown(false);
+                      } else {
+                        const rawQ = clubSearchQuery.trim();
+                        const normDigits = normalizePhoneDigits(rawQ);
+                        if (/^[0-9۰-۹٠-٩+\s-]+$/.test(rawQ) && normDigits.length >= 7) {
+                          updateActiveTab({ customerId: undefined, customerPhone: normDigits });
+                        } else {
+                          updateActiveTab({ customerId: undefined, customerName: rawQ });
+                        }
+                        setClubSearchQuery('');
+                        setShowCustomerDropdown(false);
+                      }
+                    }
+                  }}
+                  className="w-full pr-8 pl-7 py-2 bg-black/[0.03] border border-black/[0.06] focus:border-[#007AFF] focus:bg-white rounded-xl outline-none focus:ring-2 focus:ring-[#007AFF]/20 transition-all text-right text-xs"
                 />
-                
-                {/* Autocomplete Dropdown */}
-                {showCustomerDropdown && matchingCustomers.length > 0 && (
-                  <div className="absolute right-0 left-0 mt-1 bg-white border border-black/[0.08] rounded-2xl shadow-xl z-50 max-h-48 overflow-y-auto divide-y divide-black/[0.04]">
+                {clubSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setClubSearchQuery('')}
+                    className="absolute left-2 top-2 text-neutral-400 hover:text-neutral-600 cursor-pointer"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+
+                {/* Customer Club Searchable Dropdown */}
+                {showCustomerDropdown && (
+                  <div className="absolute right-0 left-0 mt-1 bg-white border border-black/[0.1] rounded-2xl shadow-xl z-50 max-h-56 overflow-y-auto divide-y divide-black/[0.04]">
                     {matchingCustomers.map(customer => {
                       const cDefDisc = getCustomerDefaultDiscount(customer);
                       return (
@@ -1858,6 +1890,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                           type="button"
                           onClick={() => {
                             updateActiveTab({
+                              customerId: customer.id,
                               customerPhone: customer.phone,
                               customerName: customer.name,
                               customerSubscriptionCode: customer.subscriptionCode,
@@ -1876,12 +1909,13 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                                   }
                                 : {})
                             });
+                            setClubSearchQuery('');
                             setShowCustomerDropdown(false);
                           }}
-                          className="w-full text-right px-4 py-2 hover:bg-neutral-50 transition-colors flex flex-col gap-0.5 cursor-pointer"
+                          className="w-full text-right px-3.5 py-2.5 hover:bg-blue-50/70 transition-colors flex flex-col gap-0.5 cursor-pointer"
                         >
                           <div className="flex justify-between items-center w-full gap-1">
-                            <span className="font-semibold text-neutral-800 text-xs">{customer.name || 'مشتری بدون نام'}</span>
+                            <span className="font-bold text-neutral-800 text-xs">{customer.name || 'مشتری بدون نام'}</span>
                             <div className="flex items-center gap-1 flex-wrap justify-end">
                               {cDefDisc && (
                                 <span className="bg-indigo-100 text-indigo-800 text-[9px] px-1.5 py-0.5 rounded-full font-bold font-mono">
@@ -1901,82 +1935,174 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                             </div>
                           </div>
                           <div className="text-[10px] text-neutral-400 font-mono flex justify-between">
-                            <span>{customer.phone}</span>
+                            <span dir="ltr">{customer.phone || 'بدون شماره'}</span>
                             {customer.address && <span className="truncate max-w-[140px] text-neutral-500">{customer.address}</span>}
                           </div>
                         </button>
                       );
                     })}
+                    {matchingCustomers.length === 0 && (
+                      <div className="p-3 text-center space-y-1.5">
+                        <div className="text-[11px] text-neutral-400">
+                          {clubSearchQuery.trim()
+                            ? `عضوی با عبارت «${clubSearchQuery.trim()}» در باشگاه یافت نشد.`
+                            : 'هنوز عضوی در باشگاه مشتریان ثبت نشده است.'}
+                        </div>
+                        {clubSearchQuery.trim() && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const rawQ = clubSearchQuery.trim();
+                              const normDigits = normalizePhoneDigits(rawQ);
+                              if (/^[0-9۰-۹٠-٩+\s-]+$/.test(rawQ) && normDigits.length >= 6) {
+                                updateActiveTab({ customerId: undefined, customerPhone: normDigits });
+                              } else {
+                                updateActiveTab({ customerId: undefined, customerName: rawQ });
+                              }
+                              setClubSearchQuery('');
+                              setShowCustomerDropdown(false);
+                            }}
+                            className="px-3 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-bold cursor-pointer"
+                          >
+                            ثبت «{clubSearchQuery.trim()}» به‌عنوان خریدار موقت فاکتور
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
+
+              {/* Compact Always-Available Optional Name & Mobile Inputs */}
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  placeholder="نام خریدار (اختیاری)"
+                  value={activeTab.customerName || ''}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    updateActiveTab({ customerName: nextName });
+                  }}
+                  className="w-full px-2.5 py-1.5 bg-black/[0.025] border border-black/[0.06] rounded-xl outline-none focus:bg-white focus:border-[#007AFF] text-xs text-right"
+                />
+                <input
+                  type="tel"
+                  placeholder={`موبایل (${settings?.requireCustomerPhone ? 'اجباری' : 'اختیاری'})`}
+                  value={activeTab.customerPhone}
+                  onChange={async (e) => {
+                    const val = e.target.value;
+                    const normVal = normalizePhoneDigits(val);
+                    const existing = customers.find(
+                      c =>
+                        (val.trim() && c.phone === val.trim()) ||
+                        (normVal.length >= 10 && normalizePhoneDigits(c.phone) === normVal) ||
+                        (c.subscriptionCode && val.trim() && c.subscriptionCode === val.trim())
+                    );
+                    if (existing) {
+                      const defDisc = getCustomerDefaultDiscount(existing);
+                      updateActiveTab({
+                        customerId: existing.id,
+                        customerPhone: existing.phone,
+                        customerName: existing.name,
+                        customerSubscriptionCode: existing.subscriptionCode,
+                        customerAddress: existing.address,
+                        ...(defDisc
+                          ? {
+                              discountType: defDisc.discountType,
+                              discountValue: defDisc.discountValue,
+                              appliedCustomerDiscountKey: String(existing.id)
+                            }
+                          : {})
+                      });
+                    } else {
+                      updateActiveTab({
+                        customerId: undefined,
+                        customerPhone: val,
+                        ...(activeTab.appliedCustomerDiscountKey
+                          ? {
+                              discountType: 'none',
+                              discountValue: 0,
+                              appliedCustomerDiscountKey: undefined
+                            }
+                          : {})
+                      });
+                    }
+                  }}
+                  className={`w-full px-2.5 py-1.5 bg-black/[0.025] border ${settings?.requireCustomerPhone && !activeTab.customerPhone ? 'border-[#FF3B30]/60 focus:border-[#FF3B30]' : 'border-black/[0.06] focus:border-[#007AFF]'} rounded-xl outline-none focus:bg-white text-xs text-left font-mono`}
+                  dir="ltr"
+                />
+              </div>
             </div>
 
-            {/* Collapsible Customer Name, Subscription Code and Address fields */}
-            {activeTab.customerPhone.trim() && (
-              <div className="p-2.5 bg-neutral-50/80 rounded-2xl border border-black/[0.04] space-y-1.5 text-right">
-                {(() => {
-                  const normTabPhone = normalizePhoneDigits(activeTab.customerPhone);
-                  const matched = customers?.find(
-                    c => c.phone.trim() === activeTab.customerPhone.trim() || (normTabPhone && normalizePhoneDigits(c.phone) === normTabPhone)
-                  );
-                  const matchedDefDisc = getCustomerDefaultDiscount(matched);
-                  return (
-                    <div className="flex justify-between items-center gap-1 flex-wrap">
-                      <span className="text-[10px] font-semibold text-neutral-500">مشخصات باشگاه و بیرون‌بر</span>
-                      <div className="flex items-center gap-1 flex-wrap">
-                        {matched && (
-                          <span className="text-[9px] bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full font-bold font-mono flex items-center gap-1">
-                            <Wallet size={10} />
-                            <span>{formatCurrency(matched.walletBalance || 0)}</span>
+            {/* Active Customer / Club Status Pill & Delivery Address */}
+            {(activeTabMatchedCustomer || activeTab.customerPhone.trim() || (activeTab.customerName || '').trim()) && (
+              <div className="p-2 bg-neutral-50/90 rounded-2xl border border-black/[0.05] space-y-1.5 text-right">
+                <div className="flex justify-between items-center gap-1 flex-wrap">
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {activeTabMatchedCustomer ? (
+                      <span className="text-[9px] bg-[#34C759]/15 text-[#1f8b3d] px-2 py-0.5 rounded-full font-bold">
+                        عضو باشگاه {activeTabMatchedCustomer.subscriptionCode ? `(${activeTabMatchedCustomer.subscriptionCode})` : ''}
+                      </span>
+                    ) : (
+                      <span className="text-[9px] bg-blue-50 text-blue-600 px-2 py-0.5 rounded-full font-bold">
+                        {activeTab.customerPhone.trim() ? 'عضو جدید (ثبت خودکار)' : 'خریدار موقت فاکتور'}
+                      </span>
+                    )}
+                    {activeTabMatchedCustomer && (activeTabMatchedCustomer.walletBalance || 0) > 0 && (
+                      <span className="text-[9px] bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full font-bold font-mono flex items-center gap-1">
+                        <Wallet size={10} />
+                        <span>{formatCurrency(activeTabMatchedCustomer.walletBalance || 0)}</span>
+                      </span>
+                    )}
+                    {activeTabMatchedCustomer?.isClubApproved && (
+                      <span className="text-[9px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded-full font-bold flex items-center gap-0.5">
+                        <ShieldCheck size={10} />
+                        <span>تاییدشده</span>
+                      </span>
+                    )}
+                    {(() => {
+                      const matchedDefDisc = getCustomerDefaultDiscount(activeTabMatchedCustomer);
+                      if (!matchedDefDisc) return null;
+                      return (
+                        <span className="text-[9px] bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded-full font-bold flex items-center gap-0.5 font-mono">
+                          <Percent size={9} />
+                          <span>
+                            تخفیف: {matchedDefDisc.discountType === 'percent' ? `${matchedDefDisc.discountValue}%` : formatPosCurrency(matchedDefDisc.discountValue)}
                           </span>
-                        )}
-                        {matched?.isClubApproved && (
-                          <span className="text-[9px] bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded-full font-bold flex items-center gap-0.5">
-                            <ShieldCheck size={10} />
-                            <span>تایید شده ✓</span>
-                          </span>
-                        )}
-                        {matchedDefDisc && (
-                          <span className="text-[9px] bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded-full font-bold flex items-center gap-0.5 font-mono">
-                            <Percent size={9} />
-                            <span>
-                              تخفیف خاص: {matchedDefDisc.discountType === 'percent' ? `${matchedDefDisc.discountValue}%` : formatPosCurrency(matchedDefDisc.discountValue)}
-                            </span>
-                          </span>
-                        )}
-                        {matched ? (
-                          <span className="text-[9px] bg-[#34C759]/10 text-[#34C759] px-2 py-0.5 rounded-full font-bold">عضو باشگاه</span>
-                        ) : (
-                          <span className="text-[9px] bg-blue-50 text-blue-600 px-2 py-0.5 rounded-full font-bold">عضو جدید (ثبت خودکار)</span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
-                <div className="grid grid-cols-2 gap-1.5">
-                  <input 
-                    type="text"
-                    placeholder="نام مشتری"
-                    value={activeTab.customerName || ''}
-                    onChange={(e) => updateActiveTab({ customerName: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-white border border-black/[0.06] rounded-xl outline-none focus:border-[#007AFF] text-xs text-right"
-                  />
-                  <input 
-                    type="text"
-                    placeholder="کد اشتراک اتوماتیک"
-                    value={activeTab.customerSubscriptionCode || ''}
-                    onChange={(e) => updateActiveTab({ customerSubscriptionCode: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-white border border-black/[0.06] rounded-xl outline-none focus:border-[#007AFF] text-xs text-left font-mono"
-                    dir="ltr"
-                  />
+                        </span>
+                      );
+                    })()}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      updateActiveTab({
+                        customerId: undefined,
+                        customerPhone: '',
+                        customerName: '',
+                        customerSubscriptionCode: '',
+                        customerAddress: '',
+                        ...(activeTab.appliedCustomerDiscountKey
+                          ? {
+                              discountType: 'none',
+                              discountValue: 0,
+                              appliedCustomerDiscountKey: undefined
+                            }
+                          : {})
+                      });
+                      setClubSearchQuery('');
+                    }}
+                    className="text-[10px] text-rose-600 hover:bg-rose-50 px-1.5 py-0.5 rounded-lg font-bold cursor-pointer"
+                  >
+                    پاک کردن
+                  </button>
                 </div>
-                <input 
+                <input
                   type="text"
-                  placeholder="آدرس بیرون‌بر"
+                  placeholder="آدرس بیرون‌بر (اختیاری)"
                   value={activeTab.customerAddress || ''}
                   onChange={(e) => updateActiveTab({ customerAddress: e.target.value })}
-                  className="w-full px-2.5 py-1.5 bg-white border border-black/[0.06] rounded-xl outline-none focus:border-[#007AFF] text-xs text-right"
+                  className="w-full px-2.5 py-1 bg-white border border-black/[0.06] rounded-xl outline-none focus:border-[#007AFF] text-[11px] text-right"
                 />
               </div>
             )}
@@ -2387,10 +2513,12 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
         onClose={() => setIsPaymentModalOpen(false)}
         totalAmount={activeTabTotal}
         initialPaymentMethod={activeTab.preferredPaymentMethod}
+        customerId={activeTab.customerId}
         customerPhone={activeTab.customerPhone}
         customerName={activeTab.customerName}
         customerSubscriptionCode={activeTab.customerSubscriptionCode}
         customerAddress={activeTab.customerAddress}
+        requireCustomerPhone={Boolean(settings?.requireCustomerPhone)}
         onConfirm={handleConfirmPayment}
       />
 
