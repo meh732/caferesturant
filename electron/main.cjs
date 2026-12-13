@@ -287,6 +287,11 @@ async function createMainWindow() {
   // In Server Edition: closing the window hides to System Tray (or even if user quits GUI,
   // the detached background server.js + PostgreSQL stay running 24/7!)
   mainWindow.on('close', (event) => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents
+        .executeJavaScript("try{window.dispatchEvent(new Event('arka_app_closed'));}catch(e){}")
+        .catch(() => {});
+    }
     if (EDITION === 'server' && !forceExitGui && tray) {
       event.preventDefault();
       mainWindow.hide();

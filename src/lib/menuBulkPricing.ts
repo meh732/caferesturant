@@ -219,6 +219,7 @@ export async function applyBulkPriceUpdates(
       itemsToPut.push({
         ...item,
         price: targetPrice,
+        updatedAt: new Date(),
       });
     }
 
@@ -303,6 +304,7 @@ export async function restoreBulkPriceSnapshot(
       itemsToPut.push({
         ...item,
         price: prevPrice,
+        updatedAt: new Date(),
       });
       restoredCount++;
     }

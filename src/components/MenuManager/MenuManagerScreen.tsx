@@ -4,7 +4,7 @@ import { db, Category, MenuItem, RawMaterial, getMenuItemIngredients, updateMenu
 import { formatPosCurrency, getPosCurrencyLabel, getPosCurrencyUnit } from '../../lib/utils';
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { useAuth } from '../../context/AuthContext';
-import { triggerServerDbSync } from '../../lib/serverSync';
+import { triggerServerDbSync, acquireServerSyncHold, pushLocalDbToServer } from '../../lib/serverSync';
 import { compressImageFile } from '../../lib/dbCompression';
 import BulkPriceModal from './BulkPriceModal';
 import { BulkPriceUndoSnapshot, restoreBulkPriceSnapshot } from '../../lib/menuBulkPricing';
@@ -78,6 +78,13 @@ export default function MenuManagerScreen() {
   useEffect(() => {
     cleanupOrphanedMenuItemsAndRecipes().catch(() => {});
   }, []);
+
+  // Hold incoming SSE pulls while a menu/category/bulk modal is open so edits never jump or get overwritten mid-form
+  const isAnyModalOpen = editingItem !== null || editingCategory !== null || showBulkPriceModal;
+  useEffect(() => {
+    if (!isAnyModalOpen) return;
+    return acquireServerSyncHold('menu_manager_modal');
+  }, [isAnyModalOpen]);
 
   // Drag and drop state for items
   const [draggedItemId, setDraggedItemId] = useState<number | null>(null);
@@ -161,13 +168,16 @@ export default function MenuManagerScreen() {
     if (!targetCatId || orphanedItems.length === 0) return;
     const targetCat = categories.find(c => c.id === targetCatId);
     if (window.confirm(`آیا تمام ${orphanedItems.length} کالای بدون دسته‌بندی به گروه «${targetCat?.name || ''}» منتقل شوند؟`)) {
+      const now = new Date();
       for (const item of orphanedItems) {
         if (item.id) {
-          await db.menuItems.update(item.id, { categoryId: targetCatId });
+          await db.menuItems.update(item.id, { categoryId: targetCatId, updatedAt: now });
         }
       }
       setSelectedCategoryId(targetCatId);
-      triggerServerDbSync(50);
+      pushLocalDbToServer().then((ok) => {
+        if (!ok) triggerServerDbSync(50);
+      }).catch(() => triggerServerDbSync(50));
     }
   };
 
@@ -244,15 +254,24 @@ export default function MenuManagerScreen() {
   // Category Actions
   const handleSaveCategory = async () => {
     if (!editingCategory?.name?.trim()) return;
+    const now = new Date();
+    const trimmedName = editingCategory.name.trim();
     if (editingCategory.id) {
-      await db.categories.update(editingCategory.id, { name: editingCategory.name.trim() });
+      await db.categories.update(editingCategory.id, { name: trimmedName, updatedAt: now });
     } else {
       const nextOrder = (categories?.length || 0) + 1;
-      const newId = await db.categories.add({ name: editingCategory.name.trim(), order: nextOrder } as Category);
+      const newId = await db.categories.add({ name: trimmedName, order: nextOrder, updatedAt: now } as Category);
       setSelectedCategoryId(newId);
     }
     setEditingCategory(null);
-    triggerServerDbSync(50);
+    const synced = await pushLocalDbToServer().catch(() => false);
+    if (!synced) {
+      triggerServerDbSync(50);
+      setStatusNotice(`گروه «${trimmedName}» در صف همگام‌سازی ذخیره شد و به محض اتصال به سرور ارسال می‌شود.`);
+    } else {
+      setStatusNotice(`گروه «${trimmedName}» ذخیره و با سرور همگام شد.`);
+    }
+    setTimeout(() => setStatusNotice(null), 4500);
   };
 
   const handleDeleteCategory = async (id: number) => {
@@ -323,12 +342,17 @@ export default function MenuManagerScreen() {
     }
 
     const linkedMat = linkedMatId ? rawMaterialsMap.get(linkedMatId) : undefined;
+    const resolvedCategoryId = Number(targetCatId);
+    const targetCategoryName = categories.find(c => c.id === resolvedCategoryId)?.name || '';
+    const previousItem = editingItem.id ? menuItems?.find(i => i.id === editingItem.id) : undefined;
+    const movedCategory = Boolean(previousItem && Number(previousItem.categoryId) !== resolvedCategoryId);
+    const now = new Date();
 
     try {
       const itemData: Partial<MenuItem> = {
         name: trimmedName,
         price: priceNum,
-        categoryId: Number(targetCatId),
+        categoryId: resolvedCategoryId,
         isActive: editingItem.isActive !== undefined ? editingItem.isActive : true,
         image: editingItem.image || '',
         description: (editingItem.description || '').trim(),
@@ -337,17 +361,49 @@ export default function MenuManagerScreen() {
         directSaleQuantity: effectiveSaleMode === 'direct' ? directQtyNum : undefined,
         directSaleUnit: effectiveSaleMode === 'direct' ? (editingItem.directSaleUnit || linkedMat?.unit || 'عدد') : undefined,
         directWarehouseId: effectiveSaleMode === 'direct' && editingItem.directWarehouseId ? Number(editingItem.directWarehouseId) : undefined,
+        updatedAt: now,
       };
 
       if (editingItem.id) {
-        await db.menuItems.update(editingItem.id, itemData);
+        const itemId = editingItem.id;
+        await db.menuItems.update(itemId, itemData);
+        if (previousItem && previousItem.name !== trimmedName) {
+          const linkedRecipes = await db.recipes.where('menuItemId').equals(itemId).toArray();
+          if (linkedRecipes.length > 0) {
+            for (const rec of linkedRecipes) {
+              if (rec.id) {
+                await db.recipes.update(rec.id, { menuItemName: trimmedName, updatedAt: now });
+              }
+            }
+          }
+        }
       } else {
         await db.menuItems.add(itemData as MenuItem);
       }
 
+      if (movedCategory || resolvedCategoryId !== selectedCategoryId) {
+        setSelectedCategoryId(resolvedCategoryId);
+      }
+
       setEditingItem(null);
       setItemError(null);
-      triggerServerDbSync(50);
+
+      const synced = await pushLocalDbToServer().catch(() => false);
+      if (!synced) {
+        triggerServerDbSync(50);
+        setStatusNotice(
+          movedCategory && targetCategoryName
+            ? `کالای «${trimmedName}» به گروه «${targetCategoryName}» منتقل شد (در صف ارسال به سرور).`
+            : `تغییرات «${trimmedName}» در صف همگام‌سازی ذخیره شد و به محض اتصال ارسال می‌شود.`
+        );
+      } else {
+        setStatusNotice(
+          movedCategory && targetCategoryName
+            ? `کالای «${trimmedName}» به گروه «${targetCategoryName}» منتقل و در سرور ثبت شد.`
+            : `«${trimmedName}» با موفقیت ذخیره و در سرور ثبت شد.`
+        );
+      }
+      setTimeout(() => setStatusNotice(null), 4500);
     } catch (err: any) {
       console.error('Failed to save menu item:', err);
       setItemError('خطا در ذخیره‌سازی آیتم: ' + (err?.message || 'نامشخص'));
@@ -407,8 +463,11 @@ export default function MenuManagerScreen() {
 
   const toggleItemActive = async (item: MenuItem) => {
     if (item.id) {
-      await db.menuItems.update(item.id, { isActive: !item.isActive });
-      triggerServerDbSync(50);
+      await db.menuItems.update(item.id, { isActive: !item.isActive, updatedAt: new Date() });
+      const synced = await pushLocalDbToServer().catch(() => false);
+      if (!synced) {
+        triggerServerDbSync(50);
+      }
     }
   };
 

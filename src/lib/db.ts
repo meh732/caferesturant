@@ -1,10 +1,11 @@
 import Dexie, { Table } from 'dexie';
-import { triggerServerDbSync, pushFullRestoreToServer } from './serverSync';
+import { triggerServerDbSync, pushFullRestoreToServer, hasPendingServerSync } from './serverSync';
 
 export interface Category {
   id?: number;
   name: string;
   order?: number; // ترتیب نمایش دلخواه با درگ اند دراپ
+  updatedAt?: Date | string;
 }
 
 export interface RawMaterialCategory {
@@ -27,6 +28,7 @@ export interface MenuItem {
   directSaleQuantity?: number; // مقدار کسر به ازای هر ۱ واحد فروش (پیش‌فرض ۱)
   directSaleUnit?: string; // واحد مصرف در فروش مستقیم (در صورت خالی بودن، واحد کالا در انبار)
   directWarehouseId?: number; // شناسه انبار اختصاصی کسر فروش مستقیم (اختیاری)
+  updatedAt?: Date | string;
 }
 
 export interface OrderItem {
@@ -1542,9 +1544,10 @@ export async function ensureDefaultChartOfAccounts(force: boolean = false): Prom
  * Updates the display order of Menu Items (for Drag & Drop / custom sorting)
  */
 export async function updateMenuItemsOrder(orderedIds: number[]): Promise<void> {
+  const now = new Date();
   let index = 1;
   for (const id of orderedIds) {
-    await db.menuItems.update(id, { order: index++ });
+    await db.menuItems.update(id, { order: index++, updatedAt: now });
   }
   triggerServerDbSync(50);
 }
@@ -1553,9 +1556,10 @@ export async function updateMenuItemsOrder(orderedIds: number[]): Promise<void> 
  * Updates the display order of Categories
  */
 export async function updateCategoriesOrder(orderedIds: number[]): Promise<void> {
+  const now = new Date();
   let index = 1;
   for (const id of orderedIds) {
-    await db.categories.update(id, { order: index++ });
+    await db.categories.update(id, { order: index++, updatedAt: now });
   }
   triggerServerDbSync(50);
 }
@@ -1589,7 +1593,7 @@ export async function deleteMenuItemSafely(
   const salesCount = await getMenuItemSalesCount(menuItemId);
 
   if (salesCount > 0) {
-    await db.menuItems.update(menuItemId, { isActive: false });
+    await db.menuItems.update(menuItemId, { isActive: false, updatedAt: new Date() });
     triggerServerDbSync(50);
     return { action: 'deactivated', salesCount };
   }
@@ -1669,9 +1673,10 @@ export async function deleteCategorySafely(
 
     if (itemsToDeactivate.length > 0) {
       const targetCatId = await getOrCreateFallbackCatId();
+      const now = new Date();
       for (const item of itemsToDeactivate) {
         if (item.id) {
-          await db.menuItems.update(item.id, { categoryId: targetCatId, isActive: false });
+          await db.menuItems.update(item.id, { categoryId: targetCatId, isActive: false, updatedAt: now });
           deactivatedItemsCount++;
           movedItemsCount++;
         }
@@ -1679,9 +1684,10 @@ export async function deleteCategorySafely(
     }
   } else if (items.length > 0) {
     const targetCatId = await getOrCreateFallbackCatId();
+    const now = new Date();
     for (const item of items) {
       if (item.id) {
-        await db.menuItems.update(item.id, { categoryId: targetCatId });
+        await db.menuItems.update(item.id, { categoryId: targetCatId, updatedAt: now });
         movedItemsCount++;
       }
     }
@@ -1693,67 +1699,29 @@ export async function deleteCategorySafely(
 }
 
 /**
- * Self-healing cleanup that removes orphaned menuItems (whose categoryId was deleted)
- * and orphaned recipes (whose menuItemId no longer exists in db.menuItems) so deleted
- * items never linger in Production Recipes (فرمول تولید).
+ * Self-healing cleanup for genuinely orphaned recipes whose parent menuItem was permanently deleted.
+ * IMPORTANT: Never auto-deletes menuItems during background sync events (out-of-order category sync or
+ * transient partial sync must never silently wipe newly added items; orphaned items are surfaced in MenuManager UI).
  */
 export async function cleanupOrphanedMenuItemsAndRecipes(): Promise<{ removedItems: number; removedRecipes: number }> {
   try {
-    const [categories, menuItems, recipes, orders] = await Promise.all([
+    if (isImportingServerData || hasPendingServerSync()) {
+      return { removedItems: 0, removedRecipes: 0 };
+    }
+
+    const [categories, menuItems, recipes] = await Promise.all([
       db.categories.toArray(),
       db.menuItems.toArray(),
-      db.recipes.toArray(),
-      db.orders.toArray()
+      db.recipes.toArray()
     ]);
 
-    if (categories.length === 0) return { removedItems: 0, removedRecipes: 0 };
-
-    const validCategoryIds = new Set<number>(categories.map(c => Number(c.id)).filter(Boolean));
-    const validItems = menuItems.filter(m => m.categoryId && validCategoryIds.has(Number(m.categoryId)));
-    const orphanedItems = menuItems.filter(m => !m.categoryId || !validCategoryIds.has(Number(m.categoryId)));
-
-    // Build set of normalized names of valid items
-    const validItemNames = new Set<string>(
-      validItems.map(m => normalizePersianText(m.name).replace(/\s+/g, ''))
-    );
-
-    // Build set of menuItemIds that have non-cancelled sales history
-    const soldItemIds = new Set<number>();
-    for (const order of orders) {
-      if (order.status === 'cancelled') continue;
-      if (Array.isArray(order.items)) {
-        for (const it of order.items) {
-          if (it.menuItemId) soldItemIds.add(Number(it.menuItemId));
-        }
-      }
-    }
-
-    const itemIdsToDelete: number[] = [];
-    for (const orphan of orphanedItems) {
-      if (!orphan.id) continue;
-      const normName = normalizePersianText(orphan.name).replace(/\s+/g, '');
-      const hasValidReplacement = validItemNames.has(normName) || Array.from(validItemNames).some(vn => vn.includes(normName) || normName.includes(vn));
-      const wasSold = soldItemIds.has(Number(orphan.id));
-
-      // If it was never sold OR a newer item with the same/similar name exists in a valid category, delete the orphan
-      if (!wasSold || hasValidReplacement) {
-        itemIdsToDelete.push(orphan.id);
-      } else {
-        // Was sold and has no replacement: deactivate it and attach to first valid category so it is never category-less
-        const fallbackCatId = categories[0]?.id;
-        if (fallbackCatId) {
-          await db.menuItems.update(orphan.id, { categoryId: fallbackCatId, isActive: false });
-        }
-      }
-    }
-
-    if (itemIdsToDelete.length > 0) {
-      await db.menuItems.bulkDelete(itemIdsToDelete);
+    if (categories.length === 0 || menuItems.length === 0) {
+      return { removedItems: 0, removedRecipes: 0 };
     }
 
     const remainingMenuItemIds = new Set<number>(
       menuItems
-        .filter(m => m.id && !itemIdsToDelete.includes(m.id))
+        .filter(m => m.id !== undefined && m.id !== null)
         .map(m => Number(m.id))
     );
 
@@ -1763,15 +1731,12 @@ export async function cleanupOrphanedMenuItemsAndRecipes(): Promise<{ removedIte
 
     if (recipeIdsToDelete.length > 0) {
       await db.recipes.bulkDelete(recipeIdsToDelete);
-    }
-
-    if (itemIdsToDelete.length > 0 || recipeIdsToDelete.length > 0) {
       triggerServerDbSync(100);
     }
 
-    return { removedItems: itemIdsToDelete.length, removedRecipes: recipeIdsToDelete.length };
+    return { removedItems: 0, removedRecipes: recipeIdsToDelete.length };
   } catch (err) {
-    console.warn('Failed to cleanup orphaned menu items and recipes:', err);
+    console.warn('Failed to cleanup orphaned recipes:', err);
     return { removedItems: 0, removedRecipes: 0 };
   }
 }
@@ -2307,6 +2272,7 @@ export async function resetDatabaseToRawCleanState(): Promise<void> {
   // 4. Clear auth state and hard reload without serving stale cache
   if (typeof window !== 'undefined') {
     try {
+      sessionStorage.removeItem('arka_pos_current_user_id');
       localStorage.removeItem('arka_pos_current_user_id');
       localStorage.removeItem('arka_user');
       localStorage.setItem('user_wants_raw_clean', 'true');

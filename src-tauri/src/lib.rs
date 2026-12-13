@@ -578,6 +578,111 @@ fn persist_central_db(state: &serde_json::Value) {
     persist_central_db_with_snapshot(state, None);
 }
 
+fn parse_iso_or_epoch_ms(val: &serde_json::Value) -> i64 {
+    match val {
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i <= 0 {
+                    return 0;
+                }
+                return if i < 100_000_000_000 { i * 1000 } else { i };
+            }
+            if let Some(f) = n.as_f64() {
+                if f <= 0.0 || !f.is_finite() {
+                    return 0;
+                }
+                let i = f as i64;
+                return if i < 100_000_000_000 { i * 1000 } else { i };
+            }
+            0
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return 0;
+            }
+            if let Ok(n) = trimmed.parse::<i64>() {
+                if n <= 0 {
+                    return 0;
+                }
+                return if n < 100_000_000_000 { n * 1000 } else { n };
+            }
+            // Parse YYYY-MM-DDTHH:MM:SS(.sss)?Z or +00:00 via Howard Hinnant civil-from-days formula
+            let bytes = trimmed.as_bytes();
+            if bytes.len() >= 19 && bytes[4] == b'-' && bytes[7] == b'-' {
+                let year = trimmed[0..4].parse::<i64>().unwrap_or(0);
+                let month = trimmed[5..7].parse::<i64>().unwrap_or(0);
+                let day = trimmed[8..10].parse::<i64>().unwrap_or(0);
+                let hour = trimmed[11..13].parse::<i64>().unwrap_or(0);
+                let min = trimmed[14..16].parse::<i64>().unwrap_or(0);
+                let sec = trimmed[17..19].parse::<i64>().unwrap_or(0);
+                if (1970..=2200).contains(&year)
+                    && (1..=12).contains(&month)
+                    && (1..=31).contains(&day)
+                    && (0..=23).contains(&hour)
+                    && (0..=59).contains(&min)
+                    && (0..=59).contains(&sec)
+                {
+                    let mut ms: i64 = 0;
+                    if bytes.len() > 20 && bytes[19] == b'.' {
+                        let rest = &trimmed[20..];
+                        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+                        if !digits.is_empty() {
+                            let padded = format!("{:0<3}", digits);
+                            ms = padded.parse::<i64>().unwrap_or(0);
+                        }
+                    }
+                    let y = if month <= 2 { year - 1 } else { year };
+                    let era = y.div_euclid(400);
+                    let yoe = y.rem_euclid(400);
+                    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+                    let doy = (153 * m_adj + 2) / 5 + day - 1;
+                    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                    let days_since_epoch = era * 146097 + doe - 719468;
+                    return (days_since_epoch * 86400 + hour * 3600 + min * 60 + sec) * 1000 + ms;
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn extract_record_timestamp_ms(item: &serde_json::Value) -> i64 {
+    if let Some(ts) = item.get("updatedAt") {
+        let ms = parse_iso_or_epoch_ms(ts);
+        if ms > 0 {
+            return ms;
+        }
+    }
+    if let Some(ts) = item.get("lastUpdated") {
+        let ms = parse_iso_or_epoch_ms(ts);
+        if ms > 0 {
+            return ms;
+        }
+    }
+    0
+}
+
+fn resolve_merge_key(table_name: &str, item: &serde_json::Value) -> Option<String> {
+    if table_name == "warehouseStocks" {
+        if let (Some(wh), Some(mat)) = (item.get("warehouseId"), item.get("materialId")) {
+            let wh_str = wh.as_i64().map(|n| n.to_string()).unwrap_or_else(|| wh.to_string());
+            let mat_str = mat.as_i64().map(|n| n.to_string()).unwrap_or_else(|| mat.to_string());
+            return Some(format!("{}::{}", wh_str, mat_str));
+        }
+    }
+    if let Some(id_val) = item.get("id").or_else(|| item.get("tempId")) {
+        let key = match id_val {
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::String(s) => s.clone(),
+            _ => id_val.to_string(),
+        };
+        return Some(key);
+    }
+    None
+}
+
 fn merge_central_db_payload(incoming_body: &serde_json::Value) -> (u64, u64) {
     let mutex = get_central_db_mutex();
     let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,13 +767,16 @@ fn merge_central_db_payload(incoming_body: &serde_json::Value) -> (u64, u64) {
 
                 if let Some(arr) = existing_rows.as_array() {
                     for item in arr {
-                        if let Some(id_val) = item.get("id") {
-                            let key = match id_val {
-                                serde_json::Value::Number(n) => n.to_string(),
-                                serde_json::Value::String(s) => s.clone(),
-                                _ => id_val.to_string(),
-                            };
-                            merged_map.insert(key, item.clone());
+                        if let Some(key) = resolve_merge_key(table_name, item) {
+                            if let Some(prev) = merged_map.get(&key) {
+                                let prev_ts = extract_record_timestamp_ms(prev);
+                                let next_ts = extract_record_timestamp_ms(item);
+                                if (prev_ts == 0 && next_ts == 0) || next_ts >= prev_ts {
+                                    merged_map.insert(key, item.clone());
+                                }
+                            } else {
+                                merged_map.insert(key, item.clone());
+                            }
                         }
                     }
                 }
@@ -676,24 +784,37 @@ fn merge_central_db_payload(incoming_body: &serde_json::Value) -> (u64, u64) {
                 if let Some(del_map) = deleted_ids_obj {
                     if let Some(del_arr) = del_map.get(table_name).and_then(|v| v.as_array()) {
                         for del_id in del_arr {
-                            let key = match del_id {
+                            let del_key = match del_id {
                                 serde_json::Value::Number(n) => n.to_string(),
                                 serde_json::Value::String(s) => s.clone(),
                                 _ => del_id.to_string(),
                             };
-                            merged_map.remove(&key);
+                            merged_map.remove(&del_key);
+                            if table_name == "warehouseStocks" {
+                                merged_map.retain(|_, row| {
+                                    let row_id = row.get("id").map(|id| match id {
+                                        serde_json::Value::Number(n) => n.to_string(),
+                                        serde_json::Value::String(s) => s.clone(),
+                                        _ => id.to_string(),
+                                    });
+                                    row_id.as_deref() != Some(del_key.as_str())
+                                });
+                            }
                         }
                     }
                 }
 
                 for item in incoming_rows {
-                    if let Some(id_val) = item.get("id") {
-                        let key = match id_val {
-                            serde_json::Value::Number(n) => n.to_string(),
-                            serde_json::Value::String(s) => s.clone(),
-                            _ => id_val.to_string(),
-                        };
-                        merged_map.insert(key, item.clone());
+                    if let Some(key) = resolve_merge_key(table_name, item) {
+                        if let Some(prev) = merged_map.get(&key) {
+                            let prev_ts = extract_record_timestamp_ms(prev);
+                            let next_ts = extract_record_timestamp_ms(item);
+                            if (prev_ts == 0 && next_ts == 0) || next_ts >= prev_ts {
+                                merged_map.insert(key, item.clone());
+                            }
+                        } else {
+                            merged_map.insert(key, item.clone());
+                        }
                     } else {
                         unkeyed_rows.push(item.clone());
                     }
@@ -2462,6 +2583,9 @@ pub fn run() {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     // DO NOT TERMINATE THE PROCESS!
                     // Closing the window only hides it. The background LAN HTTP server, PostgreSQL database, and client connections continue running 24/7!
+                    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                        let _ = webview.eval("try{window.dispatchEvent(new Event('arka_app_closed'));}catch(e){}");
+                    }
                     api.prevent_close();
                     let _ = window.hide();
                 }

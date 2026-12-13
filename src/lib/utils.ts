@@ -1481,16 +1481,23 @@ export const importSqlBackup = async (
         updateKnownServerVersion(0);
         await pullServerDbIfNewer().catch(() => {});
 
-        // Ensure active user session points to a valid restored user
-        const restoredUsers = await db.users.toArray();
-        if (restoredUsers.length > 0) {
-          const currentSavedId = Number(localStorage.getItem('arka_pos_current_user_id'));
-          const matchingCurrent = restoredUsers.find(u => u.id === currentSavedId && u.isActive);
-          if (!matchingCurrent) {
-            const adminUser = restoredUsers.find(u => u.role === 'admin' && u.isActive) || restoredUsers[0];
-            if (adminUser?.id) {
-              localStorage.setItem('arka_pos_current_user_id', String(adminUser.id));
+        // Ensure active session (if logged in) points to a valid restored user
+        localStorage.removeItem('arka_pos_current_user_id');
+        const currentSavedId = Number(sessionStorage.getItem('arka_pos_current_user_id'));
+        if (currentSavedId) {
+          const restoredUsers = await db.users.toArray();
+          if (restoredUsers.length > 0) {
+            const matchingCurrent = restoredUsers.find(u => u.id === currentSavedId && u.isActive);
+            if (!matchingCurrent) {
+              const adminUser = restoredUsers.find(u => u.role === 'admin' && u.isActive) || restoredUsers[0];
+              if (adminUser?.id) {
+                sessionStorage.setItem('arka_pos_current_user_id', String(adminUser.id));
+              } else {
+                sessionStorage.removeItem('arka_pos_current_user_id');
+              }
             }
+          } else {
+            sessionStorage.removeItem('arka_pos_current_user_id');
           }
         }
 
@@ -1626,20 +1633,25 @@ export const importDB = async (jsonString: string): Promise<{ restoredTables: nu
       });
     }
 
-    // Ensure restored users & passwords immediately take effect in localStorage session
+    // Ensure restored users & passwords immediately take effect in active sessionStorage session
     if (typeof window !== 'undefined') {
       localStorage.removeItem('user_wants_raw_clean');
-      const restoredUsers = await db.users.toArray();
-      if (restoredUsers.length > 0) {
-        const currentSavedId = Number(localStorage.getItem('arka_pos_current_user_id'));
-        const matchingCurrent = restoredUsers.find(u => u.id === currentSavedId && u.isActive);
-        if (!matchingCurrent) {
-          const adminUser = restoredUsers.find(u => u.role === 'admin' && u.isActive) || restoredUsers[0];
-          if (adminUser?.id) {
-            localStorage.setItem('arka_pos_current_user_id', String(adminUser.id));
-          } else {
-            localStorage.removeItem('arka_pos_current_user_id');
+      localStorage.removeItem('arka_pos_current_user_id');
+      const currentSavedId = Number(sessionStorage.getItem('arka_pos_current_user_id'));
+      if (currentSavedId) {
+        const restoredUsers = await db.users.toArray();
+        if (restoredUsers.length > 0) {
+          const matchingCurrent = restoredUsers.find(u => u.id === currentSavedId && u.isActive);
+          if (!matchingCurrent) {
+            const adminUser = restoredUsers.find(u => u.role === 'admin' && u.isActive) || restoredUsers[0];
+            if (adminUser?.id) {
+              sessionStorage.setItem('arka_pos_current_user_id', String(adminUser.id));
+            } else {
+              sessionStorage.removeItem('arka_pos_current_user_id');
+            }
           }
+        } else {
+          sessionStorage.removeItem('arka_pos_current_user_id');
         }
       }
     }

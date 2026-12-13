@@ -1,10 +1,9 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { db, User, UserRole } from '../lib/db';
 import { 
   PermissionKey, 
   hasUserPermission, 
   getUserEffectivePermissions, 
-  ROLE_DEFAULT_PERMISSIONS 
 } from '../lib/permissions';
 import { setActiveAuditActor, recordUserActivity, attachAuditHooks } from '../lib/activityLogger';
 
@@ -25,6 +24,50 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 const CURRENT_USER_KEY = 'arka_pos_current_user_id';
+const UNLOAD_TS_KEY = 'arka_pos_session_unload_ts';
+const RELOAD_GRACE_MS = 15000;
+
+function readActiveSessionUserId(): string | null {
+  try {
+    // Always purge any legacy persistent localStorage session so closing the app never auto-logs in
+    localStorage.removeItem(CURRENT_USER_KEY);
+  } catch {}
+  try {
+    return sessionStorage.getItem(CURRENT_USER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeActiveSessionUserId(userId: number | string | null): void {
+  try {
+    localStorage.removeItem(CURRENT_USER_KEY);
+  } catch {}
+  try {
+    if (userId === null || userId === undefined || userId === '') {
+      sessionStorage.removeItem(CURRENT_USER_KEY);
+    } else {
+      sessionStorage.setItem(CURRENT_USER_KEY, String(userId));
+    }
+  } catch {}
+}
+
+function isIntactIntraSessionReload(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const navEntry =
+      typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
+        ? (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)
+        : undefined;
+    const rawUnloadTs = sessionStorage.getItem(UNLOAD_TS_KEY);
+    sessionStorage.removeItem(UNLOAD_TS_KEY);
+    const unloadTs = rawUnloadTs ? Number(rawUnloadTs) : 0;
+    const withinGrace = Number.isFinite(unloadTs) && unloadTs > 0 && Date.now() - unloadTs <= RELOAD_GRACE_MS;
+    return navEntry?.type === 'reload' && withinGrace;
+  } catch {
+    return false;
+  }
+}
 
 const TAB_TO_PERMISSION_MAP: Record<TabType, PermissionKey> = {
   pos: 'nav_pos',
@@ -50,10 +93,15 @@ export const ROLE_LABELS: Record<UserRole, string> = {
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const currentUserRef = useRef<User | null>(null);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
 
   const refreshCurrentUser = useCallback(async () => {
     try {
-      const savedUserId = localStorage.getItem(CURRENT_USER_KEY);
+      const savedUserId = readActiveSessionUserId();
       if (savedUserId) {
         const user = await db.users.get(Number(savedUserId));
         if (user && user.isActive) {
@@ -62,9 +110,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } else {
           setCurrentUser(null);
           setActiveAuditActor(null);
-          localStorage.removeItem(CURRENT_USER_KEY);
+          writeActiveSessionUserId(null);
         }
       } else {
+        setCurrentUser(null);
         setActiveAuditActor(null);
       }
     } catch (err) {
@@ -72,12 +121,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
-  // Initialize and ensure default admin exists
+  const logout = useCallback(() => {
+    const active = currentUserRef.current;
+    if (active) {
+      recordUserActivity({
+        action: 'logout',
+        module: 'auth',
+        entityType: 'session',
+        entityId: active.id,
+        referenceNumber: active.username,
+        title: `خروج از حساب کاربری توسط ${active.name} (@${active.username})`,
+        details: `نقش: ${ROLE_LABELS[active.role] || active.role}`,
+        actorOverride: {
+          id: active.id,
+          username: active.username,
+          name: active.name,
+          role: active.role,
+        },
+      });
+    }
+    setCurrentUser(null);
+    currentUserRef.current = null;
+    setActiveAuditActor(null);
+    writeActiveSessionUserId(null);
+    try {
+      sessionStorage.removeItem(UNLOAD_TS_KEY);
+    } catch {}
+  }, []);
+
+  // Initialize auth strictly per-session: closing browser/tab/app clears login so user & password are always required on reopen
   useEffect(() => {
     attachAuditHooks();
     const initAuth = async () => {
       try {
-        // Try restoring last user session if previously logged in
+        // Clear any leftover session unless this mount is an immediate F5 / intra-session reload
+        if (!isIntactIntraSessionReload()) {
+          writeActiveSessionUserId(null);
+        }
         await refreshCurrentUser();
       } catch (err) {
         console.error('Failed to init auth', err);
@@ -88,12 +168,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     initAuth();
 
+    const markUnloadTimestamp = () => {
+      try {
+        localStorage.removeItem(CURRENT_USER_KEY);
+        if (sessionStorage.getItem(CURRENT_USER_KEY)) {
+          sessionStorage.setItem(UNLOAD_TS_KEY, String(Date.now()));
+        }
+      } catch {}
+    };
+
     const handleDbSynced = () => {
       refreshCurrentUser();
     };
+    const handleAppClosed = () => {
+      logout();
+    };
+
+    window.addEventListener('beforeunload', markUnloadTimestamp);
+    window.addEventListener('pagehide', markUnloadTimestamp);
     window.addEventListener('arka_db_synced', handleDbSynced);
-    return () => window.removeEventListener('arka_db_synced', handleDbSynced);
-  }, [refreshCurrentUser]);
+    window.addEventListener('arka_app_closed', handleAppClosed);
+    return () => {
+      window.removeEventListener('beforeunload', markUnloadTimestamp);
+      window.removeEventListener('pagehide', markUnloadTimestamp);
+      window.removeEventListener('arka_db_synced', handleDbSynced);
+      window.removeEventListener('arka_app_closed', handleAppClosed);
+    };
+  }, [refreshCurrentUser, logout]);
 
   const login = async (username: string, password: string): Promise<{ success: boolean; message?: string }> => {
     const cleanUsername = username.trim().toLowerCase();
@@ -119,9 +220,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const previousUser = currentUser;
       setCurrentUser(user);
+      currentUserRef.current = user;
       setActiveAuditActor(user);
       if (user.id) {
-        localStorage.setItem(CURRENT_USER_KEY, String(user.id));
+        writeActiveSessionUserId(user.id);
       }
 
       const isSwitch = Boolean(previousUser && previousUser.id !== user.id);
@@ -150,29 +252,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.error('Login error', err);
       return { success: false, message: 'خطا در احراز هویت سیستم.' };
     }
-  };
-
-  const logout = () => {
-    if (currentUser) {
-      recordUserActivity({
-        action: 'logout',
-        module: 'auth',
-        entityType: 'session',
-        entityId: currentUser.id,
-        referenceNumber: currentUser.username,
-        title: `خروج از حساب کاربری توسط ${currentUser.name} (@${currentUser.username})`,
-        details: `نقش: ${ROLE_LABELS[currentUser.role] || currentUser.role}`,
-        actorOverride: {
-          id: currentUser.id,
-          username: currentUser.username,
-          name: currentUser.name,
-          role: currentUser.role,
-        },
-      });
-    }
-    setCurrentUser(null);
-    setActiveAuditActor(null);
-    localStorage.removeItem(CURRENT_USER_KEY);
   };
 
   const can = useCallback((permission: PermissionKey): boolean => {

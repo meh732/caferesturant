@@ -57,6 +57,22 @@ const SYNC_OUTBOX_STORAGE_KEY = 'arka_sync_outbox_v1';
 const dirtySyncTables = new Set<string>();
 const tableMutationSeq: Record<string, number> = {};
 
+// Catalog & entity tables whose records carry updatedAt for safe conflict resolution
+const TIMESTAMPED_SYNC_TABLES = new Set([
+  'categories',
+  'menuItems',
+  'recipes',
+  'rawMaterials',
+  'warehouses',
+  'customers',
+  'employees',
+  'restaurantTables',
+  'bankAccounts',
+  'cashBoxes',
+  'chequeBooks',
+  'fiscalYears',
+]);
+
 // Interactive edit protection: while modals/bulk editors are open, pause incoming background pulls
 // (outgoing local pushes still run immediately so other clients see saves right away).
 const activeSyncHolds = new Set<symbol>();
@@ -204,6 +220,11 @@ function hasPendingSyncOutboxItems(): boolean {
     if (Array.isArray(arr) && arr.length > 0) return true;
   }
   return false;
+}
+
+export function hasPendingServerSync(): boolean {
+  hydrateOutboxFromStorage();
+  return isPushing || pendingPushQueued || pushDebounceTimer !== null || hasPendingSyncOutboxItems();
 }
 
 const MASTER_SALT = 'ARKA_ENTERPRISE_OFFLINE_SECRET_2026_HARDWARE_LOCK_#POS_SALT!';
@@ -1045,6 +1066,40 @@ export async function exportLocalDbToData(): Promise<Record<string, any[]>> {
   return exportLocalDbTablesToData(TABLES_TO_SYNC);
 }
 
+// Export ONLY actually mutated records per dirty table so concurrent clients never resend untouched stale rows
+async function exportDeltaTablesForPush(
+  dirtyTables: Iterable<string>,
+  upsertsMap: Record<string, any[]>,
+  deletedMap: Record<string, any[]>
+): Promise<Record<string, any[]>> {
+  const data: Record<string, any[]> = {};
+  for (const tableName of dirtyTables) {
+    try {
+      const table = (db as any)[tableName];
+      if (!table) continue;
+
+      if (tableName === 'settings') {
+        data[tableName] = await table.toArray();
+        continue;
+      }
+
+      const upsertIds = upsertsMap[tableName];
+      const deletedIds = deletedMap[tableName];
+      if (Array.isArray(upsertIds) && upsertIds.length > 0 && typeof table.bulkGet === 'function') {
+        const rows = await table.bulkGet(upsertIds);
+        data[tableName] = (rows || []).filter(Boolean);
+      } else if (Array.isArray(deletedIds) && deletedIds.length > 0) {
+        data[tableName] = [];
+      } else {
+        data[tableName] = await table.toArray();
+      }
+    } catch (e) {
+      console.warn(`[Sync] Failed to export delta for table ${tableName}:`, e);
+    }
+  }
+  return data;
+}
+
 // Push a complete restored backup to the central server with replaceAll: true
 export async function pushFullRestoreToServer(restoredData?: Record<string, any[]>): Promise<boolean> {
   clearSyncOutbox();
@@ -1128,7 +1183,14 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
   for (const t of Object.keys(upsertsSnapshot)) snapDirtySet.add(t);
   for (const t of Object.keys(deletedSnapshot)) snapDirtySet.add(t);
 
-  const useFullExport = options?.forceFull === true || snapDirtySet.size === 0;
+  const useFullExport = options?.forceFull === true;
+  if (!useFullExport && snapDirtySet.size === 0) {
+    isPushing = false;
+    pendingPushQueued = false;
+    persistSyncOutbox();
+    return true;
+  }
+
   const targetTables: readonly string[] = useFullExport ? TABLES_TO_SYNC : Array.from(snapDirtySet);
 
   const snapTableSeq: Record<string, number> = {};
@@ -1138,7 +1200,9 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
 
   let succeeded = false;
   try {
-    const data = await exportLocalDbTablesToData(targetTables);
+    const data = useFullExport
+      ? await exportLocalDbTablesToData(targetTables)
+      : await exportDeltaTablesForPush(targetTables, upsertsSnapshot, deletedSnapshot);
 
     const res = await serverFetch('/api/db/sync', {
       method: 'POST',
@@ -1416,6 +1480,9 @@ export function attachSyncHooks() {
             obj.id = nextUniqueSyncId();
           }
           if (!isImportingServerData) {
+            if (TIMESTAMPED_SYNC_TABLES.has(tableName) && obj && !obj.updatedAt) {
+              obj.updatedAt = new Date();
+            }
             if (obj?.id !== undefined) {
               if (!unsyncedUpsertIds[tableName]) unsyncedUpsertIds[tableName] = new Set();
               unsyncedUpsertIds[tableName].add(obj.id);
@@ -1449,6 +1516,13 @@ export function attachSyncHooks() {
             pushRetryAttempt = 0;
             persistSyncOutbox();
             triggerServerDbSync(200);
+            if (TIMESTAMPED_SYNC_TABLES.has(tableName) && (!mods || !mods.updatedAt)) {
+              const now = new Date();
+              if (mods && typeof mods === 'object') {
+                mods.updatedAt = now;
+              }
+              return { updatedAt: now };
+            }
           }
         });
 
@@ -1591,6 +1665,9 @@ function setupLiveSseConnection() {
         if (payload?.type === 'DB_RESET') {
           resetDatabaseToRawCleanStateLocally().then(() => {
             if (typeof window !== 'undefined') {
+              try {
+                sessionStorage.removeItem('arka_pos_current_user_id');
+              } catch {}
               localStorage.removeItem('arka_pos_current_user_id');
               localStorage.removeItem('arka_user');
               window.dispatchEvent(new CustomEvent('arka_db_synced', { detail: { timestamp: Date.now() } }));
@@ -1618,7 +1695,7 @@ function setupLiveSseConnection() {
 
 let activeInitialSyncPromise: Promise<boolean> | null = null;
 
-// Initial sync on startup: rescues any pending durable outbox changes first, then pulls/merges central server DB
+// Initial sync on startup: pushes ONLY genuinely pending outbox mutations, then always pulls authoritative server DB
 export async function initialTwoWaySync(): Promise<boolean> {
   if (isLocalDbIndependent()) return false;
   if (activeInitialSyncPromise) return activeInitialSyncPromise;
@@ -1626,19 +1703,11 @@ export async function initialTwoWaySync(): Promise<boolean> {
   activeInitialSyncPromise = (async () => {
     try {
       hydrateOutboxFromStorage();
-      const isHostServer = getAppExecutionMode() === 'server' && !isRemoteLanClientBrowser();
       const localUsersCount = await db.users.count();
 
-      // If previous session closed before all local mutations finished syncing, push the outbox FIRST
+      // If previous session closed before genuinely modified local mutations finished syncing, push the outbox delta FIRST
       if (hasPendingSyncOutboxItems() || (pendingPushQueued && localUsersCount > 0)) {
         await pushLocalDbToServer().catch(() => false);
-      } else if (isHostServer && isTauriNative() && localUsersCount > 0) {
-        // If this machine is the Tauri Desktop Server and already has local data in IndexedDB,
-        // push/merge it to the local LAN server first so mobile clients immediately see all server data
-        const pushed = await pushLocalDbToServer({ forceFull: true });
-        if (pushed) {
-          return true;
-        }
       }
 
       const syncRes = await serverFetch('/api/db/sync', { signal: safeTimeoutSignal(12000) });
@@ -1691,18 +1760,26 @@ function flushPendingSyncOnExit() {
     pushDebounceTimer = null;
   }
 
-  // Trigger async push AND best-effort keepalive flush for small dirty tables
+  // Trigger async push AND best-effort keepalive flush for mutated delta records
   void pushLocalDbToServer();
-  const dirtyList = Array.from(dirtySyncTables);
-  if (dirtyList.length > 0) {
-    exportLocalDbTablesToData(dirtyList)
+  const dirtySet = new Set<string>(dirtySyncTables);
+  const upsertsSnapshot: Record<string, any[]> = {};
+  for (const tName of Object.keys(unsyncedUpsertIds)) {
+    if (unsyncedUpsertIds[tName]?.size > 0) {
+      upsertsSnapshot[tName] = Array.from(unsyncedUpsertIds[tName]);
+      dirtySet.add(tName);
+    }
+  }
+  const deletedSnapshot: Record<string, any[]> = {};
+  for (const key of Object.keys(pendingDeletedIds)) {
+    if (pendingDeletedIds[key]?.length > 0) {
+      deletedSnapshot[key] = [...pendingDeletedIds[key]];
+      dirtySet.add(key);
+    }
+  }
+  if (dirtySet.size > 0) {
+    exportDeltaTablesForPush(dirtySet, upsertsSnapshot, deletedSnapshot)
       .then((data) => {
-        const deletedSnapshot: Record<string, any[]> = {};
-        for (const key of Object.keys(pendingDeletedIds)) {
-          if (pendingDeletedIds[key]?.length > 0) {
-            deletedSnapshot[key] = [...pendingDeletedIds[key]];
-          }
-        }
         const body = JSON.stringify({ data, deleted: deletedSnapshot });
         if (body.length <= 60000) {
           serverFetch('/api/db/sync', {
