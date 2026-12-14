@@ -13,6 +13,8 @@ const ARRAY_PRESERVE_KEYS = new Set([
   'attachments',
   'changes',
   'allowedWarehouseIds',
+  'bankBreakdown',
+  'cashBoxBreakdown',
 ]);
 
 /**
@@ -240,6 +242,7 @@ const COMPACT_ALL_TABLES = [
   'waiterCalls',
   'activityLogs',
   'fiscalYears',
+  'dailyClosings',
 ] as const;
 
 export async function estimateLocalDbFootprint(): Promise<LocalDbFootprint> {

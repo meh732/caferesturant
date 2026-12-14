@@ -1020,6 +1020,82 @@ export interface ActivityLog {
   createdAt: Date;
 }
 
+// -------------------------------------------------------------
+// Daily Register Closings (بستن صندوق روزانه و تفکیک کارت/بانک و صندوق)
+// -------------------------------------------------------------
+export interface DailyClosingBankItem {
+  bankAccountId: number;
+  bankName: string;
+  accountNumber?: string;
+  cardNumber?: string;
+  isDefaultPos?: boolean;
+  isActive?: boolean;
+  cardSalesAmount: number;
+  cardSalesCount: number;
+  otherInflows: number;
+  outflows: number;
+  netDayChange: number;
+  endOfDayBalance: number;
+  liveBalance: number;
+}
+
+export interface DailyClosingCashBoxItem {
+  cashBoxId: number;
+  name: string;
+  cashierName?: string;
+  isDefault?: boolean;
+  isActive?: boolean;
+  cashSalesAmount: number;
+  cashSalesCount: number;
+  otherInflows: number;
+  cashExpenses: number;
+  cashSalaries: number;
+  otherOutflows: number;
+  netDayChange: number;
+  endOfDayBalance: number;
+  liveBalance: number;
+}
+
+export interface DailyClosing {
+  id?: number;
+  dateKey: string; // YYYY-MM-DD (local date key)
+  jalaliDate: string; // yyyy/MM/dd شمسی
+  date: Date;
+  fiscalYearId?: number;
+  status: 'closed' | 'reopened';
+  ordersCount: number;
+  cancelledOrdersCount: number;
+  grossSalesTotal: number;
+  totalCardSales: number;
+  totalCashSales: number;
+  totalOtherInflowsBank: number;
+  totalBankOutflows: number;
+  totalCashOtherInflows: number;
+  totalCashOutflows: number;
+  combinedCardAndCashSales: number;
+  combinedTreasuryDayNet: number;
+  totalBankEndBalances: number;
+  totalCashEndBalances: number;
+  combinedBankAndCashBalances: number;
+  walletSalesTotal: number;
+  creditSalesTotal: number;
+  chequeSalesTotal: number;
+  snappfoodSalesTotal: number;
+  openingCash: number;
+  expectedBookCash: number;
+  physicalCashCount: number;
+  cashDiscrepancy: number;
+  bankBreakdown: DailyClosingBankItem[];
+  cashBoxBreakdown: DailyClosingCashBoxItem[];
+  notes?: string;
+  closedByName: string;
+  closedByUsername: string;
+  closedAt: Date;
+  reopenedAt?: Date;
+  reopenedBy?: string;
+  updatedAt?: Date | string;
+}
+
 export class POSDatabase extends Dexie {
   categories!: Table<Category>;
   menuItems!: Table<MenuItem>;
@@ -1051,6 +1127,7 @@ export class POSDatabase extends Dexie {
   customerWalletTransactions!: Table<CustomerWalletTransaction>;
   activityLogs!: Table<ActivityLog>;
   fiscalYears!: Table<FiscalYear>;
+  dailyClosings!: Table<DailyClosing>;
 
   constructor() {
     super('RestaurantPOSDB');
@@ -1398,6 +1475,40 @@ export class POSDatabase extends Dexie {
       customerWalletTransactions: '++id, customerId, customerPhone, type, orderId, date',
       activityLogs: '++id, userId, username, action, module, entityType, entityId, createdAt',
       fiscalYears: '++id, code, status, startDate, endDate, isDefault'
+    });
+
+    this.version(17).stores({
+      categories: '++id, name',
+      menuItems: '++id, categoryId, name',
+      orders: '++id, invoiceNumber, createdAt, status, paymentMethod, bankAccountId, cashBoxId, customerPhone, customerId',
+      settings: '++id',
+      customers: '++id, phone, name, subscriptionCode, birthDate, tier',
+      users: '++id, username, role, isActive',
+      expenses: '++id, type, category, supplierOrPerson, date, paymentMethod, status, warehouseId, materialId, bankAccountId, cashBoxId',
+      employees: '++id, name, phone, roleTitle, isActive',
+      salaryPayments: '++id, employeeId, periodMonth, paymentDate, paymentMethod, bankAccountId, cashBoxId',
+      restaurantTables: '++id, number, section, status',
+      networkOrders: '++id, tempId, tableNumber, source, status, createdAt',
+      warehouses: '++id, code, name, type, isProductionDefault, isPurchaseDefault, isActive',
+      rawMaterials: '++id, code, name, category, unit, minStockAlert',
+      warehouseStocks: '++id, warehouseId, materialId, [warehouseId+materialId]',
+      warehouseTransfers: '++id, transferNumber, sourceWarehouseId, destWarehouseId, transferDate, status',
+      stockTransactions: '++id, warehouseId, materialId, type, referenceType, referenceId, date',
+      recipes: '++id, menuItemId, menuItemName, isActive',
+      chatMessages: '++id, channelId, senderName, createdAt',
+      systemNotifications: '++id, type, isRead, createdAt',
+      bankAccounts: '++id, bankName, accountNumber, cardNumber, isDefaultPos, isActive',
+      cashBoxes: '++id, name, cashierName, isDefault, isActive',
+      chequeBooks: '++id, bankAccountId, bankName, series, startSerial, endSerial, isActive',
+      cheques: '++id, type, chequeNumber, chequeBookId, bankName, dueDate, issueDate, status, orderId, expenseId, bankAccountId, fiscalYearId',
+      financialTransactions: '++id, transactionNumber, type, sourceId, targetId, orderId, expenseId, chequeId, customerId, date',
+      chartOfAccounts: '++id, code, name, level, parentCode, nature, isSystem, isActive',
+      journalEntries: '++id, entryNumber, date, status, referenceType, referenceId, fiscalYearId, entryNature, createdAt',
+      rawMaterialCategories: '++id, name, order',
+      customerWalletTransactions: '++id, customerId, customerPhone, type, orderId, date',
+      activityLogs: '++id, userId, username, action, module, entityType, entityId, createdAt',
+      fiscalYears: '++id, code, status, startDate, endDate, isDefault',
+      dailyClosings: '++id, dateKey, jalaliDate, date, fiscalYearId, status, closedAt'
     });
   }
 }

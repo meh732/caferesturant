@@ -39,7 +39,8 @@ export const ALLOWED_TABLES = new Set([
   'customerWalletTransactions',
   'waiterCalls',
   'activityLogs',
-  'fiscalYears'
+  'fiscalYears',
+  'dailyClosings'
 ]);
 
 function isValidTableName(name) {
@@ -180,7 +181,7 @@ async function ensureSchema(client) {
   `);
 }
 
-const PRESERVE_ARRAY_KEYS = new Set(['items', 'lines', 'ingredients', 'permissions', 'attachments', 'changes', 'allowedWarehouseIds']);
+const PRESERVE_ARRAY_KEYS = new Set(['items', 'lines', 'ingredients', 'permissions', 'attachments', 'changes', 'allowedWarehouseIds', 'bankBreakdown', 'cashBoxBreakdown']);
 
 export function compactRecordPayload(val) {
   if (val === null || val === undefined) return val;
@@ -966,7 +967,8 @@ function mergeFiscalYearIntoLiveData(existingData = {}, importedData = {}, fyMet
     warehouseTransfers: 'transferDate',
     customerWalletTransactions: 'date',
     activityLogs: 'createdAt',
-    networkOrders: 'createdAt'
+    networkOrders: 'createdAt',
+    dailyClosings: 'date'
   };
 
   for (const [tbl, dateField] of Object.entries(DATE_SCOPED_TABLES)) {

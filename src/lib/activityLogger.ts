@@ -1187,6 +1187,39 @@ const TABLE_AUDIT_CONFIG: Record<string, TableAuditDescriptor> = {
       };
     },
   },
+
+  dailyClosings: {
+    module: 'pos',
+    entityType: 'dailyClosing',
+    currencyType: 'accounting',
+    buildCreate: (obj) => ({
+      action: 'approve',
+      referenceNumber: obj.jalaliDate || obj.dateKey,
+      title: `بستن صندوق روزانه تاریخ ${obj.jalaliDate || obj.dateKey}`,
+      details: `فروش کارتخوان: ${fmtNum(obj.totalCardSales)} | نقدی: ${fmtNum(obj.totalCashSales)} | جمع با صندوق: ${fmtNum(obj.combinedCardAndCashSales)} | شمارش نقدی: ${fmtNum(obj.physicalCashCount)}`,
+      amount: Number(obj.combinedCardAndCashSales) || 0,
+    }),
+    buildUpdate: (oldObj, mods, changes) => {
+      const isReopen = mods?.status === 'reopened' && oldObj?.status === 'closed';
+      const isReclose = mods?.status === 'closed';
+      return {
+        action: isReopen ? 'update' : 'approve',
+        referenceNumber: oldObj?.jalaliDate || oldObj?.dateKey,
+        title: isReopen
+          ? `بازگشایی مجدد صندوق تاریخ ${oldObj?.jalaliDate || oldObj?.dateKey || ''}`
+          : isReclose
+            ? `بستن مجدد صندوق روزانه تاریخ ${oldObj?.jalaliDate || oldObj?.dateKey || ''}`
+            : `بروزرسانی بستن صندوق تاریخ ${oldObj?.jalaliDate || oldObj?.dateKey || ''}`,
+        details: summarizeChangesText(changes),
+        amount: Number(mods?.combinedCardAndCashSales ?? oldObj?.combinedCardAndCashSales) || undefined,
+      };
+    },
+    buildDelete: (oldObj) => ({
+      action: 'delete',
+      referenceNumber: oldObj?.jalaliDate || oldObj?.dateKey,
+      title: `حذف سابقه بستن صندوق ${oldObj?.jalaliDate || oldObj?.dateKey || ''}`,
+    }),
+  },
 };
 
 export function attachAuditHooks(): void {

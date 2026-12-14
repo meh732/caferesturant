@@ -919,7 +919,8 @@ app.post('/api/db/reset', async (req, res) => {
         journalEntries: [],
         customerWalletTransactions: [],
         activityLogs: [],
-        fiscalYears: []
+        fiscalYears: [],
+        dailyClosings: []
       }
     };
       await saveServerDb({ fullReplace: true, recordSnapshotType: 'post_reset' });

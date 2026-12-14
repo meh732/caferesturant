@@ -201,7 +201,29 @@ const MONEY_FIELDS_BY_TABLE: Record<string, string[]> = {
   cheques: ['amount'],
   financialTransactions: ['amount', 'balanceAfter'],
   journalEntries: ['totalDebit', 'totalCredit'],
-  fiscalYears: ['netProfitOrLoss']
+  fiscalYears: ['netProfitOrLoss'],
+  dailyClosings: [
+    'grossSalesTotal',
+    'totalCardSales',
+    'totalCashSales',
+    'totalOtherInflowsBank',
+    'totalBankOutflows',
+    'totalCashOtherInflows',
+    'totalCashOutflows',
+    'combinedCardAndCashSales',
+    'combinedTreasuryDayNet',
+    'totalBankEndBalances',
+    'totalCashEndBalances',
+    'combinedBankAndCashBalances',
+    'walletSalesTotal',
+    'creditSalesTotal',
+    'chequeSalesTotal',
+    'snappfoodSalesTotal',
+    'openingCash',
+    'expectedBookCash',
+    'physicalCashCount',
+    'cashDiscrepancy'
+  ]
 };
 
 const QTY_FIELDS_BY_TABLE: Record<string, string[]> = {
@@ -385,7 +407,8 @@ const ALL_DB_TABLES = [
   'rawMaterialCategories',
   'customerWalletTransactions',
   'activityLogs',
-  'fiscalYears'
+  'fiscalYears',
+  'dailyClosings'
 ] as const;
 
 function reviveBackupDates(obj: any): any {
@@ -586,7 +609,8 @@ const FISCAL_YEAR_DATE_TABLE_FIELDS: Record<string, string> = {
   warehouseTransfers: 'transferDate',
   customerWalletTransactions: 'date',
   activityLogs: 'createdAt',
-  networkOrders: 'createdAt'
+  networkOrders: 'createdAt',
+  dailyClosings: 'date'
 };
 
 export const exportFiscalYearPostgreSqlDump = async (fiscalYearId: number): Promise<{ sqlText: string; fiscalYear: any; recordCount: number }> => {

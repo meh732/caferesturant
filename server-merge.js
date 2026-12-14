@@ -193,6 +193,35 @@ export function mergeTableData(existingArr = [], incomingArr = [], deletedIds = 
     return capEphemeralTableRows(tableName, Array.from(byPair.values()));
   }
 
+  if (tableName === 'dailyClosings') {
+    const byDateKey = new Map();
+    const processClosings = (list, isIncoming) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (!item) continue;
+        const idStr = item.id !== undefined ? String(item.id) : (item.tempId ? String(item.tempId) : '');
+        if (idStr && deletedSet.has(idStr)) continue;
+        const naturalKey = item.dateKey ? `date:${String(item.dateKey)}` : (idStr ? `id:${idStr}` : JSON.stringify(item));
+        const prev = byDateKey.get(naturalKey);
+        if (!prev) {
+          byDateKey.set(naturalKey, compactRecordPayload(item));
+        } else {
+          const prevTime = getRecordTimestampMs(prev);
+          const nextTime = getRecordTimestampMs(item);
+          const pickIncoming =
+            nextTime > prevTime ||
+            (nextTime === prevTime && (isIncoming || (Number(item.id) || 0) >= (Number(prev.id) || 0)));
+          if (pickIncoming) {
+            byDateKey.set(naturalKey, compactRecordPayload(item));
+          }
+        }
+      }
+    };
+    processClosings(existingArr, false);
+    processClosings(incomingArr, true);
+    return capEphemeralTableRows(tableName, Array.from(byDateKey.values()));
+  }
+
   const map = new Map();
 
   if (Array.isArray(existingArr)) {

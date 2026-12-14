@@ -33,7 +33,8 @@ const TABLES_TO_SYNC = [
   'rawMaterialCategories',
   'customerWalletTransactions',
   'activityLogs',
-  'fiscalYears'
+  'fiscalYears',
+  'dailyClosings'
 ] as const;
 
 let knownServerVersion = -1;
@@ -71,6 +72,7 @@ const TIMESTAMPED_SYNC_TABLES = new Set([
   'cashBoxes',
   'chequeBooks',
   'fiscalYears',
+  'dailyClosings',
 ]);
 
 // Interactive edit protection: while modals/bulk editors are open, pause incoming background pulls

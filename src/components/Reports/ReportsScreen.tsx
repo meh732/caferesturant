@@ -231,7 +231,7 @@ export default function ReportsScreen() {
               <option value="sales">گزارش جامع فروش ({filteredOrders.length})</option>
               <option value="profit">سود و زیان (P&L)</option>
               <option value="cogs">قیمت تمام شده غذا و کالا</option>
-              <option value="cashier">تحویل صندوق و نوبت کاری</option>
+              <option value="cashier">بستن صندوق روزانه و مانده کارت‌ها</option>
               <option value="inventory">موجودی انبارها و کسری/اضافی</option>
               <option value="executive">داشبورد خلاصه مدیریتی</option>
               <option value="personnel">کارکرد پرسنل و حقوق</option>
@@ -292,7 +292,7 @@ export default function ReportsScreen() {
                   }`}
                 >
                   <Wallet size={16} />
-                  <span>تحویل صندوق و نوبت کاری</span>
+                  <span>بستن صندوق روزانه و مانده کارت‌ها</span>
                 </button>
 
               </div>
@@ -369,6 +369,7 @@ export default function ReportsScreen() {
               filteredExpenses={filteredExpenses}
               filteredSalaries={filteredSalaries}
               dateRangeText={dateRangeText}
+              initialDate={preset === 'yesterday' ? startDate : preset === 'today' ? new Date() : undefined}
             />
           </ReportErrorBoundary>
         )}

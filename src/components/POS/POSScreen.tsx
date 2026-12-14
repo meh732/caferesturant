@@ -22,7 +22,7 @@ import {
 import { useReactToPrint } from 'react-to-print';
 import { ReceiptPrintBundle, ReceiptPrintMode } from './Receipt';
 import POSPaymentModal, { POSPaymentData } from './POSPaymentModal';
-import POSDailySalesDrawer from './POSDailySalesDrawer';
+import POSDailySalesDrawer, { POSDailyDrawerTab } from './POSDailySalesDrawer';
 import EditOrderModal from './EditOrderModal';
 import { processOrderPayment } from '../../lib/accountingServices';
 import { recordSaleJournalEntry } from '../../lib/accountingJournalService';
@@ -199,6 +199,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
 
   // Daily Sales Drawer & Edit Order Modal State
   const [isDailySalesOpen, setIsDailySalesOpen] = useState(false);
+  const [dailySalesInitialTab, setDailySalesInitialTab] = useState<POSDailyDrawerTab>('orders');
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [showAllPosCategories, setShowAllPosCategories] = useState(false);
 
@@ -1128,6 +1129,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
       if (e.key === 'F4') {
         e.preventDefault();
         setShowKeyboardHelp(false);
+        setDailySalesInitialTab('orders');
         setIsDailySalesOpen(prev => !prev);
         return;
       }
@@ -1298,7 +1300,10 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
 
           <button
             type="button"
-            onClick={() => setIsDailySalesOpen(true)}
+            onClick={() => {
+              setDailySalesInitialTab('orders');
+              setIsDailySalesOpen(true);
+            }}
             className="shrink-0 flex items-center gap-2 px-3 py-1.5 min-h-[36px] rounded-xl bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800 border border-emerald-200/80 transition-all cursor-pointer active:scale-[0.98]"
             title="مشاهده لیست دونه به دونه فروش‌های امروز و چاپ مجدد فیش (F4)"
           >
@@ -1311,6 +1316,21 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
               {formatPosCurrency(todaySummary.total)}
             </span>
           </button>
+
+          {(can('pos_checkout') || can('pos_view_daily_sales')) && (
+            <button
+              type="button"
+              onClick={() => {
+                setDailySalesInitialTab('closing');
+                setIsDailySalesOpen(true);
+              }}
+              className="shrink-0 flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white border border-neutral-800 transition-all cursor-pointer active:scale-[0.98]"
+              title="بستن صندوق روزانه و مشاهده مانده هر کارت / بانک و جمع با صندوق"
+            >
+              <Lock size={14} className="text-[#34C759] shrink-0" />
+              <span className="text-xs font-bold whitespace-nowrap">بستن صندوق</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -2522,12 +2542,14 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
         onConfirm={handleConfirmPayment}
       />
 
-      {/* Today's Sales List Drawer (Direct inside POS) */}
+      {/* Today's Sales List & Daily Register Closing Drawer (Direct inside POS) */}
       <POSDailySalesDrawer
         isOpen={isDailySalesOpen}
         onClose={() => setIsDailySalesOpen(false)}
         todayOrders={todayOrders}
         canEdit={can('pos_checkout')}
+        canCloseRegister={can('pos_checkout') || can('pos_view_daily_sales')}
+        initialTab={dailySalesInitialTab}
         onPrintOrder={(order, mode) => handleTriggerPrint(order, mode)}
         onEditOrder={(order) => setEditingOrder(order)}
       />
