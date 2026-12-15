@@ -1,7 +1,8 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { db, StockTransaction, Warehouse, RawMaterial, StockTransactionType, applyDeltaToWarehouseStock } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel, toSafeQty } from '../../lib/utils';
+import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 import { format } from 'date-fns-jalali';
 import { 
   FileSpreadsheet, Search, Filter, ArrowDownRight, ArrowUpRight, 
@@ -30,6 +31,9 @@ export default function StockKardexTab({
   const [selectedType, setSelectedType] = useState<StockTransactionType | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [kardexNotice, setKardexNotice] = useState<string | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const tableCardRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (initialMaterialId) {
@@ -104,6 +108,15 @@ export default function StockKardexTab({
       })
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   }, [transactions, selectedWarehouseId, selectedMaterialId, selectedType, searchQuery]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [selectedWarehouseId, selectedMaterialId, selectedType, searchQuery]);
+
+  const { paginated: paginatedTransactions, safePage } = useMemo(
+    () => paginateItems(filteredTransactions, currentPage, pageSize),
+    [filteredTransactions, currentPage, pageSize]
+  );
 
   // Aggregate stats
   const totalInboundQty = useMemo(() => {
@@ -302,80 +315,81 @@ export default function StockKardexTab({
       </div>
 
       {/* Kardex Ledger Table */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="overflow-x-auto">
+      <div ref={tableCardRef} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-right text-xs">
             <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
               <tr>
-                <th className="py-3.5 px-4">تاریخ و ساعت</th>
-                <th className="py-3.5 px-4">نوع عملیات</th>
-                <th className="py-3.5 px-4">انبار</th>
-                <th className="py-3.5 px-4">شرح کالا / ماده اولیه</th>
-                <th className="py-3.5 px-4 text-center">شماره سند / پیگیری</th>
-                <th className="py-3.5 px-4 text-center font-bold text-emerald-800">وارده (+)</th>
-                <th className="py-3.5 px-4 text-center font-bold text-amber-800">صادره (-)</th>
-                <th className="py-3.5 px-4 text-center font-black text-slate-900">مانده بعد از سند</th>
-                <th className="py-3.5 px-4 text-left">نرخ واحد ({getCurrencyLabel()})</th>
-                <th className="py-3.5 px-4 text-left">ارزش کل ({getCurrencyLabel()})</th>
-                <th className="py-3.5 px-4">شرح و توضیحات سند</th>
-                <th className="py-3.5 px-4 text-center w-24">عملیات</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">تاریخ و ساعت</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">نوع عملیات</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">انبار</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">شرح کالا / ماده اولیه</th>
+                <th className="py-3.5 px-3 text-center whitespace-nowrap">شماره سند</th>
+                <th className="py-3.5 px-3 text-center font-bold text-emerald-800 whitespace-nowrap">وارده (+)</th>
+                <th className="py-3.5 px-3 text-center font-bold text-amber-800 whitespace-nowrap">صادره (-)</th>
+                <th className="py-3.5 px-3 text-center font-black text-slate-900 whitespace-nowrap">مانده بعد از سند</th>
+                <th className="py-3.5 px-3 text-left whitespace-nowrap">نرخ واحد ({getCurrencyLabel()})</th>
+                <th className="py-3.5 px-3 text-left whitespace-nowrap">ارزش کل ({getCurrencyLabel()})</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">شرح و توضیحات سند</th>
+                <th className="py-3.5 px-3 text-center w-24 whitespace-nowrap">عملیات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredTransactions.length === 0 ? (
+              {paginatedTransactions.length === 0 ? (
                 <tr>
                   <td colSpan={12} className="py-12 text-center text-slate-400">
                     هیچ تراکنش انباری با فیلترهای انتخابی یافت نشد.
                   </td>
                 </tr>
               ) : (
-                filteredTransactions.map(tx => {
+                paginatedTransactions.map(tx => {
                   const isInbound = tx.quantityChange > 0;
                   const isOutbound = tx.quantityChange < 0;
 
                   return (
                     <tr key={tx.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3 px-4 text-slate-600 font-medium whitespace-nowrap">
+                      <td className="py-3 px-3 text-slate-600 font-medium whitespace-nowrap tabular-nums">
                         {format(new Date(tx.date), 'yyyy/MM/dd HH:mm')}
                       </td>
-                      <td className="py-3 px-4">
+                      <td className="py-3 px-3 whitespace-nowrap">
                         {getTransactionBadge(tx.type)}
                       </td>
-                      <td className="py-3 px-4 font-bold text-slate-800">
+                      <td className="py-3 px-3 font-bold text-slate-800 whitespace-nowrap">
                         {tx.warehouseName}
                       </td>
-                      <td className="py-3 px-4 font-bold text-slate-900">
+                      <td className="py-3 px-3 font-bold text-slate-900 min-w-[140px]">
                         {tx.materialName}
                       </td>
-                      <td className="py-3 px-4 text-center font-mono font-bold text-slate-700">
+                      <td className="py-3 px-3 text-center font-mono font-bold text-slate-700 whitespace-nowrap tabular-nums">
                         {tx.referenceId ? `#${tx.referenceId}` : '-'}
                       </td>
 
-                      <td className="py-3 px-4 text-center font-mono font-bold text-emerald-700">
+                      <td className="py-3 px-3 text-center font-mono font-bold text-emerald-700 whitespace-nowrap tabular-nums">
                         {isInbound ? `+${formatQuantityWithSubUnit(tx.quantityChange, tx.unit)}` : '-'}
                       </td>
 
-                      <td className="py-3 px-4 text-center font-mono font-bold text-amber-700">
+                      <td className="py-3 px-3 text-center font-mono font-bold text-amber-700 whitespace-nowrap tabular-nums">
                         {isOutbound ? formatQuantityWithSubUnit(Math.abs(tx.quantityChange), tx.unit) : '-'}
                       </td>
 
-                      <td className="py-3 px-4 text-center font-mono font-black text-slate-900">
+                      <td className="py-3 px-3 text-center font-mono font-black text-slate-900 whitespace-nowrap tabular-nums">
                         {formatQuantityWithSubUnit(tx.quantityAfter, tx.unit)}
                       </td>
 
-                      <td className="py-3 px-4 text-left font-mono text-slate-700">
+                      <td className="py-3 px-3 text-left font-mono text-slate-700 whitespace-nowrap tabular-nums">
                         {formatCurrency(tx.unitCost)}
                       </td>
 
-                      <td className="py-3 px-4 text-left font-mono font-bold text-slate-900">
+                      <td className="py-3 px-3 text-left font-mono font-bold text-slate-900 whitespace-nowrap tabular-nums">
                         {formatCurrency(tx.totalCost)}
                       </td>
 
-                      <td className="py-3 px-4 text-slate-600 max-w-xs truncate" title={tx.description}>
+                      <td className="py-3 px-3 text-slate-600 max-w-xs truncate" title={tx.description}>
                         {tx.description}
                       </td>
 
-                      <td className="py-3 px-4 text-center">
+                      <td className="py-3 px-3 text-center">
                         <div className="flex items-center justify-center gap-1">
                           {canEdit && (
                             <button
@@ -404,6 +418,94 @@ export default function StockKardexTab({
             </tbody>
           </table>
         </div>
+
+        {/* Mobile Web & Android Card List */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {paginatedTransactions.length === 0 ? (
+            <div className="py-12 text-center text-slate-400 text-xs">
+              هیچ تراکنش انباری با فیلترهای انتخابی یافت نشد.
+            </div>
+          ) : (
+            paginatedTransactions.map(tx => {
+              const isInbound = tx.quantityChange > 0;
+              const isOutbound = tx.quantityChange < 0;
+              return (
+                <div key={`mobile-kardex-${tx.id}`} className="p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="font-bold text-sm text-slate-900">{tx.materialName}</h4>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                        <span>{tx.warehouseName}</span>
+                        <span>•</span>
+                        <span className="font-mono tabular-nums">{format(new Date(tx.date), 'yyyy/MM/dd HH:mm')}</span>
+                        {tx.referenceId && <span className="font-mono font-bold text-slate-700">#{tx.referenceId}</span>}
+                      </div>
+                    </div>
+                    <div className="shrink-0">{getTransactionBadge(tx.type)}</div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">تغییر موجودی</span>
+                      <span className={`font-mono font-bold tabular-nums ${isInbound ? 'text-emerald-700' : isOutbound ? 'text-amber-700' : 'text-slate-600'}`}>
+                        {isInbound ? `+${formatQuantityWithSubUnit(tx.quantityChange, tx.unit)}` : isOutbound ? `-${formatQuantityWithSubUnit(Math.abs(tx.quantityChange), tx.unit)}` : '۰'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">مانده جدید</span>
+                      <span className="font-mono font-bold text-slate-900 tabular-nums">
+                        {formatQuantityWithSubUnit(tx.quantityAfter, tx.unit)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">ارزش سند</span>
+                      <span className="font-mono font-bold text-slate-900 tabular-nums">
+                        {formatCurrency(tx.totalCost)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {tx.description && (
+                    <p className="text-[11px] text-slate-500 leading-relaxed">{tx.description}</p>
+                  )}
+
+                  {(canEdit || canDelete) && (
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      {canEdit && (
+                        <button
+                          onClick={() => handleEditStockTx(tx)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-50 text-amber-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit2 size={13} />
+                          <span>ویرایش</span>
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          onClick={() => handleDeleteStockTx(tx)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 size={13} />
+                          <span>حذف</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <PaginationBar
+          currentPage={safePage}
+          totalItems={filteredTransactions.length}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={setPageSize}
+          itemLabel="تراکنش"
+          scrollTargetRef={tableCardRef}
+        />
       </div>
     </div>
   );

@@ -151,8 +151,8 @@ export default function ReportsScreen() {
   }, [salaryPayments, startDate, endDate, activeFiscalYear, fiscalYears]);
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-8 bg-[#F5F5F7] font-sans" dir="rtl">
-      <div className="max-w-7xl mx-auto space-y-6">
+    <div className="flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6 bg-[#F5F5F7] font-sans" dir="rtl">
+      <div className="w-full max-w-[1720px] mx-auto space-y-5">
         
         {/* Header & Date Preset Filters Card */}
         <div className="bg-white/85 backdrop-blur-xl p-5 sm:p-6 rounded-3xl border border-black/[0.06] shadow-[0_4px_24px_rgba(0,0,0,0.02)] flex flex-col md:flex-row justify-between items-start md:items-center gap-4">

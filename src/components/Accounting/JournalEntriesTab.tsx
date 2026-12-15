@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, JournalEntry, JournalEntryLine, ChartOfAccount } from '../../lib/db';
 import { 
@@ -7,6 +7,7 @@ import {
 } from '../../lib/accountingJournalService';
 import { formatCurrency, getCurrencyLabel } from '../../lib/utils';
 import { format } from 'date-fns';
+import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 import { 
   BookOpen, Plus, Search, Trash2, Edit2, Printer, FileSpreadsheet, 
   CheckCircle, AlertTriangle, X, RefreshCw, Eye, ShieldCheck, 
@@ -31,6 +32,9 @@ export default function JournalEntriesTab({
   const { fiscalYears, activeFiscalYear, isClosedYear } = useFiscalYear();
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const tableCardRef = useRef<HTMLDivElement | null>(null);
   const [selectedEntryForView, setSelectedEntryForView] = useState<JournalEntry | null>(null);
   const [editingEntry, setEditingEntry] = useState<JournalEntry | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -292,6 +296,15 @@ export default function JournalEntriesTab({
     });
   }, [fyEntries, searchQuery]);
 
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, activeFiscalYear?.id]);
+
+  const { paginated: paginatedEntries, safePage } = useMemo(
+    () => paginateItems(filteredEntries, currentPage, pageSize),
+    [filteredEntries, currentPage, pageSize]
+  );
+
   return (
     <div className="space-y-6" dir="rtl">
       {/* Top Header Card */}
@@ -388,30 +401,31 @@ export default function JournalEntriesTab({
       </div>
 
       {/* Journal Entries Table */}
-      <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="overflow-x-auto">
+      <div ref={tableCardRef} className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-right text-xs">
             <thead className="bg-slate-50/80 text-slate-700 font-bold border-b border-slate-200">
               <tr>
-                <th className="py-3.5 px-4 w-24 text-center font-mono">شماره سند</th>
-                <th className="py-3.5 px-4 w-28 whitespace-nowrap">تاریخ سند</th>
-                <th className="py-3.5 px-4 min-w-[260px]">شرح کلی سند حسابداری</th>
-                <th className="py-3.5 px-4 w-28 text-center">نوع منبع</th>
-                <th className="py-3.5 px-4 w-36 text-left font-mono">مبلغ بدهکار ({getCurrencyLabel()})</th>
-                <th className="py-3.5 px-4 w-36 text-left font-mono">مبلغ بستانکار ({getCurrencyLabel()})</th>
-                <th className="py-3.5 px-4 w-24 text-center">تراز</th>
-                <th className="py-3.5 px-4 w-28 text-center">عملیات</th>
+                <th className="py-3.5 px-3 w-24 text-center font-mono whitespace-nowrap">شماره سند</th>
+                <th className="py-3.5 px-3 w-28 whitespace-nowrap">تاریخ سند</th>
+                <th className="py-3.5 px-3 min-w-[260px] whitespace-nowrap">شرح کلی سند حسابداری</th>
+                <th className="py-3.5 px-3 w-28 text-center whitespace-nowrap">نوع منبع</th>
+                <th className="py-3.5 px-3 w-36 text-left font-mono whitespace-nowrap">مبلغ بدهکار ({getCurrencyLabel()})</th>
+                <th className="py-3.5 px-3 w-36 text-left font-mono whitespace-nowrap">مبلغ بستانکار ({getCurrencyLabel()})</th>
+                <th className="py-3.5 px-3 w-24 text-center whitespace-nowrap">تراز</th>
+                <th className="py-3.5 px-3 w-28 text-center whitespace-nowrap">عملیات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-              {filteredEntries.length === 0 ? (
+              {paginatedEntries.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-12 text-center text-slate-400">
                     هیچ سند حسابداری در این بخش ثبت نشده است.
                   </td>
                 </tr>
               ) : (
-                filteredEntries.map(entry => {
+                paginatedEntries.map(entry => {
                   const isBalanced = Math.abs(entry.totalDebit - entry.totalCredit) < 1;
                   const isSys = isSystemYearEntry(entry);
 
@@ -432,50 +446,50 @@ export default function JournalEntriesTab({
 
                   return (
                     <tr key={entry.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3 px-4 text-center font-mono font-bold text-slate-800">
+                      <td className="py-3 px-3 text-center font-mono font-bold text-slate-800 whitespace-nowrap tabular-nums">
                         #{entry.entryNumber}
                       </td>
 
-                      <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap" dir="ltr">
+                      <td className="py-3 px-3 font-mono text-slate-600 whitespace-nowrap tabular-nums" dir="ltr">
                         {format(new Date(entry.date), 'yyyy/MM/dd')}
                       </td>
 
-                      <td className="py-3 px-4 font-semibold text-slate-800 leading-relaxed">
+                      <td className="py-3 px-3 font-semibold text-slate-800 leading-relaxed">
                         <div>{entry.description}</div>
                         <div className="text-[10px] text-slate-400 font-normal mt-0.5">
                           {entry.lines.length} آرتیکل دوبل • ثبت‌شده توسط: {entry.createdBy || 'سیستم'}
                         </div>
                       </td>
 
-                      <td className="py-3 px-4 text-center">
+                      <td className="py-3 px-3 text-center whitespace-nowrap">
                         <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold whitespace-nowrap ${badgeCls}`}>
                           {refBadge}
                         </span>
                       </td>
 
-                      <td className="py-3 px-4 text-left font-mono font-bold text-rose-700">
+                      <td className="py-3 px-3 text-left font-mono font-bold text-rose-700 whitespace-nowrap tabular-nums">
                         {formatCurrency(entry.totalDebit)}
                       </td>
 
-                      <td className="py-3 px-4 text-left font-mono font-bold text-emerald-700">
+                      <td className="py-3 px-3 text-left font-mono font-bold text-emerald-700 whitespace-nowrap tabular-nums">
                         {formatCurrency(entry.totalCredit)}
                       </td>
 
-                      <td className="py-3 px-4 text-center">
+                      <td className="py-3 px-3 text-center whitespace-nowrap">
                         {isBalanced ? (
-                          <span className="text-[10px] bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-md font-bold flex items-center justify-center gap-1">
+                          <span className="text-[10px] bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-md font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap">
                             <CheckCircle size={11} />
                             <span>تراز</span>
                           </span>
                         ) : (
-                          <span className="text-[10px] bg-rose-50 text-rose-700 px-2 py-0.5 rounded-md font-bold flex items-center justify-center gap-1">
+                          <span className="text-[10px] bg-rose-50 text-rose-700 px-2 py-0.5 rounded-md font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap">
                             <AlertTriangle size={11} />
                             <span>نامتوازن</span>
                           </span>
                         )}
                       </td>
 
-                      <td className="py-3 px-4 text-center">
+                      <td className="py-3 px-3 text-center">
                         <div className="flex items-center justify-center gap-1.5">
                           <button
                             onClick={() => setSelectedEntryForView(entry)}
@@ -513,6 +527,116 @@ export default function JournalEntriesTab({
             </tbody>
           </table>
         </div>
+
+        {/* Mobile Web & Android Card List */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {paginatedEntries.length === 0 ? (
+            <div className="py-12 text-center text-slate-400 text-xs">
+              هیچ سند حسابداری در این بخش ثبت نشده است.
+            </div>
+          ) : (
+            paginatedEntries.map(entry => {
+              const isBalanced = Math.abs(entry.totalDebit - entry.totalCredit) < 1;
+              const isSys = isSystemYearEntry(entry);
+              const refBadge =
+                entry.entryNature === 'opening' ? 'سند افتتاحیه' :
+                entry.entryNature === 'closing' ? 'سند اختتامیه' :
+                entry.entryNature === 'profit_closing' ? 'بستن سود و زیان' :
+                entry.referenceType === 'pos' ? 'فروش صندوق' :
+                entry.referenceType === 'expense' ? 'هزینه و خرید' :
+                entry.referenceType === 'cheque' ? 'گردش چک' :
+                entry.referenceType === 'payroll' ? 'حقوق و دستمزد' : 'سند دستی';
+
+              return (
+                <div key={`mobile-journal-${entry.id}`} className="p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-mono font-bold text-slate-900 tabular-nums">#{entry.entryNumber}</span>
+                        <span className="text-slate-400">•</span>
+                        <span className="font-mono text-slate-500 tabular-nums" dir="ltr">
+                          {format(new Date(entry.date), 'yyyy/MM/dd')}
+                        </span>
+                      </div>
+                      <p className="font-semibold text-xs text-slate-800 mt-1 leading-relaxed">{entry.description}</p>
+                      <span className="text-[10px] text-slate-400 block mt-0.5">
+                        {entry.lines.length} آرتیکل دوبل • {entry.createdBy || 'سیستم'}
+                      </span>
+                    </div>
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold whitespace-nowrap bg-slate-100 text-slate-700 shrink-0">
+                      {refBadge}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">جمع بدهکار</span>
+                      <span className="font-mono font-bold text-rose-700 tabular-nums">
+                        {formatCurrency(entry.totalDebit)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">جمع بستانکار</span>
+                      <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                        {formatCurrency(entry.totalCredit)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    {isBalanced ? (
+                      <span className="text-[10px] bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-md font-bold inline-flex items-center gap-1">
+                        <CheckCircle size={12} />
+                        <span>سند تراز است</span>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] bg-rose-50 text-rose-700 px-2.5 py-1 rounded-md font-bold inline-flex items-center gap-1">
+                        <AlertTriangle size={12} />
+                        <span>نامتوازن</span>
+                      </span>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => setSelectedEntryForView(entry)}
+                        className="min-h-[38px] px-3 py-1.5 bg-blue-50 text-blue-700 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <Eye size={14} />
+                        <span>مشاهده</span>
+                      </button>
+                      {canEdit && !isClosedYear && !isSys && (
+                        <button
+                          onClick={() => handleOpenEditEntryModal(entry)}
+                          className="min-h-[38px] px-2.5 py-1.5 bg-amber-50 text-amber-700 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit2 size={14} />
+                        </button>
+                      )}
+                      {canDelete && !isClosedYear && !isSys && (
+                        <button
+                          onClick={() => handleDeleteEntry(entry)}
+                          className="min-h-[38px] px-2.5 py-1.5 bg-rose-50 text-rose-700 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <PaginationBar
+          currentPage={safePage}
+          totalItems={filteredEntries.length}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={setPageSize}
+          itemLabel="سند"
+          scrollTargetRef={tableCardRef}
+        />
       </div>
 
       {/* ===================== VIEW & PRINT VOUCHER MODAL ===================== */}

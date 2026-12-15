@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   db,
   MenuItem,
@@ -14,6 +14,7 @@ import { formatCurrency, formatQuantityWithSubUnit, posToAccountingAmount } from
 import { isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { useAuth } from '../../context/AuthContext';
 import { triggerServerDbSync } from '../../lib/serverSync';
+import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 import { 
   Utensils, Plus, Edit2, Trash2, Search, CheckCircle2, AlertCircle, 
   TrendingUp, DollarSign, Percent, ChevronDown, ChevronUp, Layers, Sparkles, Store, X, Save, Link2
@@ -36,6 +37,9 @@ export default function ProductionRecipesTab({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'has_recipe' | 'direct_sale' | 'no_recipe'>('all');
   const [expandedItemId, setExpandedItemId] = useState<number | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const tableCardRef = useRef<HTMLDivElement | null>(null);
 
   // Quick Direct Warehouse Link Modal state
   const [directLinkItem, setDirectLinkItem] = useState<MenuItem | null>(null);
@@ -183,6 +187,15 @@ export default function ProductionRecipesTab({
       return true;
     });
   }, [itemsAnalysis, filterStatus, searchQuery, categoriesMap]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [filterStatus, searchQuery]);
+
+  const { paginated: paginatedAnalysis, safePage } = useMemo(
+    () => paginateItems(filteredAnalysis, currentPage, pageSize),
+    [filteredAnalysis, currentPage, pageSize]
+  );
 
   // Overall Stats
   const itemsWithRecipeCount = itemsAnalysis.filter(i => i.hasRecipe).length;
@@ -390,30 +403,31 @@ export default function ProductionRecipesTab({
       </div>
 
       {/* Table Container */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="overflow-x-auto">
+      <div ref={tableCardRef} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-right text-xs">
             <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
               <tr>
-                <th className="py-3.5 px-4">غذا / نوشیدنی منو</th>
-                <th className="py-3.5 px-4">دسته‌بندی منو</th>
-                <th className="py-3.5 px-4 text-left">قیمت فروش منو</th>
-                <th className="py-3.5 px-4 text-center">وضعیت فرمول ساخت</th>
-                <th className="py-3.5 px-4 text-left">بهای تمام‌شده واقعی (COGS)</th>
-                <th className="py-3.5 px-4 text-left">سود ناخالص هر پرس</th>
-                <th className="py-3.5 px-4 text-center">حاشیه سود</th>
-                <th className="py-3.5 px-4 text-center w-28">عملیات فرمول</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">غذا / نوشیدنی منو</th>
+                <th className="py-3.5 px-3 whitespace-nowrap">دسته‌بندی منو</th>
+                <th className="py-3.5 px-3 text-left whitespace-nowrap">قیمت فروش منو</th>
+                <th className="py-3.5 px-3 text-center whitespace-nowrap">وضعیت فرمول ساخت</th>
+                <th className="py-3.5 px-3 text-left whitespace-nowrap">بهای تمام‌شده (COGS)</th>
+                <th className="py-3.5 px-3 text-left whitespace-nowrap">سود ناخالص هر پرس</th>
+                <th className="py-3.5 px-3 text-center whitespace-nowrap">حاشیه سود</th>
+                <th className="py-3.5 px-3 text-center w-28 whitespace-nowrap">عملیات فرمول</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredAnalysis.length === 0 ? (
+              {paginatedAnalysis.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-12 text-center text-slate-400">
                     هیچ غذایی با شرایط انتخابی یافت نشد.
                   </td>
                 </tr>
               ) : (
-                filteredAnalysis.map(data => {
+                paginatedAnalysis.map(data => {
                   const {
                     item,
                     recipe,
@@ -433,11 +447,11 @@ export default function ProductionRecipesTab({
                   return (
                     <React.Fragment key={item.id}>
                       <tr className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-3 px-4 font-bold text-slate-800 flex items-center gap-3">
+                        <td className="py-3 px-3 font-bold text-slate-800 flex items-center gap-3">
                           {item.image ? (
-                            <img src={item.image} alt={item.name} className="w-10 h-10 rounded-xl object-cover" />
+                            <img src={item.image} alt={item.name} className="w-10 h-10 rounded-xl object-cover shrink-0" />
                           ) : (
-                            <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400">
+                            <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400 shrink-0">
                               <Utensils size={18} />
                             </div>
                           )}
@@ -460,7 +474,7 @@ export default function ProductionRecipesTab({
                           </div>
                         </td>
 
-                        <td className="py-3 px-4 text-slate-600 font-medium">
+                        <td className="py-3 px-3 text-slate-600 font-medium whitespace-nowrap">
                           {categoriesMap.get(item.categoryId) ? (
                             categoriesMap.get(item.categoryId)
                           ) : (
@@ -481,18 +495,18 @@ export default function ProductionRecipesTab({
                           )}
                         </td>
 
-                        <td className="py-3 px-4 text-left font-mono font-bold text-slate-900">
+                        <td className="py-3 px-3 text-left font-mono font-bold text-slate-900 whitespace-nowrap tabular-nums">
                           {formatCurrency(posToAccountingAmount(item.price))}
                         </td>
 
-                        <td className="py-3 px-4 text-center">
+                        <td className="py-3 px-3 text-center whitespace-nowrap">
                           {hasRecipe ? (
-                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 inline-flex items-center justify-center gap-1 w-max mx-auto">
+                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 inline-flex items-center justify-center gap-1 w-max mx-auto whitespace-nowrap">
                               <CheckCircle2 size={13} />
                               <span>دارای فرمول تولید</span>
                             </span>
                           ) : isDirectSale ? (
-                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-800 border border-teal-200 inline-flex items-center justify-center gap-1 w-max mx-auto">
+                            <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-800 border border-teal-200 inline-flex items-center justify-center gap-1 w-max mx-auto whitespace-nowrap">
                               <Store size={13} />
                               <span>خرید و فروش مستقیم (بدون نیاز به فرمول)</span>
                             </span>
@@ -501,7 +515,7 @@ export default function ProductionRecipesTab({
                               <button
                                 type="button"
                                 onClick={() => onOpenRecipeModal(null, item.id)}
-                                className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors inline-flex items-center justify-center gap-1 cursor-pointer"
+                                className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition-colors inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
                               >
                                 <Plus size={12} />
                                 <span>تعریف فرمول ساخت</span>
@@ -510,7 +524,7 @@ export default function ProductionRecipesTab({
                                 <button
                                   type="button"
                                   onClick={() => openDirectLinkDialog(data)}
-                                  className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-800 border border-teal-200 hover:bg-teal-100 transition-colors inline-flex items-center justify-center gap-1 cursor-pointer"
+                                  className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-teal-50 text-teal-800 border border-teal-200 hover:bg-teal-100 transition-colors inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
                                 >
                                   <Link2 size={12} />
                                   <span>اتصال فروش مستقیم انبار</span>
@@ -520,7 +534,7 @@ export default function ProductionRecipesTab({
                           )}
                         </td>
 
-                        <td className="py-3 px-4 text-left font-mono font-bold">
+                        <td className="py-3 px-3 text-left font-mono font-bold whitespace-nowrap tabular-nums">
                           {hasCostConfigured ? (
                             <span className="text-amber-900">{formatCurrency(cogs)}</span>
                           ) : (
@@ -528,7 +542,7 @@ export default function ProductionRecipesTab({
                           )}
                         </td>
 
-                        <td className="py-3 px-4 text-left font-mono font-bold">
+                        <td className="py-3 px-3 text-left font-mono font-bold whitespace-nowrap tabular-nums">
                           {hasCostConfigured ? (
                             <span className="text-emerald-900">{formatCurrency(profit)}</span>
                           ) : (
@@ -536,7 +550,7 @@ export default function ProductionRecipesTab({
                           )}
                         </td>
 
-                        <td className="py-3 px-4 text-center">
+                        <td className="py-3 px-3 text-center whitespace-nowrap tabular-nums">
                           {hasCostConfigured ? (
                             <span className={`px-2 py-0.5 rounded-md font-mono font-black text-xs ${
                               margin >= 45 ? 'bg-emerald-100 text-emerald-800' :
@@ -550,7 +564,7 @@ export default function ProductionRecipesTab({
                           )}
                         </td>
 
-                        <td className="py-3 px-4 text-center">
+                        <td className="py-3 px-3 text-center">
                           <div className="flex items-center justify-center gap-1">
                             {can('recipe_manage') ? (
                               <>
@@ -623,6 +637,169 @@ export default function ProductionRecipesTab({
             </tbody>
           </table>
         </div>
+
+        {/* Mobile Web & Android Card List */}
+        <div className="md:hidden divide-y divide-slate-100">
+          {paginatedAnalysis.length === 0 ? (
+            <div className="py-12 text-center text-slate-400 text-xs">
+              هیچ غذایی با شرایط انتخابی یافت نشد.
+            </div>
+          ) : (
+            paginatedAnalysis.map(data => {
+              const {
+                item,
+                recipe,
+                hasRecipe,
+                isDirectSale,
+                hasCostConfigured,
+                directMaterial,
+                directSaleQty,
+                directSaleUnit,
+                cogs,
+                profit,
+                margin,
+                breakdown,
+              } = data;
+              const isExpanded = expandedItemId === item.id;
+              return (
+                <div key={`mobile-recipe-${item.id}`} className="p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {item.image ? (
+                        <img src={item.image} alt={item.name} className="w-10 h-10 rounded-xl object-cover shrink-0" />
+                      ) : (
+                        <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center text-slate-400 shrink-0">
+                          <Utensils size={18} />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <h4 className="font-bold text-sm text-slate-900 truncate">{item.name}</h4>
+                        <span className="text-[11px] text-slate-500 block">
+                          {categoriesMap.get(item.categoryId) || 'بدون دسته‌بندی'}
+                        </span>
+                        {isDirectSale && directMaterial && (
+                          <span className="text-[10px] text-teal-700 font-bold block mt-0.5">
+                            کسر مستقیم {formatQuantityWithSubUnit(directSaleQty, directSaleUnit)} از «{directMaterial.name}»
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {hasRecipe ? (
+                      <span className="px-2 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap shrink-0">
+                        دارای فرمول
+                      </span>
+                    ) : isDirectSale ? (
+                      <span className="px-2 py-1 rounded-full text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200 whitespace-nowrap shrink-0">
+                        فروش مستقیم
+                      </span>
+                    ) : (
+                      <span className="px-2 py-1 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap shrink-0">
+                        بدون فرمول
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">قیمت فروش</span>
+                      <span className="font-mono font-bold text-slate-900 tabular-nums">
+                        {formatCurrency(posToAccountingAmount(item.price))}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">بهای تمام‌شده</span>
+                      <span className="font-mono font-bold text-amber-900 tabular-nums">
+                        {hasCostConfigured ? formatCurrency(cogs) : '-'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-400 block">سود / حاشیه</span>
+                      <span className="font-mono font-bold text-emerald-800 tabular-nums">
+                        {hasCostConfigured ? `${formatCurrency(profit)} (${margin}٪)` : '-'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {isExpanded && hasRecipe && (
+                    <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+                      <div className="flex justify-between items-center text-[11px] font-bold text-slate-700">
+                        <span>مواد مصرفی:</span>
+                        <span>سربار: {formatCurrency(data.overhead)}</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {breakdown.map((ing, bIdx) => (
+                          <div key={bIdx} className="flex justify-between items-center text-xs bg-white p-2 rounded-lg border border-slate-100">
+                            <span>
+                              <strong className="text-slate-800">{ing.materialName}</strong>{' '}
+                              <span className="text-slate-500 text-[11px]">({formatQuantityWithSubUnit(ing.quantity, ing.unit)})</span>
+                            </span>
+                            <span className="font-mono font-bold text-slate-900 tabular-nums">{formatCurrency(ing.total)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    {hasRecipe ? (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedItemId(isExpanded ? null : item.id!)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-blue-50 text-blue-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>{isExpanded ? 'بستن اقلام' : `مواد (${recipe?.ingredients.length})`}</span>
+                        {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+
+                    {can('recipe_manage') && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openDirectLinkDialog(data)}
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-teal-50 text-teal-800 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Store size={14} />
+                          <span>فروش مستقیم</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenRecipeModal(recipe, item.id)}
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit2 size={14} />
+                          <span>{hasRecipe ? 'ویرایش فرمول' : 'تعریف فرمول'}</span>
+                        </button>
+                        {hasRecipe && recipe?.id && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteRecipe(recipe.id)}
+                            className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-rose-50 text-rose-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <PaginationBar
+          currentPage={safePage}
+          totalItems={filteredAnalysis.length}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={setPageSize}
+          itemLabel="محصول"
+          scrollTargetRef={tableCardRef}
+        />
       </div>
 
       {/* Quick Direct Buy & Sell Warehouse Link Modal */}

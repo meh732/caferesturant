@@ -43,6 +43,7 @@ import FinancialStatementsTab from './FinancialStatementsTab';
 import FinancialKpiDashboardTab from './FinancialKpiDashboardTab';
 import FiscalYearTab from './FiscalYearTab';
 import AccountingBeginnerGuideModal from './AccountingBeginnerGuideModal';
+import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 import {
   syncHistoricalJournalEntries,
   recordExpenseJournalEntry,
@@ -287,9 +288,15 @@ export default function AccountingScreen() {
 
   const [kardexMaterialId, setKardexMaterialId] = useState<number | undefined>(undefined);
 
-  // Filters for Purchases & Expenses
+  // Filters & Pagination for Purchases & Expenses / Payroll
   const [expenseTypeFilter, setExpenseTypeFilter] = useState<'all' | 'material' | 'general_expense' | 'pending'>('all');
   const [expenseSearchQuery, setExpenseSearchQuery] = useState('');
+  const [expensePage, setExpensePage] = useState(1);
+  const [expensePageSize, setExpensePageSize] = useState(25);
+  const [salaryPage, setSalaryPage] = useState(1);
+  const [salaryPageSize, setSalaryPageSize] = useState(25);
+  const expenseTableRef = useRef<HTMLDivElement>(null);
+  const salaryTableRef = useRef<HTMLDivElement>(null);
 
   // Date Filters for Profit & Loss / General Reports
   const [datePreset, setDatePreset] = useState<DatePreset>('fiscal_year');
@@ -315,6 +322,14 @@ export default function AccountingScreen() {
     () => cheques.filter(ch => doesChequeBelongToFiscalYear(ch, activeFiscalYear, fiscalYears)),
     [cheques, activeFiscalYear, fiscalYears]
   );
+
+  useEffect(() => {
+    setExpensePage(1);
+  }, [expenseTypeFilter, expenseSearchQuery, activeFiscalYear?.id]);
+
+  useEffect(() => {
+    setSalaryPage(1);
+  }, [activeFiscalYear?.id]);
 
   // Sync datePreset cleanly when switching to another fiscal year (e.g. 1404 vs 1405)
   useEffect(() => {
@@ -432,6 +447,11 @@ export default function AccountingScreen() {
       return true;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   }, [fyExpenses, expenseTypeFilter, expenseSearchQuery]);
+
+  const { paginated: paginatedExpenses, safePage: safeExpensePage } = useMemo(
+    () => paginateItems(displayExpenses, expensePage, expensePageSize),
+    [displayExpenses, expensePage, expensePageSize]
+  );
 
   // Parties & Suppliers aggregated stats
   const suppliersStats = useMemo(() => {
@@ -632,8 +652,8 @@ export default function AccountingScreen() {
   };
 
   return (
-    <div ref={accountingRootRef} data-kbd-scope="true" className="flex-1 overflow-y-auto p-4 sm:p-8 bg-[#F5F5F7]" dir="rtl">
-      <div className="max-w-7xl mx-auto space-y-6">
+    <div ref={accountingRootRef} data-kbd-scope="true" className="flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6 bg-[#F5F5F7]" dir="rtl">
+      <div className="w-full max-w-[1720px] mx-auto space-y-5">
 
         {/* Top Header - Cohesive & Beginner-Friendly Enterprise Style */}
         <div className="bg-white/90 backdrop-blur-xl p-5 sm:p-6 rounded-3xl shadow-[0_2px_12px_rgba(0,0,0,0.03),0_1px_2px_rgba(0,0,0,0.02)] border border-black/[0.06] space-y-4">
@@ -1750,7 +1770,7 @@ export default function AccountingScreen() {
             </div>
 
             {/* Table of Purchases & Expenses */}
-            <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+            <div ref={expenseTableRef} className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-right text-sm">
                   <thead className="bg-slate-50 text-slate-500 text-xs font-bold border-b border-slate-100">
@@ -1776,7 +1796,7 @@ export default function AccountingScreen() {
                         </td>
                       </tr>
                     ) : (
-                      displayExpenses.map(e => (
+                      paginatedExpenses.map(e => (
                         <tr key={e.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3.5 px-4">
                             <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold ${
@@ -1874,6 +1894,15 @@ export default function AccountingScreen() {
                   </tbody>
                 </table>
               </div>
+              <PaginationBar
+                currentPage={safeExpensePage}
+                totalItems={displayExpenses.length}
+                pageSize={expensePageSize}
+                onPageChange={setExpensePage}
+                onPageSizeChange={setExpensePageSize}
+                itemLabel="فاکتور"
+                scrollTargetRef={expenseTableRef}
+              />
             </div>
           </div>
         )}
@@ -2002,7 +2031,7 @@ export default function AccountingScreen() {
             </div>
 
             {/* Salary Payments History Table */}
-            <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+            <div ref={salaryTableRef} className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="p-5 border-b border-slate-100 flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <FileText size={20} className="text-teal-600" />
@@ -2036,7 +2065,7 @@ export default function AccountingScreen() {
                         </td>
                       </tr>
                     ) : (
-                      fySalaries.map(sp => (
+                      paginateItems(fySalaries, salaryPage, salaryPageSize).paginated.map(sp => (
                         <tr key={sp.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="py-3.5 px-4 font-bold text-slate-800">{sp.employeeName}</td>
                           <td className="py-3.5 px-4 text-xs text-slate-600">{sp.periodMonth}</td>
@@ -2073,6 +2102,15 @@ export default function AccountingScreen() {
                   </tbody>
                 </table>
               </div>
+              <PaginationBar
+                currentPage={Math.min(salaryPage, Math.max(1, salaryPageSize > 0 ? Math.ceil(fySalaries.length / salaryPageSize) : 1))}
+                totalItems={fySalaries.length}
+                pageSize={salaryPageSize}
+                onPageChange={setSalaryPage}
+                onPageSizeChange={setSalaryPageSize}
+                itemLabel="فیش حقوقی"
+                scrollTargetRef={salaryTableRef}
+              />
             </div>
           </div>
         )}

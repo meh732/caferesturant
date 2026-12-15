@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { db, Warehouse, RawMaterial, WarehouseStock, stepWarehouseStockDelta, zeroOutResidualWarehouseStocks } from '../../lib/db';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { formatCurrency, formatQuantityWithSubUnit, getCurrencyLabel, toSafeQty } from '../../lib/utils';
@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
 import MaterialWarehouseAssignmentModal from './MaterialWarehouseAssignmentModal';
+import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 
 interface WarehousesInventoryTabProps {
   onOpenNewWarehouse: () => void;
@@ -59,6 +60,22 @@ type SortDir = 'asc' | 'desc';
 const compareFaNumeric = (a: string, b: string) =>
   (a || '').localeCompare(b || '', 'fa', { numeric: true, sensitivity: 'base' });
 
+const renderQuantityLines = (qty: number, unit: string) => {
+  const formatted = formatQuantityWithSubUnit(qty, unit);
+  const match = formatted.match(/^(.+?)\s*\(([^)]+)\)$/);
+  if (!match) {
+    return <span className="whitespace-nowrap tabular-nums">{formatted}</span>;
+  }
+  return (
+    <span className="inline-flex flex-col items-center leading-tight">
+      <span className="whitespace-nowrap tabular-nums">{match[1].trim()}</span>
+      <span className="text-[10px] font-medium opacity-70 whitespace-nowrap tabular-nums mt-0.5">
+        ({match[2].trim()})
+      </span>
+    </span>
+  );
+};
+
 export default function WarehousesInventoryTab({
   onOpenNewWarehouse,
   onEditWarehouse,
@@ -87,8 +104,23 @@ export default function WarehousesInventoryTab({
   const [isCleaningOutOfScope, setIsCleaningOutOfScope] = useState(false);
   const [matrixSortKey, setMatrixSortKey] = useState<MatrixSortKey>('code');
   const [matrixSortDir, setMatrixSortDir] = useState<SortDir>('asc');
+  const [matrixPage, setMatrixPage] = useState<number>(1);
+  const [matrixPageSize, setMatrixPageSize] = useState<number>(25);
   const [catalogSortKey, setCatalogSortKey] = useState<CatalogSortKey>('code');
   const [catalogSortDir, setCatalogSortDir] = useState<SortDir>('asc');
+  const [catalogSearchQuery, setCatalogSearchQuery] = useState<string>('');
+  const [catalogPage, setCatalogPage] = useState<number>(1);
+  const [catalogPageSize, setCatalogPageSize] = useState<number>(25);
+  const matrixTableRef = useRef<HTMLDivElement>(null);
+  const catalogTableRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setMatrixPage(1);
+  }, [selectedWhFilter, searchQuery, categoryFilter, onlyLowStock, matrixSortKey, matrixSortDir]);
+
+  useEffect(() => {
+    setCatalogPage(1);
+  }, [catalogSearchQuery, catalogSortKey, catalogSortDir]);
 
   // Queries
   const warehouses = useLiveQuery(() => db.warehouses.toArray()) || [];
@@ -356,10 +388,21 @@ export default function WarehousesInventoryTab({
     });
   }, [rawMaterials, totalStockPerMaterial, stockMap, selectedWhFilter, onlyLowStock, categoryFilter, searchQuery, warehouses, matrixSortKey, matrixSortDir, kitchenWh, centralWh]);
 
-  // Sorted materials for Materials Catalog table
+  // Sorted & filtered materials for Materials Catalog table
   const sortedCatalogMaterials = useMemo(() => {
     const dir = catalogSortDir === 'asc' ? 1 : -1;
-    return [...rawMaterials].sort((a, b) => {
+    const filtered = catalogSearchQuery.trim()
+      ? rawMaterials.filter(m => {
+          const q = catalogSearchQuery.trim().toLowerCase();
+          return (
+            m.name.toLowerCase().includes(q) ||
+            m.code.toLowerCase().includes(q) ||
+            m.category.toLowerCase().includes(q)
+          );
+        })
+      : rawMaterials;
+
+    return [...filtered].sort((a, b) => {
       switch (catalogSortKey) {
         case 'code':
           return dir * compareFaNumeric(a.code, b.code);
@@ -383,7 +426,17 @@ export default function WarehousesInventoryTab({
           return 0;
       }
     });
-  }, [rawMaterials, warehouses, totalStockPerMaterial, catalogSortKey, catalogSortDir]);
+  }, [rawMaterials, warehouses, totalStockPerMaterial, catalogSearchQuery, catalogSortKey, catalogSortDir]);
+
+  const { paginated: paginatedMaterials, safePage: safeMatrixPage } = useMemo(
+    () => paginateItems(displayedMaterials, matrixPage, matrixPageSize),
+    [displayedMaterials, matrixPage, matrixPageSize]
+  );
+
+  const { paginated: paginatedCatalogMaterials, safePage: safeCatalogPage } = useMemo(
+    () => paginateItems(sortedCatalogMaterials, catalogPage, catalogPageSize),
+    [sortedCatalogMaterials, catalogPage, catalogPageSize]
+  );
 
   const handleDeleteWarehouse = async (id?: number) => {
     if (!id) return;
@@ -770,28 +823,205 @@ export default function WarehousesInventoryTab({
             </div>
           </div>
 
-          {/* Live Inventory Table */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="overflow-x-auto">
+          {/* Live Inventory Table & Responsive Mobile/Android Cards */}
+          <div ref={matrixTableRef} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            {/* Mobile Web & Android Card List (< md) */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {displayedMaterials.length === 0 ? (
+                <div className="py-12 px-4 text-center text-slate-400 text-xs">
+                  <p>هیچ کالایی با فیلترهای انتخابی در این بخش یافت نشد.</p>
+                  {selectedWhFilter !== 'all' && canEditMat && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssignmentInitialWhId(selectedWhFilter);
+                        setIsAssignmentModalOpen(true);
+                      }}
+                      className="mt-3 px-4 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <SlidersHorizontal size={14} />
+                      <span>تنظیم کالاهای مجاز برای این انبار</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                paginatedMaterials.map(mat => {
+                  if (!mat.id) return null;
+                  const totalQty = totalStockPerMaterial.get(mat.id) || 0;
+                  const minAlert = mat.minStockAlert || 10;
+                  const kitchenQty = kitchenWh?.id ? (stockMap.get(`${kitchenWh.id}_${mat.id}`) || 0) : 0;
+                  const centralQty = centralWh?.id ? (stockMap.get(`${centralWh.id}_${mat.id}`) || 0) : 0;
+                  const specificQty = selectedWhFilter !== 'all' ? (stockMap.get(`${selectedWhFilter}_${mat.id}`) || 0) : 0;
+                  const activeQty = selectedWhFilter === 'all' ? totalQty : specificQty;
+                  const isLow = activeQty <= minAlert && activeQty > 0;
+                  const isZeroOrNegative = activeQty <= 0;
+                  const unitCost = mat.weightedAveragePrice || mat.unitPrice || 0;
+                  const totalVal = Math.round(Math.max(0, activeQty) * unitCost);
+                  const isRestricted = isMaterialWarehouseRestricted(mat);
+
+                  return (
+                    <div key={`m-card-${mat.id}`} className="p-3.5 space-y-3 hover:bg-slate-50/70 transition-colors">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono text-[11px] font-bold text-slate-500 tabular-nums">{mat.code}</span>
+                            <span className="text-sm font-bold text-slate-900">{mat.name}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                            <span>{mat.category}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>واحد: {mat.unit}</span>
+                            {selectedWhFilter === 'all' && isRestricted && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-indigo-700 font-semibold">{formatMaterialWarehouseScopeLabel(mat, warehouses)}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-[10px] font-bold whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+                            isZeroOrNegative
+                              ? 'bg-rose-100 text-rose-700'
+                              : isLow
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {isZeroOrNegative ? '✕ اتمام موجودی' : isLow ? '⚠ هشدار کسر موجودی' : '✓ موجودی کافی'}
+                        </span>
+                      </div>
+
+                      {selectedWhFilter === 'all' ? (
+                        <div className="grid grid-cols-3 gap-2 text-center bg-slate-50/80 rounded-xl p-2 border border-slate-100">
+                          <div>
+                            <div className="text-[10px] text-slate-500">آشپزخانه</div>
+                            <div className="font-mono font-bold text-[11px] text-amber-900 mt-0.5">{renderQuantityLines(kitchenQty, mat.unit)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-slate-500">مرکزی</div>
+                            <div className="font-mono font-bold text-[11px] text-blue-900 mt-0.5">{renderQuantityLines(centralQty, mat.unit)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[10px] text-slate-500 font-bold">موجودی کل</div>
+                            <div className="font-mono font-black text-xs text-slate-900 mt-0.5">{renderQuantityLines(totalQty, mat.unit)}</div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between bg-slate-50/80 rounded-xl px-3 py-2 border border-slate-100">
+                          <span className="text-[11px] text-slate-600 font-semibold">
+                            موجودی در {warehouses.find(w => w.id === selectedWhFilter)?.name || 'انبار'}:
+                          </span>
+                          <span className="font-mono font-black text-xs text-slate-900">{renderQuantityLines(specificQty, mat.unit)}</span>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <span className="font-mono tabular-nums">نرخ: <strong className="text-slate-800">{formatCurrency(unitCost)}</strong></span>
+                        <span className="font-mono tabular-nums">ارزش کل: <strong className="text-slate-900">{formatCurrency(totalVal)}</strong></span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1 pt-1 border-t border-slate-100">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {onSelectKardexMaterial && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectKardexMaterial(mat.id!)}
+                              className="min-h-[38px] px-2.5 rounded-lg bg-slate-50 hover:bg-indigo-50 text-slate-600 hover:text-indigo-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <FileSpreadsheet size={14} />
+                              <span>کاردکس</span>
+                            </button>
+                          )}
+                          {canAdjustStock && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickStepStock(mat, 1)}
+                                className="min-h-[38px] min-w-[38px] rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 inline-flex items-center justify-center cursor-pointer"
+                                title="افزایش ۱ واحد"
+                              >
+                                <Plus size={15} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleQuickStepStock(mat, -1)}
+                                className="min-h-[38px] min-w-[38px] rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                title="کاهش ۱ واحد"
+                              >
+                                <Minus size={15} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenAdjustModal(selectedWhFilter === 'all' ? undefined : selectedWhFilter, mat.id)}
+                                className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-50 hover:bg-blue-50 text-slate-600 hover:text-blue-700 inline-flex items-center justify-center cursor-pointer"
+                                title="انبارگردانی دقیق"
+                              >
+                                <ClipboardCheck size={15} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {can('stock_transfer') && (
+                            <button
+                              type="button"
+                              onClick={onOpenNewTransfer}
+                              className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-50 hover:bg-teal-50 text-slate-600 hover:text-teal-700 inline-flex items-center justify-center cursor-pointer"
+                              title="حواله"
+                            >
+                              <ArrowLeftRight size={15} />
+                            </button>
+                          )}
+                          {canEditMat && (
+                            <button
+                              type="button"
+                              onClick={() => onEditMaterial(mat)}
+                              className="min-h-[38px] min-w-[38px] rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 inline-flex items-center justify-center cursor-pointer"
+                              title="ویرایش"
+                            >
+                              <Edit2 size={15} />
+                            </button>
+                          )}
+                          {canDelete && can('stock_manage_materials') && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteMaterial(mat.id)}
+                              className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-50 hover:bg-rose-50 text-slate-400 hover:text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                              title="حذف"
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Desktop Wide Table (md+) */}
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs text-slate-600 font-bold border-b border-slate-200">
                   <tr>
                     {(
                       [
-                        { key: 'code', label: 'کد کالا', align: 'center', extraClass: 'w-20' },
-                        { key: 'name', label: 'عنوان ماده اولیه / کالا', align: 'right' },
-                        { key: 'category', label: 'دسته‌بندی', align: 'right' },
-                        { key: 'unit', label: 'واحد', align: 'center' },
+                        { key: 'code', label: 'کد کالا', align: 'center', extraClass: 'w-20 whitespace-nowrap' },
+                        { key: 'name', label: 'عنوان ماده اولیه / کالا', align: 'right', extraClass: 'min-w-[160px]' },
+                        { key: 'category', label: 'دسته‌بندی', align: 'right', extraClass: 'min-w-[130px]' },
+                        { key: 'unit', label: 'واحد', align: 'center', extraClass: 'w-20 whitespace-nowrap' },
                       ] as Array<{ key: MatrixSortKey; label: string; align: 'right' | 'center' | 'left'; extraClass?: string }>
                     ).map(col => {
                       const active = matrixSortKey === col.key;
                       return (
-                        <th key={col.key} className={`py-2.5 px-3 ${col.extraClass || ''}`}>
+                        <th key={col.key} className={`py-2.5 px-2.5 ${col.extraClass || ''}`}>
                           <button
                             type="button"
                             onClick={() => handleToggleMatrixSort(col.key)}
                             title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
-                            className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                            className={`min-h-[34px] w-full flex items-center gap-1 px-2 rounded-lg transition-colors cursor-pointer select-none whitespace-nowrap ${
                               col.align === 'center' ? 'justify-center' : col.align === 'left' ? 'justify-end' : 'justify-start'
                             } ${active ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 text-slate-600'}`}
                           >
@@ -817,12 +1047,12 @@ export default function WarehousesInventoryTab({
                         ).map(col => {
                           const active = matrixSortKey === col.key;
                           return (
-                            <th key={col.key} className="py-2.5 px-3">
+                            <th key={col.key} className="py-2.5 px-2.5 whitespace-nowrap">
                               <button
                                 type="button"
                                 onClick={() => handleToggleMatrixSort(col.key)}
                                 title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
-                                className={`min-h-[34px] w-full flex items-center justify-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                                className={`min-h-[34px] w-full flex items-center justify-center gap-1 px-2 rounded-lg transition-colors cursor-pointer select-none whitespace-nowrap ${
                                   active
                                     ? 'text-blue-700 bg-blue-50/90 font-black'
                                     : col.isPrimary
@@ -842,12 +1072,12 @@ export default function WarehousesInventoryTab({
                         })}
                       </>
                     ) : (
-                      <th className="py-2.5 px-3">
+                      <th className="py-2.5 px-2.5 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => handleToggleMatrixSort('activeQty')}
                           title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
-                          className={`min-h-[34px] w-full flex items-center justify-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                          className={`min-h-[34px] w-full flex items-center justify-center gap-1 px-2 rounded-lg transition-colors cursor-pointer select-none whitespace-nowrap ${
                             matrixSortKey === 'activeQty' ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 font-black text-slate-900'
                           }`}
                         >
@@ -871,12 +1101,12 @@ export default function WarehousesInventoryTab({
                     ).map(col => {
                       const active = matrixSortKey === col.key;
                       return (
-                        <th key={col.key} className="py-2.5 px-3">
+                        <th key={col.key} className="py-2.5 px-2.5 whitespace-nowrap">
                           <button
                             type="button"
                             onClick={() => handleToggleMatrixSort(col.key)}
                             title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
-                            className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                            className={`min-h-[34px] w-full flex items-center gap-1 px-2 rounded-lg transition-colors cursor-pointer select-none whitespace-nowrap ${
                               col.align === 'center' ? 'justify-center' : 'justify-end'
                             } ${active ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 text-slate-600'}`}
                           >
@@ -890,7 +1120,7 @@ export default function WarehousesInventoryTab({
                         </th>
                       );
                     })}
-                    <th className="py-3.5 px-4 text-center w-28">عملیات سریع</th>
+                    <th className="py-3 px-3 text-center whitespace-nowrap">عملیات سریع</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -914,14 +1144,12 @@ export default function WarehousesInventoryTab({
                       </td>
                     </tr>
                   ) : (
-                    displayedMaterials.map(mat => {
+                    paginatedMaterials.map(mat => {
                       if (!mat.id) return null;
                       const totalQty = totalStockPerMaterial.get(mat.id) || 0;
                       const minAlert = mat.minStockAlert || 10;
 
                       // Kitchen and central quantities
-                      const kitchenWh = warehouses.find(w => w.isProductionDefault);
-                      const centralWh = warehouses.find(w => w.type === 'central');
                       const kitchenQty = kitchenWh?.id ? (stockMap.get(`${kitchenWh.id}_${mat.id}`) || 0) : 0;
                       const centralQty = centralWh?.id ? (stockMap.get(`${centralWh.id}_${mat.id}`) || 0) : 0;
                       const specificQty = selectedWhFilter !== 'all' ? (stockMap.get(`${selectedWhFilter}_${mat.id}`) || 0) : 0;
@@ -935,48 +1163,48 @@ export default function WarehousesInventoryTab({
                       const isRestricted = isMaterialWarehouseRestricted(mat);
 
                       return (
-                        <tr key={mat.id} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="py-3 px-4 text-center font-mono font-bold text-slate-600">
+                        <tr key={mat.id} className="even:bg-slate-50/35 hover:bg-blue-50/30 transition-colors">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-slate-500 whitespace-nowrap tabular-nums">
                             {mat.code}
                           </td>
-                          <td className="py-3 px-4 font-bold text-slate-800">
-                            <div>{mat.name}</div>
+                          <td className="py-2.5 px-3 font-bold text-slate-800">
+                            <div className="leading-snug">{mat.name}</div>
                             {selectedWhFilter === 'all' && isRestricted && (
-                              <span className="inline-block mt-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                              <span className="inline-block mt-0.5 text-[10px] font-medium text-indigo-700">
                                 انبار: {formatMaterialWarehouseScopeLabel(mat, warehouses)}
                               </span>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-slate-500">
+                          <td className="py-2.5 px-3 text-slate-500 max-w-[170px] truncate" title={mat.category}>
                             {mat.category}
                           </td>
-                          <td className="py-3 px-4 text-center text-slate-600 font-medium">
+                          <td className="py-2.5 px-3 text-center text-slate-600 font-medium whitespace-nowrap">
                             {mat.unit}
                           </td>
 
                           {selectedWhFilter === 'all' ? (
                             <>
-                              <td className="py-3 px-4 text-center font-mono">
-                                <span className={`px-2 py-0.5 rounded-md font-bold text-[11px] ${
-                                  kitchenQty > 0 ? 'bg-amber-50 text-amber-900 border border-amber-200' : 'bg-slate-100 text-slate-500'
+                              <td className="py-2.5 px-3 text-center font-mono">
+                                <span className={`inline-flex items-center justify-center px-2 py-1 rounded-lg font-bold text-[11px] ${
+                                  kitchenQty > 0 ? 'bg-amber-50/90 text-amber-900 border border-amber-200/80' : 'bg-slate-100/80 text-slate-500'
                                 }`}>
-                                  {formatQuantityWithSubUnit(kitchenQty, mat.unit)}
+                                  {renderQuantityLines(kitchenQty, mat.unit)}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 text-center font-mono">
-                                <span className={`px-2 py-0.5 rounded-md font-bold text-[11px] ${
-                                  centralQty > 0 ? 'bg-blue-50 text-blue-900 border border-blue-200' : 'bg-slate-100 text-slate-500'
+                              <td className="py-2.5 px-3 text-center font-mono">
+                                <span className={`inline-flex items-center justify-center px-2 py-1 rounded-lg font-bold text-[11px] ${
+                                  centralQty > 0 ? 'bg-blue-50/90 text-blue-900 border border-blue-200/80' : 'bg-slate-100/80 text-slate-500'
                                 }`}>
-                                  {formatQuantityWithSubUnit(centralQty, mat.unit)}
+                                  {renderQuantityLines(centralQty, mat.unit)}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 text-center font-mono font-black text-slate-900 text-sm">
-                                <div>{formatQuantityWithSubUnit(totalQty, mat.unit)}</div>
+                              <td className="py-2.5 px-3 text-center font-mono font-black text-slate-900 text-[13px]">
+                                <div>{renderQuantityLines(totalQty, mat.unit)}</div>
                                 {outOfScopeByMaterialId.has(mat.id) && (
                                   <button
                                     type="button"
                                     onClick={() => setIsOutOfScopeModalOpen(true)}
-                                    className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-sans font-bold cursor-pointer"
+                                    className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-sans font-bold cursor-pointer whitespace-nowrap"
                                     title="مشاهده مانده موجود در انبار غیرمجاز و صفر کردن آن"
                                   >
                                     <AlertTriangle size={10} />
@@ -986,41 +1214,41 @@ export default function WarehousesInventoryTab({
                               </td>
                             </>
                           ) : (
-                            <td className="py-3 px-4 text-center font-mono font-black text-slate-900 text-sm">
-                              {formatQuantityWithSubUnit(specificQty, mat.unit)}
+                            <td className="py-2.5 px-3 text-center font-mono font-black text-slate-900 text-[13px]">
+                              {renderQuantityLines(specificQty, mat.unit)}
                             </td>
                           )}
 
-                          <td className="py-3 px-4 text-center font-mono text-slate-500">
-                            {formatQuantityWithSubUnit(minAlert, mat.unit)}
+                          <td className="py-2.5 px-3 text-center font-mono text-slate-500">
+                            {renderQuantityLines(minAlert, mat.unit)}
                           </td>
 
-                          <td className="py-3 px-4 text-center">
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
                             {isZeroOrNegative ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700">
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 inline-flex items-center gap-1 whitespace-nowrap">
                                 ✕ اتمام موجودی
                               </span>
                             ) : isLow ? (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 inline-flex items-center gap-1 whitespace-nowrap">
                                 ⚠ هشدار کسر موجودی
                               </span>
                             ) : (
-                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 inline-flex items-center gap-1 whitespace-nowrap">
                                 ✓ موجودی کافی
                               </span>
                             )}
                           </td>
 
-                          <td className="py-3 px-4 text-left font-mono text-slate-700">
+                          <td className="py-2.5 px-3 text-left font-mono text-slate-700 whitespace-nowrap tabular-nums">
                             {formatCurrency(unitCost)}
                           </td>
 
-                          <td className="py-3 px-4 text-left font-mono font-bold text-slate-900">
+                          <td className="py-2.5 px-3 text-left font-mono font-bold text-slate-900 whitespace-nowrap tabular-nums">
                             {formatCurrency(totalVal)}
                           </td>
 
-                          <td className="py-3 px-4 text-center">
-                            <div className="flex items-center justify-center gap-1">
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center justify-center gap-0.5">
                               {onSelectKardexMaterial && (
                                 <button
                                   onClick={() => onSelectKardexMaterial(mat.id!)}
@@ -1091,6 +1319,16 @@ export default function WarehousesInventoryTab({
                 </tbody>
               </table>
             </div>
+
+            <PaginationBar
+              currentPage={safeMatrixPage}
+              totalItems={displayedMaterials.length}
+              pageSize={matrixPageSize}
+              onPageChange={setMatrixPage}
+              onPageSizeChange={setMatrixPageSize}
+              itemLabel="کالا"
+              scrollTargetRef={matrixTableRef}
+            />
           </div>
         </div>
       )}
@@ -1240,7 +1478,7 @@ export default function WarehousesInventoryTab({
       {/* ----------------- VIEW 3: MATERIALS CATALOG ----------------- */}
       {innerView === 'materials' && (
         <div className="space-y-4">
-          <div className="flex justify-between items-center">
+          <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
             <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
               <Package size={20} className="text-amber-600" />
               <span>کاتالوگ مواد اولیه و اقلام مصرفی</span>
@@ -1276,32 +1514,132 @@ export default function WarehousesInventoryTab({
             </div>
           </div>
 
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="overflow-x-auto">
+          <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-md">
+              <input
+                type="text"
+                value={catalogSearchQuery}
+                onChange={e => setCatalogSearchQuery(e.target.value)}
+                placeholder="جستجو در کاتالوگ (نام، کد یا دسته‌بندی)..."
+                className="w-full pl-3 pr-9 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-amber-500 outline-none text-xs"
+              />
+              <Search size={15} className="absolute right-3 top-2.5 text-slate-400" />
+            </div>
+            <div className="flex items-center gap-1.5 bg-slate-50 px-2.5 py-1.5 rounded-xl border border-slate-200 shrink-0">
+              <ArrowUpDown size={13} className="text-slate-500 shrink-0" />
+              <select
+                value={`${catalogSortKey}:${catalogSortDir}`}
+                onChange={e => {
+                  const [k, d] = e.target.value.split(':') as [CatalogSortKey, SortDir];
+                  setCatalogSortKey(k);
+                  setCatalogSortDir(d);
+                }}
+                aria-label="مرتب‌سازی کاتالوگ مواد اولیه"
+                className="bg-transparent text-[11px] font-bold text-slate-700 outline-none cursor-pointer"
+              >
+                <option value="code:asc">کد کالا (کم به زیاد)</option>
+                <option value="code:desc">کد کالا (زیاد به کم)</option>
+                <option value="name:asc">عنوان کالا (الف به ی)</option>
+                <option value="totalQty:desc">موجودی کل (زیاد به کم)</option>
+                <option value="totalQty:asc">موجودی کل (کم به زیاد)</option>
+                <option value="unitPrice:desc">آخرین نرخ (زیاد به کم)</option>
+                <option value="weightedAveragePrice:desc">میانگین موزون (زیاد به کم)</option>
+              </select>
+            </div>
+          </div>
+
+          <div ref={catalogTableRef} className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            {/* Mobile Web & Android Card View (< md) */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {sortedCatalogMaterials.length === 0 ? (
+                <div className="py-12 text-center text-slate-400 text-xs">
+                  کالایی در کاتالوگ یافت نشد.
+                </div>
+              ) : (
+                paginatedCatalogMaterials.map(m => {
+                  const totalQty = totalStockPerMaterial.get(m.id!) || 0;
+                  const scopeLabel = formatMaterialWarehouseScopeLabel(m, warehouses);
+                  return (
+                    <div key={`cat-card-${m.id}`} className="p-3.5 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono text-[11px] font-bold text-slate-500">{m.code}</span>
+                            <span className="text-sm font-bold text-slate-900">{m.name}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {m.category} · {scopeLabel}
+                          </div>
+                        </div>
+                        <span className="font-mono text-xs font-black text-slate-900 whitespace-nowrap">
+                          {totalQty} {m.unit}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <span className="font-mono tabular-nums">آخرین نرخ: <strong className="text-slate-800">{formatCurrency(m.unitPrice || 0)}</strong></span>
+                        <span className="font-mono tabular-nums">میانگین: <strong className="text-teal-800">{formatCurrency(m.weightedAveragePrice || m.unitPrice || 0)}</strong></span>
+                      </div>
+                      <div className="flex items-center justify-end gap-1 pt-1 border-t border-slate-100">
+                        {onSelectKardexMaterial && m.id && (
+                          <button
+                            onClick={() => onSelectKardexMaterial(m.id!)}
+                            className="min-h-[38px] px-2.5 rounded-lg bg-slate-50 text-slate-600 hover:text-indigo-700 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <FileSpreadsheet size={14} />
+                            <span>کاردکس</span>
+                          </button>
+                        )}
+                        {canEditMat && (
+                          <button
+                            onClick={() => onEditMaterial(m)}
+                            className="min-h-[38px] min-w-[38px] rounded-lg bg-amber-50 text-amber-700 inline-flex items-center justify-center cursor-pointer"
+                            title="ویرایش"
+                          >
+                            <Edit2 size={15} />
+                          </button>
+                        )}
+                        {canDelete && can('stock_manage_materials') && (
+                          <button
+                            onClick={() => handleDeleteMaterial(m.id)}
+                            className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-50 text-slate-400 hover:text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                            title="حذف"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Desktop Wide Table (md+) */}
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
+                <thead className="sticky top-0 z-10 bg-slate-50/95 backdrop-blur-xs text-slate-600 font-bold border-b border-slate-200">
                   <tr>
                     {(
                       [
-                        { key: 'code', label: 'کد', align: 'center', extraClass: 'w-20' },
-                        { key: 'name', label: 'عنوان کالا', align: 'right' },
-                        { key: 'category', label: 'دسته‌بندی', align: 'right' },
-                        { key: 'scope', label: 'انبارهای مجاز', align: 'right' },
-                        { key: 'unit', label: 'واحد سنجش', align: 'center' },
-                        { key: 'unitPrice', label: `آخرین نرخ خرید (${getCurrencyLabel()})`, align: 'left' },
-                        { key: 'weightedAveragePrice', label: `میانگین موزون نرخ (${getCurrencyLabel()})`, align: 'left' },
-                        { key: 'minStockAlert', label: 'حداقل هشدار', align: 'center' },
-                        { key: 'totalQty', label: 'موجودی کل انبارها', align: 'center' },
+                        { key: 'code', label: 'کد', align: 'center', extraClass: 'w-20 whitespace-nowrap' },
+                        { key: 'name', label: 'عنوان کالا', align: 'right', extraClass: 'min-w-[160px]' },
+                        { key: 'category', label: 'دسته‌بندی', align: 'right', extraClass: 'min-w-[130px]' },
+                        { key: 'scope', label: 'انبارهای مجاز', align: 'right', extraClass: 'whitespace-nowrap' },
+                        { key: 'unit', label: 'واحد سنجش', align: 'center', extraClass: 'whitespace-nowrap' },
+                        { key: 'unitPrice', label: `آخرین نرخ خرید (${getCurrencyLabel()})`, align: 'left', extraClass: 'whitespace-nowrap' },
+                        { key: 'weightedAveragePrice', label: `میانگین موزون نرخ (${getCurrencyLabel()})`, align: 'left', extraClass: 'whitespace-nowrap' },
+                        { key: 'minStockAlert', label: 'حداقل هشدار', align: 'center', extraClass: 'whitespace-nowrap' },
+                        { key: 'totalQty', label: 'موجودی کل انبارها', align: 'center', extraClass: 'whitespace-nowrap' },
                       ] as Array<{ key: CatalogSortKey; label: string; align: 'right' | 'center' | 'left'; extraClass?: string }>
                     ).map(col => {
                       const active = catalogSortKey === col.key;
                       return (
-                        <th key={col.key} className={`py-2.5 px-3 ${col.extraClass || ''}`}>
+                        <th key={col.key} className={`py-2.5 px-2.5 ${col.extraClass || ''}`}>
                           <button
                             type="button"
                             onClick={() => handleToggleCatalogSort(col.key)}
                             title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
-                            className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                            className={`min-h-[34px] w-full flex items-center gap-1 px-2 rounded-lg transition-colors cursor-pointer select-none whitespace-nowrap ${
                               col.align === 'center' ? 'justify-center' : col.align === 'left' ? 'justify-end' : 'justify-start'
                             } ${active ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 text-slate-600'}`}
                           >
@@ -1315,88 +1653,106 @@ export default function WarehousesInventoryTab({
                         </th>
                       );
                     })}
-                    <th className="py-3.5 px-4 text-center w-24">عملیات</th>
+                    <th className="py-3 px-3 text-center w-24 whitespace-nowrap">عملیات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {sortedCatalogMaterials.map(m => {
-                    const totalQty = totalStockPerMaterial.get(m.id!) || 0;
-                    const scopeLabel = formatMaterialWarehouseScopeLabel(m, warehouses);
-                    const isRestricted = isMaterialWarehouseRestricted(m);
-                    return (
-                      <tr key={m.id} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-3 px-4 text-center font-mono font-bold text-slate-500">
-                          {m.code}
-                        </td>
-                        <td className="py-3 px-4 font-bold text-slate-800">
-                          {m.name}
-                        </td>
-                        <td className="py-3 px-4 text-slate-600">
-                          {m.category}
-                        </td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[10px] font-bold ${
-                              isRestricted
-                                ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                                : 'bg-slate-100 text-slate-600'
-                            }`}
-                          >
-                            {scopeLabel}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-center text-slate-600 font-medium">
-                          {m.unit}
-                        </td>
-                        <td className="py-3 px-4 text-left font-mono text-slate-700">
-                          {formatCurrency(m.unitPrice || 0)}
-                        </td>
-                        <td className="py-3 px-4 text-left font-mono font-bold text-teal-800">
-                          {formatCurrency(m.weightedAveragePrice || m.unitPrice || 0)}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono text-slate-500">
-                          {m.minStockAlert || 10} {m.unit}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono font-bold text-slate-900">
-                          {totalQty} {m.unit}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <div className="flex items-center justify-center gap-1">
-                            {onSelectKardexMaterial && m.id && (
-                              <button
-                                onClick={() => onSelectKardexMaterial(m.id!)}
-                                title="مشاهده کاردکس کالا"
-                                className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
-                              >
-                                <FileSpreadsheet size={15} />
-                              </button>
-                            )}
-                            {canEditMat && (
-                              <button
-                                onClick={() => onEditMaterial(m)}
-                                title="ویرایش کالا، انبارهای مجاز و موجودی"
-                                className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
-                              >
-                                <Edit2 size={15} />
-                              </button>
-                            )}
-                            {canDelete && can('stock_manage_materials') && (
-                              <button
-                                onClick={() => handleDeleteMaterial(m.id)}
-                                title="حذف کالا"
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {sortedCatalogMaterials.length === 0 ? (
+                    <tr>
+                      <td colSpan={10} className="py-12 text-center text-slate-400">
+                        کالایی با عبارت جستجو شده یافت نشد.
+                      </td>
+                    </tr>
+                  ) : (
+                    paginatedCatalogMaterials.map(m => {
+                      const totalQty = totalStockPerMaterial.get(m.id!) || 0;
+                      const scopeLabel = formatMaterialWarehouseScopeLabel(m, warehouses);
+                      const isRestricted = isMaterialWarehouseRestricted(m);
+                      return (
+                        <tr key={m.id} className="even:bg-slate-50/35 hover:bg-blue-50/30 transition-colors">
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-slate-500 whitespace-nowrap tabular-nums">
+                            {m.code}
+                          </td>
+                          <td className="py-2.5 px-3 font-bold text-slate-800">
+                            {m.name}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 max-w-[170px] truncate" title={m.category}>
+                            {m.category}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                                isRestricted
+                                  ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {scopeLabel}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-center text-slate-600 font-medium whitespace-nowrap">
+                            {m.unit}
+                          </td>
+                          <td className="py-2.5 px-3 text-left font-mono text-slate-700 whitespace-nowrap tabular-nums">
+                            {formatCurrency(m.unitPrice || 0)}
+                          </td>
+                          <td className="py-2.5 px-3 text-left font-mono font-bold text-teal-800 whitespace-nowrap tabular-nums">
+                            {formatCurrency(m.weightedAveragePrice || m.unitPrice || 0)}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono text-slate-500 whitespace-nowrap tabular-nums">
+                            {m.minStockAlert || 10} {m.unit}
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-slate-900 whitespace-nowrap tabular-nums">
+                            {totalQty} {m.unit}
+                          </td>
+                          <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center justify-center gap-1">
+                              {onSelectKardexMaterial && m.id && (
+                                <button
+                                  onClick={() => onSelectKardexMaterial(m.id!)}
+                                  title="مشاهده کاردکس کالا"
+                                  className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <FileSpreadsheet size={15} />
+                                </button>
+                              )}
+                              {canEditMat && (
+                                <button
+                                  onClick={() => onEditMaterial(m)}
+                                  title="ویرایش کالا، انبارهای مجاز و موجودی"
+                                  className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <Edit2 size={15} />
+                                </button>
+                              )}
+                              {canDelete && can('stock_manage_materials') && (
+                                <button
+                                  onClick={() => handleDeleteMaterial(m.id)}
+                                  title="حذف کالا"
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                >
+                                  <Trash2 size={15} />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
+
+            <PaginationBar
+              currentPage={safeCatalogPage}
+              totalItems={sortedCatalogMaterials.length}
+              pageSize={catalogPageSize}
+              onPageChange={setCatalogPage}
+              onPageSizeChange={setCatalogPageSize}
+              itemLabel="کالا"
+              scrollTargetRef={catalogTableRef}
+            />
           </div>
         </div>
       )}

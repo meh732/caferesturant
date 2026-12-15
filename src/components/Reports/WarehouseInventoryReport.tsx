@@ -1,9 +1,10 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../lib/db';
 import { formatCurrency, getCurrencyLabel, toSafeMoney, toSafeQty } from '../../lib/utils';
 import { exportToExcel, printReportPDF } from '../../lib/reportExporter';
 import { getEffectiveMaterialWarehouseIds, isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
+import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 import { 
   Boxes, AlertTriangle, ArrowDownRight, ArrowUpRight, MinusCircle, 
   Search, Filter, Download, Printer, CheckCircle2, PackageX, Warehouse, RefreshCw,
@@ -19,6 +20,9 @@ export default function WarehouseInventoryReport() {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortKey, setSortKey] = useState<ReportSortKey>('code');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
 
   const warehouses = useLiveQuery(() => db.warehouses.toArray()) || [];
   const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
@@ -193,6 +197,15 @@ export default function WarehouseInventoryReport() {
       }
     });
   }, [inventoryRows, stockFilter, searchQuery, sortKey, sortDir]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [selectedWarehouseId, stockFilter, searchQuery, sortKey, sortDir]);
+
+  const { paginated: paginatedRows, safePage } = useMemo(
+    () => paginateItems(filteredRows, currentPage, pageSize),
+    [filteredRows, currentPage, pageSize]
+  );
 
   // KPI Calculations
   const totalItemsCount = inventoryRows.length;
@@ -446,18 +459,22 @@ export default function WarehouseInventoryReport() {
       </div>
 
       {/* Main Inventory Data Table */}
-      <div className="bg-white rounded-3xl border border-black/[0.06] shadow-[0_2px_12px_rgba(0,0,0,0.02)] overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-black/[0.04] bg-neutral-50/60 flex items-center justify-between">
+      <div
+        ref={tableContainerRef}
+        className="bg-white rounded-3xl border border-black/[0.06] shadow-[0_2px_12px_rgba(0,0,0,0.02)] overflow-hidden"
+      >
+        <div className="p-4 sm:p-5 border-b border-black/[0.04] bg-neutral-50/60 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Boxes size={18} className="text-[#007AFF]" />
             <h3 className="font-bold text-sm text-neutral-900">جدول موجودی زنده و ارزیابی ریالی انبارها</h3>
           </div>
-          <span className="text-xs text-neutral-500 font-mono font-semibold">
-            نمایش {filteredRows.length} از {totalItemsCount} کالا
+          <span className="text-xs text-neutral-500 font-mono font-semibold tabular-nums">
+            {filteredRows.length.toLocaleString('fa-IR')} از {totalItemsCount.toLocaleString('fa-IR')} کالا
           </span>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-right text-xs">
             <thead className="bg-neutral-100/70 text-neutral-600 font-semibold border-b border-black/[0.06]">
               <tr>
@@ -477,11 +494,11 @@ export default function WarehouseInventoryReport() {
                 ).map(col => {
                   const active = sortKey === col.key;
                   return (
-                    <th key={col.key} className="py-2.5 px-3">
+                    <th key={col.key} className="py-2.5 px-3 whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => handleToggleSort(col.key)}
-                        className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                        className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none whitespace-nowrap ${
                           col.align === 'center' ? 'justify-center' : 'justify-start'
                         } ${active ? 'text-[#007AFF] bg-[#007AFF]/10 font-bold' : 'hover:bg-neutral-200/60 text-neutral-600'}`}
                       >
@@ -498,22 +515,22 @@ export default function WarehouseInventoryReport() {
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.04]">
-              {filteredRows.map((row) => (
+              {paginatedRows.map((row) => (
                 <tr 
                   key={`${row.materialId}-${row.warehouseId}`} 
                   className={`hover:bg-neutral-50 transition-colors ${
                     row.isNegative ? 'bg-[#FF3B30]/[0.03]' : row.isLowStock ? 'bg-[#FF9500]/[0.03]' : ''
                   }`}
                 >
-                  <td className="py-3 px-4 font-mono text-neutral-500 font-bold">{row.code}</td>
-                  <td className="py-3 px-4 font-bold text-neutral-900">{row.name}</td>
-                  <td className="py-3 px-4 text-neutral-600">{row.category}</td>
-                  <td className="py-3 px-4 text-neutral-700 font-medium">{row.warehouseName}</td>
-                  <td className="py-3 px-4 text-neutral-500">{row.unit}</td>
+                  <td className="py-3 px-3 font-mono text-neutral-500 font-bold whitespace-nowrap tabular-nums">{row.code}</td>
+                  <td className="py-3 px-3 font-bold text-neutral-900 min-w-[150px]">{row.name}</td>
+                  <td className="py-3 px-3 text-neutral-600 max-w-[160px] truncate" title={row.category}>{row.category}</td>
+                  <td className="py-3 px-3 text-neutral-700 font-medium whitespace-nowrap">{row.warehouseName}</td>
+                  <td className="py-3 px-3 text-neutral-500 whitespace-nowrap">{row.unit}</td>
 
                   {/* Quantity Display with Badges */}
-                  <td className="py-3 px-4 text-center font-bold font-mono text-sm">
-                    <span className={`px-2.5 py-1 rounded-xl inline-block ${
+                  <td className="py-3 px-3 text-center font-bold font-mono text-xs whitespace-nowrap tabular-nums">
+                    <span className={`px-2.5 py-1 rounded-xl inline-block whitespace-nowrap ${
                       row.isNegative 
                         ? 'bg-[#FF3B30]/15 text-[#FF3B30] border border-[#FF3B30]/20' 
                         : row.isLowStock 
@@ -526,38 +543,38 @@ export default function WarehouseInventoryReport() {
                     </span>
                   </td>
 
-                  <td className="py-3 px-4 text-center font-mono text-neutral-400">
+                  <td className="py-3 px-3 text-center font-mono text-neutral-400 whitespace-nowrap tabular-nums">
                     {row.minStockAlert} {row.unit}
                   </td>
 
-                  <td className="py-3 px-4 font-mono text-neutral-700">
+                  <td className="py-3 px-3 font-mono text-neutral-700 whitespace-nowrap tabular-nums">
                     {formatCurrency(row.unitPrice)}
                   </td>
 
-                  <td className={`py-3 px-4 font-mono font-bold ${
+                  <td className={`py-3 px-3 font-mono font-bold whitespace-nowrap tabular-nums ${
                     row.isNegative ? 'text-[#FF3B30]' : 'text-neutral-900'
                   }`}>
                     {formatCurrency(row.totalValue)}
                   </td>
 
                   {/* Status Tag */}
-                  <td className="py-3 px-4 text-center">
+                  <td className="py-3 px-3 text-center whitespace-nowrap">
                     {row.isNegative ? (
-                      <span className="px-2.5 py-1 bg-[#FF3B30]/10 text-[#FF3B30] rounded-full text-[10px] font-bold inline-flex items-center gap-1">
+                      <span className="px-2.5 py-1 bg-[#FF3B30]/10 text-[#FF3B30] rounded-full text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap">
                         <AlertTriangle size={12} />
                         کسری / منفی
                       </span>
                     ) : row.isLowStock ? (
-                      <span className="px-2.5 py-1 bg-[#FF9500]/10 text-[#d97706] rounded-full text-[10px] font-bold inline-flex items-center gap-1">
+                      <span className="px-2.5 py-1 bg-[#FF9500]/10 text-[#d97706] rounded-full text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap">
                         <Boxes size={12} />
                         در آستانه اتمام
                       </span>
                     ) : row.isZero ? (
-                      <span className="px-2.5 py-1 bg-neutral-100 text-neutral-500 rounded-full text-[10px] font-bold">
+                      <span className="px-2.5 py-1 bg-neutral-100 text-neutral-500 rounded-full text-[10px] font-bold whitespace-nowrap">
                         اتمام موجودی
                       </span>
                     ) : (
-                      <span className="px-2.5 py-1 bg-[#34C759]/10 text-[#28a745] rounded-full text-[10px] font-bold inline-flex items-center gap-1">
+                      <span className="px-2.5 py-1 bg-[#34C759]/10 text-[#28a745] rounded-full text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap">
                         <CheckCircle2 size={12} />
                         نرمال / مثبت
                       </span>
@@ -576,6 +593,88 @@ export default function WarehouseInventoryReport() {
             </tbody>
           </table>
         </div>
+
+        {/* Mobile Web & Android Card List */}
+        <div className="md:hidden divide-y divide-black/[0.05]">
+          {paginatedRows.length === 0 ? (
+            <div className="py-12 text-center text-neutral-400 text-xs font-medium">
+              هیچ کالایی با فیلترهای انتخاب‌شده یافت نشد.
+            </div>
+          ) : (
+            paginatedRows.map((row) => (
+              <div
+                key={`mobile-${row.materialId}-${row.warehouseId}`}
+                className={`p-3.5 space-y-2.5 ${
+                  row.isNegative ? 'bg-[#FF3B30]/[0.03]' : row.isLowStock ? 'bg-[#FF9500]/[0.03]' : ''
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] font-mono font-bold text-neutral-500 tabular-nums">{row.code}</span>
+                      <span className="text-[11px] text-neutral-400">•</span>
+                      <span className="text-[11px] text-neutral-500 truncate">{row.category}</span>
+                    </div>
+                    <h4 className="font-bold text-sm text-neutral-900 mt-0.5">{row.name}</h4>
+                    <span className="text-[11px] text-neutral-500">{row.warehouseName}</span>
+                  </div>
+
+                  {row.isNegative ? (
+                    <span className="px-2.5 py-1 bg-[#FF3B30]/10 text-[#FF3B30] rounded-full text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+                      <AlertTriangle size={12} />
+                      کسری / منفی
+                    </span>
+                  ) : row.isLowStock ? (
+                    <span className="px-2.5 py-1 bg-[#FF9500]/10 text-[#d97706] rounded-full text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+                      <Boxes size={12} />
+                      در آستانه اتمام
+                    </span>
+                  ) : row.isZero ? (
+                    <span className="px-2.5 py-1 bg-neutral-100 text-neutral-500 rounded-full text-[10px] font-bold whitespace-nowrap shrink-0">
+                      اتمام موجودی
+                    </span>
+                  ) : (
+                    <span className="px-2.5 py-1 bg-[#34C759]/10 text-[#28a745] rounded-full text-[10px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+                      <CheckCircle2 size={12} />
+                      نرمال
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 text-xs bg-neutral-50 p-2.5 rounded-xl border border-black/[0.04]">
+                  <div>
+                    <span className="text-[10px] text-neutral-400 block">موجودی زنده</span>
+                    <span className={`font-mono font-bold tabular-nums ${row.isNegative ? 'text-[#FF3B30]' : 'text-neutral-900'}`}>
+                      {row.quantity} {row.unit}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-neutral-400 block">نرخ واحد</span>
+                    <span className="font-mono font-semibold text-neutral-700 tabular-nums">
+                      {formatCurrency(row.unitPrice)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-neutral-400 block">ارزش کل</span>
+                    <span className={`font-mono font-bold tabular-nums ${row.isNegative ? 'text-[#FF3B30]' : 'text-neutral-900'}`}>
+                      {formatCurrency(row.totalValue)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <PaginationBar
+          currentPage={safePage}
+          totalItems={filteredRows.length}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={setPageSize}
+          itemLabel="کالا"
+          scrollTargetRef={tableContainerRef}
+        />
       </div>
 
     </div>
