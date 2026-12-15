@@ -45,7 +45,7 @@ const EXPENSE_CATEGORIES = [
   'سایر هزینه‌های متفرقه جاری',
 ];
 
-const COMMON_UNITS = ['کیلوگرم', 'عدد', 'بسته', 'کارتن', 'لیتر', 'گرم', 'حلب', 'گونی'];
+const COMMON_UNITS = ['کیلوگرم', 'گرم', 'عدد', 'لیتر', 'میلی‌لیتر', 'بسته', 'کارتن', 'قوطی', 'بطری', 'پرس', 'شانه', 'کیسه', 'حلب', 'گونی'];
 
 export default function PurchaseExpenseModal({
   isOpen,
@@ -305,10 +305,8 @@ export default function PurchaseExpenseModal({
     const selectedWh = warehouses.find(w => w.id === warehouseId);
 
     let computedUnitPrice: number | undefined = unitPrice ? Number(unitPrice) : undefined;
-    if (type === 'material' && numQty > 0 && numAmount > 0) {
-      if (!computedUnitPrice || (numQty > 1 && Math.abs(computedUnitPrice - numAmount) < 1)) {
-        computedUnitPrice = Math.round(numAmount / numQty);
-      }
+    if (type === 'material' && !computedUnitPrice && numQty > 0 && numAmount > 0) {
+      computedUnitPrice = Math.round(numAmount / numQty);
     }
 
     const selectedBank = bankAccounts.find(b => b.id === bankAccountId);
@@ -636,7 +634,7 @@ export default function PurchaseExpenseModal({
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-amber-900 mb-1">قیمت هر واحد ({getCurrencyLabel()})</label>
+                <label className="block text-[11px] font-bold text-amber-900 mb-1">قیمت هر ۱ «{unit}» ({getCurrencyLabel()})</label>
                 <input
                   type="number"
                   value={unitPrice !== undefined ? unitPrice : ''}

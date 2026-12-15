@@ -505,7 +505,7 @@ export default function RawMaterialModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                نرخ پایه / آخرین خرید هر واحد ({getCurrencyLabel()})
+                نرخ پایه / آخرین خرید هر ۱ «{unit}» ({getCurrencyLabel()})
               </label>
               <div className="relative">
                 <input
@@ -520,7 +520,7 @@ export default function RawMaterialModal({
               </div>
               {unitPrice > 0 && (
                 <p className="text-[11px] text-teal-600 font-bold mt-1">
-                  {formatCurrency(unitPrice)}
+                  {formatCurrency(unitPrice)} به ازای هر ۱ {unit}
                 </p>
               )}
             </div>

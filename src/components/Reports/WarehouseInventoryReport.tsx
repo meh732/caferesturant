@@ -6,15 +6,19 @@ import { exportToExcel, printReportPDF } from '../../lib/reportExporter';
 import { getEffectiveMaterialWarehouseIds, isMaterialVisibleInWarehouse } from '../../lib/warehouseVisibility';
 import { 
   Boxes, AlertTriangle, ArrowDownRight, ArrowUpRight, MinusCircle, 
-  Search, Filter, Download, Printer, CheckCircle2, PackageX, Warehouse, RefreshCw
+  Search, Filter, Download, Printer, CheckCircle2, PackageX, Warehouse, RefreshCw,
+  ArrowUpDown, ArrowUp, ArrowDown
 } from 'lucide-react';
 
 type StockFilterType = 'all' | 'positive' | 'negative' | 'zero' | 'low_stock';
+type ReportSortKey = 'code' | 'name' | 'category' | 'warehouseName' | 'unit' | 'quantity' | 'minStockAlert' | 'unitPrice' | 'totalValue' | 'status';
 
 export default function WarehouseInventoryReport() {
   const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>('all');
   const [stockFilter, setStockFilter] = useState<StockFilterType>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sortKey, setSortKey] = useState<ReportSortKey>('code');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
   const warehouses = useLiveQuery(() => db.warehouses.toArray()) || [];
   const rawMaterials = useLiveQuery(() => db.rawMaterials.toArray()) || [];
@@ -127,9 +131,19 @@ export default function WarehouseInventoryReport() {
     return rows;
   }, [rawMaterials, warehouseStocks, selectedWarehouseId, warehouseMap]);
 
-  // Filtered rows based on stock status and search query
+  const handleToggleSort = (key: ReportSortKey) => {
+    if (sortKey === key) {
+      setSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      const numericKeys: ReportSortKey[] = ['quantity', 'minStockAlert', 'unitPrice', 'totalValue'];
+      setSortKey(key);
+      setSortDir(numericKeys.includes(key) ? 'desc' : 'asc');
+    }
+  };
+
+  // Filtered and sorted rows based on stock status, search query, and active header sort
   const filteredRows = useMemo(() => {
-    return inventoryRows.filter(row => {
+    const filtered = inventoryRows.filter(row => {
       // Stock Status Filter
       if (stockFilter === 'positive' && !row.isPositive) return false;
       if (stockFilter === 'negative' && !row.isNegative) return false;
@@ -147,7 +161,38 @@ export default function WarehouseInventoryReport() {
 
       return true;
     });
-  }, [inventoryRows, stockFilter, searchQuery]);
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    const cmp = (a: string, b: string) => (a || '').localeCompare(b || '', 'fa', { numeric: true, sensitivity: 'base' });
+    const getStatusRank = (r: typeof inventoryRows[number]) => (r.isNegative ? 0 : r.isLowStock ? 1 : r.isZero ? 2 : 3);
+
+    return [...filtered].sort((a, b) => {
+      switch (sortKey) {
+        case 'code':
+          return dir * cmp(a.code, b.code);
+        case 'name':
+          return dir * cmp(a.name, b.name);
+        case 'category':
+          return dir * cmp(a.category, b.category);
+        case 'warehouseName':
+          return dir * cmp(a.warehouseName, b.warehouseName);
+        case 'unit':
+          return dir * cmp(a.unit, b.unit);
+        case 'quantity':
+          return dir * (a.quantity - b.quantity);
+        case 'minStockAlert':
+          return dir * (a.minStockAlert - b.minStockAlert);
+        case 'unitPrice':
+          return dir * (a.unitPrice - b.unitPrice);
+        case 'totalValue':
+          return dir * (a.totalValue - b.totalValue);
+        case 'status':
+          return dir * (getStatusRank(a) - getStatusRank(b));
+        default:
+          return 0;
+      }
+    });
+  }, [inventoryRows, stockFilter, searchQuery, sortKey, sortDir]);
 
   // KPI Calculations
   const totalItemsCount = inventoryRows.length;
@@ -416,16 +461,40 @@ export default function WarehouseInventoryReport() {
           <table className="w-full text-right text-xs">
             <thead className="bg-neutral-100/70 text-neutral-600 font-semibold border-b border-black/[0.06]">
               <tr>
-                <th className="py-3 px-4">کد کالا</th>
-                <th className="py-3 px-4">نام کالا / ماده اولیه</th>
-                <th className="py-3 px-4">دسته‌بندی</th>
-                <th className="py-3 px-4">انبار</th>
-                <th className="py-3 px-4">واحد</th>
-                <th className="py-3 px-4 text-center">موجودی زنده</th>
-                <th className="py-3 px-4 text-center">حد هشدار</th>
-                <th className="py-3 px-4">نرخ واحد ({getCurrencyLabel()})</th>
-                <th className="py-3 px-4">ارزش کل ({getCurrencyLabel()})</th>
-                <th className="py-3 px-4 text-center">وضعیت</th>
+                {(
+                  [
+                    { key: 'code', label: 'کد کالا', align: 'right' },
+                    { key: 'name', label: 'نام کالا / ماده اولیه', align: 'right' },
+                    { key: 'category', label: 'دسته‌بندی', align: 'right' },
+                    { key: 'warehouseName', label: 'انبار', align: 'right' },
+                    { key: 'unit', label: 'واحد', align: 'right' },
+                    { key: 'quantity', label: 'موجودی زنده', align: 'center' },
+                    { key: 'minStockAlert', label: 'حد هشدار', align: 'center' },
+                    { key: 'unitPrice', label: `نرخ واحد (${getCurrencyLabel()})`, align: 'right' },
+                    { key: 'totalValue', label: `ارزش کل (${getCurrencyLabel()})`, align: 'right' },
+                    { key: 'status', label: 'وضعیت', align: 'center' },
+                  ] as Array<{ key: ReportSortKey; label: string; align: 'right' | 'center' }>
+                ).map(col => {
+                  const active = sortKey === col.key;
+                  return (
+                    <th key={col.key} className="py-2.5 px-3">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSort(col.key)}
+                        className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                          col.align === 'center' ? 'justify-center' : 'justify-start'
+                        } ${active ? 'text-[#007AFF] bg-[#007AFF]/10 font-bold' : 'hover:bg-neutral-200/60 text-neutral-600'}`}
+                      >
+                        <span>{col.label}</span>
+                        {active ? (
+                          sortDir === 'asc' ? <ArrowUp size={13} className="shrink-0" /> : <ArrowDown size={13} className="shrink-0" />
+                        ) : (
+                          <ArrowUpDown size={12} className="opacity-45 shrink-0" />
+                        )}
+                      </button>
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody className="divide-y divide-black/[0.04]">

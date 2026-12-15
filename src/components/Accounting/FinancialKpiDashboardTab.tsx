@@ -87,7 +87,7 @@ export default function FinancialKpiDashboardTab({ onNavigateToTab }: FinancialK
         if (isMounted) {
           setBalanceSheet(bs);
           setPnl(pl);
-          setPeriodTreasury(treasurySnapshot);
+          setPeriodTreasury(treasurySnapshot as any);
         }
       } catch (err) {
         console.error('Failed to load KPI metrics:', err);

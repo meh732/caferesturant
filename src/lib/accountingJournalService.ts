@@ -1778,3 +1778,4 @@ export function exportFinancialStatementToExcel(params: {
   XLSX.utils.book_append_sheet(wb, ws, params.sheetName || 'گزارش مالی');
   XLSX.writeFile(wb, `${params.fileName}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
+

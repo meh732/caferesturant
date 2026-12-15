@@ -13,7 +13,8 @@ import {
 import { 
   Building2, Package, ArrowLeftRight, ClipboardCheck, Plus, Minus, Search, Filter, 
   AlertTriangle, CheckCircle2, TrendingDown, Layers, DollarSign, Edit2, Trash2, 
-  Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight, SlidersHorizontal, X, FileSpreadsheet
+  Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight, SlidersHorizontal, X, FileSpreadsheet,
+  ArrowUpDown, ArrowUp, ArrowDown
 } from 'lucide-react';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
 import MaterialWarehouseAssignmentModal from './MaterialWarehouseAssignmentModal';
@@ -31,6 +32,32 @@ interface WarehousesInventoryTabProps {
 }
 
 type InnerView = 'live_matrix' | 'warehouses' | 'materials';
+type MatrixSortKey =
+  | 'code'
+  | 'name'
+  | 'category'
+  | 'unit'
+  | 'kitchenQty'
+  | 'centralQty'
+  | 'activeQty'
+  | 'minAlert'
+  | 'status'
+  | 'unitCost'
+  | 'totalVal';
+type CatalogSortKey =
+  | 'code'
+  | 'name'
+  | 'category'
+  | 'scope'
+  | 'unit'
+  | 'unitPrice'
+  | 'weightedAveragePrice'
+  | 'minStockAlert'
+  | 'totalQty';
+type SortDir = 'asc' | 'desc';
+
+const compareFaNumeric = (a: string, b: string) =>
+  (a || '').localeCompare(b || '', 'fa', { numeric: true, sensitivity: 'base' });
 
 export default function WarehousesInventoryTab({
   onOpenNewWarehouse,
@@ -58,6 +85,10 @@ export default function WarehousesInventoryTab({
   const [assignmentNotice, setAssignmentNotice] = useState<string | null>(null);
   const [isOutOfScopeModalOpen, setIsOutOfScopeModalOpen] = useState(false);
   const [isCleaningOutOfScope, setIsCleaningOutOfScope] = useState(false);
+  const [matrixSortKey, setMatrixSortKey] = useState<MatrixSortKey>('code');
+  const [matrixSortDir, setMatrixSortDir] = useState<SortDir>('asc');
+  const [catalogSortKey, setCatalogSortKey] = useState<CatalogSortKey>('code');
+  const [catalogSortDir, setCatalogSortDir] = useState<SortDir>('asc');
 
   // Queries
   const warehouses = useLiveQuery(() => db.warehouses.toArray()) || [];
@@ -206,9 +237,32 @@ export default function WarehousesInventoryTab({
     return Array.from(set);
   }, [rawMaterials, dbCategories]);
 
-  // Filtered materials for Live Matrix table (strictly respects allowedWarehouseIds per warehouse)
+  const handleToggleMatrixSort = (key: MatrixSortKey) => {
+    if (matrixSortKey === key) {
+      setMatrixSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      const numericKeys: MatrixSortKey[] = ['kitchenQty', 'centralQty', 'activeQty', 'minAlert', 'unitCost', 'totalVal'];
+      setMatrixSortKey(key);
+      setMatrixSortDir(numericKeys.includes(key) ? 'desc' : 'asc');
+    }
+  };
+
+  const handleToggleCatalogSort = (key: CatalogSortKey) => {
+    if (catalogSortKey === key) {
+      setCatalogSortDir(prev => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      const numericKeys: CatalogSortKey[] = ['unitPrice', 'weightedAveragePrice', 'minStockAlert', 'totalQty'];
+      setCatalogSortKey(key);
+      setCatalogSortDir(numericKeys.includes(key) ? 'desc' : 'asc');
+    }
+  };
+
+  const kitchenWh = useMemo(() => warehouses.find(w => w.isProductionDefault), [warehouses]);
+  const centralWh = useMemo(() => warehouses.find(w => w.type === 'central'), [warehouses]);
+
+  // Filtered & sorted materials for Live Matrix table (strictly respects allowedWarehouseIds per warehouse)
   const displayedMaterials = useMemo(() => {
-    return rawMaterials.filter(m => {
+    const filtered = rawMaterials.filter(m => {
       if (!m.id) return false;
       const totalQty = totalStockPerMaterial.get(m.id) || 0;
 
@@ -247,7 +301,89 @@ export default function WarehousesInventoryTab({
 
       return true;
     });
-  }, [rawMaterials, totalStockPerMaterial, stockMap, selectedWhFilter, onlyLowStock, categoryFilter, searchQuery, warehouses]);
+
+    const dir = matrixSortDir === 'asc' ? 1 : -1;
+    const getStatusRank = (qty: number, minAlert: number) => {
+      if (qty <= 0) return 0;
+      if (qty <= minAlert) return 1;
+      return 2;
+    };
+
+    return [...filtered].sort((a, b) => {
+      const aId = a.id || 0;
+      const bId = b.id || 0;
+      const aTotalQty = totalStockPerMaterial.get(aId) || 0;
+      const bTotalQty = totalStockPerMaterial.get(bId) || 0;
+      const aActiveQty = selectedWhFilter === 'all' ? aTotalQty : (stockMap.get(`${selectedWhFilter}_${aId}`) || 0);
+      const bActiveQty = selectedWhFilter === 'all' ? bTotalQty : (stockMap.get(`${selectedWhFilter}_${bId}`) || 0);
+      const aUnitCost = a.weightedAveragePrice || a.unitPrice || 0;
+      const bUnitCost = b.weightedAveragePrice || b.unitPrice || 0;
+      const aTotalVal = Math.round(Math.max(0, aActiveQty) * aUnitCost);
+      const bTotalVal = Math.round(Math.max(0, bActiveQty) * bUnitCost);
+
+      switch (matrixSortKey) {
+        case 'code':
+          return dir * compareFaNumeric(a.code, b.code);
+        case 'name':
+          return dir * compareFaNumeric(a.name, b.name);
+        case 'category':
+          return dir * compareFaNumeric(a.category, b.category);
+        case 'unit':
+          return dir * compareFaNumeric(a.unit, b.unit);
+        case 'kitchenQty': {
+          const aq = kitchenWh?.id ? (stockMap.get(`${kitchenWh.id}_${aId}`) || 0) : 0;
+          const bq = kitchenWh?.id ? (stockMap.get(`${kitchenWh.id}_${bId}`) || 0) : 0;
+          return dir * (aq - bq);
+        }
+        case 'centralQty': {
+          const aq = centralWh?.id ? (stockMap.get(`${centralWh.id}_${aId}`) || 0) : 0;
+          const bq = centralWh?.id ? (stockMap.get(`${centralWh.id}_${bId}`) || 0) : 0;
+          return dir * (aq - bq);
+        }
+        case 'activeQty':
+          return dir * (aActiveQty - bActiveQty);
+        case 'minAlert':
+          return dir * ((a.minStockAlert || 10) - (b.minStockAlert || 10));
+        case 'status':
+          return dir * (getStatusRank(aActiveQty, a.minStockAlert || 10) - getStatusRank(bActiveQty, b.minStockAlert || 10));
+        case 'unitCost':
+          return dir * (aUnitCost - bUnitCost);
+        case 'totalVal':
+          return dir * (aTotalVal - bTotalVal);
+        default:
+          return 0;
+      }
+    });
+  }, [rawMaterials, totalStockPerMaterial, stockMap, selectedWhFilter, onlyLowStock, categoryFilter, searchQuery, warehouses, matrixSortKey, matrixSortDir, kitchenWh, centralWh]);
+
+  // Sorted materials for Materials Catalog table
+  const sortedCatalogMaterials = useMemo(() => {
+    const dir = catalogSortDir === 'asc' ? 1 : -1;
+    return [...rawMaterials].sort((a, b) => {
+      switch (catalogSortKey) {
+        case 'code':
+          return dir * compareFaNumeric(a.code, b.code);
+        case 'name':
+          return dir * compareFaNumeric(a.name, b.name);
+        case 'category':
+          return dir * compareFaNumeric(a.category, b.category);
+        case 'scope':
+          return dir * compareFaNumeric(formatMaterialWarehouseScopeLabel(a, warehouses), formatMaterialWarehouseScopeLabel(b, warehouses));
+        case 'unit':
+          return dir * compareFaNumeric(a.unit, b.unit);
+        case 'unitPrice':
+          return dir * ((a.unitPrice || 0) - (b.unitPrice || 0));
+        case 'weightedAveragePrice':
+          return dir * ((a.weightedAveragePrice || a.unitPrice || 0) - (b.weightedAveragePrice || b.unitPrice || 0));
+        case 'minStockAlert':
+          return dir * ((a.minStockAlert || 10) - (b.minStockAlert || 10));
+        case 'totalQty':
+          return dir * ((totalStockPerMaterial.get(a.id || 0) || 0) - (totalStockPerMaterial.get(b.id || 0) || 0));
+        default:
+          return 0;
+      }
+    });
+  }, [rawMaterials, warehouses, totalStockPerMaterial, catalogSortKey, catalogSortDir]);
 
   const handleDeleteWarehouse = async (id?: number) => {
     if (!id) return;
@@ -328,12 +464,22 @@ export default function WarehousesInventoryTab({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between">
           <div>
-            <span className="text-xs font-semibold text-slate-500">ارزش کل موجودی انبارها</span>
+            <span className="text-xs font-semibold text-slate-500">
+              {selectedWhFilter === 'all'
+                ? 'ارزش کل موجودی انبارها'
+                : `ارزش موجودی ${warehouses.find(w => w.id === selectedWhFilter)?.name || 'انبار انتخابی'}`}
+            </span>
             <h3 className="text-xl font-bold text-slate-900 mt-1 font-mono">
-              {formatCurrency(totalInventoryValuation)}
+              {formatCurrency(
+                selectedWhFilter === 'all'
+                  ? totalInventoryValuation
+                  : (valuationPerWarehouse.get(selectedWhFilter) || 0)
+              )}
             </h3>
             <span className="text-[11px] text-teal-600 font-bold mt-1 block">
-              مجموع دارایی مواد اولیه
+              {selectedWhFilter === 'all'
+                ? 'مجموع دارایی مواد اولیه'
+                : `کل مجموعه انبارها: ${formatCurrency(totalInventoryValuation)}`}
             </span>
           </div>
           <div className="w-12 h-12 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
@@ -583,16 +729,45 @@ export default function WarehousesInventoryTab({
               </select>
             </div>
 
-            {/* Low stock checkbox */}
-            <label className="flex items-center gap-2 text-xs font-bold text-rose-700 bg-rose-50 px-3 py-2 rounded-xl border border-rose-200 cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={onlyLowStock}
-                onChange={e => setOnlyLowStock(e.target.checked)}
-                className="w-3.5 h-3.5 text-rose-600 rounded-sm"
-              />
-              <span>فقط اقلام دارای کسری (زیر حداقل موجودی)</span>
-            </label>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {/* Mobile & Quick Sort Dropdown */}
+              <div className="flex items-center gap-1.5 bg-slate-50 px-2.5 py-1.5 rounded-xl border border-slate-200">
+                <ArrowUpDown size={13} className="text-slate-500 shrink-0" />
+                <select
+                  value={`${matrixSortKey}:${matrixSortDir}`}
+                  onChange={e => {
+                    const [k, d] = e.target.value.split(':') as [MatrixSortKey, SortDir];
+                    setMatrixSortKey(k);
+                    setMatrixSortDir(d);
+                  }}
+                  aria-label="مرتب‌سازی جدول موجودی"
+                  className="bg-transparent text-[11px] font-bold text-slate-700 outline-none cursor-pointer"
+                >
+                  <option value="code:asc">کد کالا (کم به زیاد)</option>
+                  <option value="code:desc">کد کالا (زیاد به کم)</option>
+                  <option value="totalVal:desc">ارزش کل (زیاد به کم)</option>
+                  <option value="totalVal:asc">ارزش کل (کم به زیاد)</option>
+                  <option value="unitCost:desc">میانگین نرخ (زیاد به کم)</option>
+                  <option value="unitCost:asc">میانگین نرخ (کم به زیاد)</option>
+                  <option value="activeQty:desc">موجودی (زیاد به کم)</option>
+                  <option value="activeQty:asc">موجودی (کم به زیاد)</option>
+                  <option value="name:asc">عنوان کالا (الف به ی)</option>
+                  <option value="name:desc">عنوان کالا (ی به الف)</option>
+                  <option value="status:asc">وضعیت (ابتدا کسری)</option>
+                </select>
+              </div>
+
+              {/* Low stock checkbox */}
+              <label className="flex items-center gap-2 text-xs font-bold text-rose-700 bg-rose-50 px-3 py-2 rounded-xl border border-rose-200 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={onlyLowStock}
+                  onChange={e => setOnlyLowStock(e.target.checked)}
+                  className="w-3.5 h-3.5 text-rose-600 rounded-sm"
+                />
+                <span>فقط اقلام دارای کسری (زیر حداقل موجودی)</span>
+              </label>
+            </div>
           </div>
 
           {/* Live Inventory Table */}
@@ -601,25 +776,120 @@ export default function WarehousesInventoryTab({
               <table className="w-full text-right text-xs">
                 <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
                   <tr>
-                    <th className="py-3.5 px-4 w-12 text-center">کد کالا</th>
-                    <th className="py-3.5 px-4">عنوان ماده اولیه / کالا</th>
-                    <th className="py-3.5 px-4">دسته‌بندی</th>
-                    <th className="py-3.5 px-4 text-center">واحد</th>
+                    {(
+                      [
+                        { key: 'code', label: 'کد کالا', align: 'center', extraClass: 'w-20' },
+                        { key: 'name', label: 'عنوان ماده اولیه / کالا', align: 'right' },
+                        { key: 'category', label: 'دسته‌بندی', align: 'right' },
+                        { key: 'unit', label: 'واحد', align: 'center' },
+                      ] as Array<{ key: MatrixSortKey; label: string; align: 'right' | 'center' | 'left'; extraClass?: string }>
+                    ).map(col => {
+                      const active = matrixSortKey === col.key;
+                      return (
+                        <th key={col.key} className={`py-2.5 px-3 ${col.extraClass || ''}`}>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleMatrixSort(col.key)}
+                            title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
+                            className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                              col.align === 'center' ? 'justify-center' : col.align === 'left' ? 'justify-end' : 'justify-start'
+                            } ${active ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 text-slate-600'}`}
+                          >
+                            <span>{col.label}</span>
+                            {active ? (
+                              matrixSortDir === 'asc' ? <ArrowUp size={13} className="shrink-0" /> : <ArrowDown size={13} className="shrink-0" />
+                            ) : (
+                              <ArrowUpDown size={12} className="opacity-45 shrink-0" />
+                            )}
+                          </button>
+                        </th>
+                      );
+                    })}
+
                     {selectedWhFilter === 'all' ? (
                       <>
-                        <th className="py-3.5 px-4 text-center">انبار آشپزخانه/تولید</th>
-                        <th className="py-3.5 px-4 text-center">انبار مرکزی</th>
-                        <th className="py-3.5 px-4 text-center font-black text-slate-900">موجودی کل</th>
+                        {(
+                          [
+                            { key: 'kitchenQty', label: 'انبار آشپزخانه/تولید', isPrimary: false },
+                            { key: 'centralQty', label: 'انبار مرکزی', isPrimary: false },
+                            { key: 'activeQty', label: 'موجودی کل', isPrimary: true },
+                          ] as Array<{ key: MatrixSortKey; label: string; isPrimary: boolean }>
+                        ).map(col => {
+                          const active = matrixSortKey === col.key;
+                          return (
+                            <th key={col.key} className="py-2.5 px-3">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleMatrixSort(col.key)}
+                                title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
+                                className={`min-h-[34px] w-full flex items-center justify-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                                  active
+                                    ? 'text-blue-700 bg-blue-50/90 font-black'
+                                    : col.isPrimary
+                                    ? 'hover:bg-slate-100 font-black text-slate-900'
+                                    : 'hover:bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                <span>{col.label}</span>
+                                {active ? (
+                                  matrixSortDir === 'asc' ? <ArrowUp size={13} className="shrink-0" /> : <ArrowDown size={13} className="shrink-0" />
+                                ) : (
+                                  <ArrowUpDown size={12} className="opacity-45 shrink-0" />
+                                )}
+                              </button>
+                            </th>
+                          );
+                        })}
                       </>
                     ) : (
-                      <th className="py-3.5 px-4 text-center font-black text-slate-900">
-                        موجودی در {warehouses.find(w => w.id === selectedWhFilter)?.name || 'انبار'}
+                      <th className="py-2.5 px-3">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleMatrixSort('activeQty')}
+                          title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
+                          className={`min-h-[34px] w-full flex items-center justify-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                            matrixSortKey === 'activeQty' ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 font-black text-slate-900'
+                          }`}
+                        >
+                          <span>موجودی در {warehouses.find(w => w.id === selectedWhFilter)?.name || 'انبار'}</span>
+                          {matrixSortKey === 'activeQty' ? (
+                            matrixSortDir === 'asc' ? <ArrowUp size={13} className="shrink-0" /> : <ArrowDown size={13} className="shrink-0" />
+                          ) : (
+                            <ArrowUpDown size={12} className="opacity-45 shrink-0" />
+                          )}
+                        </button>
                       </th>
                     )}
-                    <th className="py-3.5 px-4 text-center">حداقل هشدار</th>
-                    <th className="py-3.5 px-4 text-center">وضعیت موجودی</th>
-                    <th className="py-3.5 px-4 text-left">میانگین نرخ خرید</th>
-                    <th className="py-3.5 px-4 text-left">ارزش کل موجودی</th>
+
+                    {(
+                      [
+                        { key: 'minAlert', label: 'حداقل هشدار', align: 'center' },
+                        { key: 'status', label: 'وضعیت موجودی', align: 'center' },
+                        { key: 'unitCost', label: 'میانگین نرخ خرید', align: 'left' },
+                        { key: 'totalVal', label: 'ارزش کل موجودی', align: 'left' },
+                      ] as Array<{ key: MatrixSortKey; label: string; align: 'center' | 'left' }>
+                    ).map(col => {
+                      const active = matrixSortKey === col.key;
+                      return (
+                        <th key={col.key} className="py-2.5 px-3">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleMatrixSort(col.key)}
+                            title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
+                            className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                              col.align === 'center' ? 'justify-center' : 'justify-end'
+                            } ${active ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 text-slate-600'}`}
+                          >
+                            <span>{col.label}</span>
+                            {active ? (
+                              matrixSortDir === 'asc' ? <ArrowUp size={13} className="shrink-0" /> : <ArrowDown size={13} className="shrink-0" />
+                            ) : (
+                              <ArrowUpDown size={12} className="opacity-45 shrink-0" />
+                            )}
+                          </button>
+                        </th>
+                      );
+                    })}
                     <th className="py-3.5 px-4 text-center w-28">عملیات سریع</th>
                   </tr>
                 </thead>
@@ -1011,20 +1281,45 @@ export default function WarehousesInventoryTab({
               <table className="w-full text-right text-xs">
                 <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
                   <tr>
-                    <th className="py-3.5 px-4 w-12 text-center">کد</th>
-                    <th className="py-3.5 px-4">عنوان کالا</th>
-                    <th className="py-3.5 px-4">دسته‌بندی</th>
-                    <th className="py-3.5 px-4">انبارهای مجاز</th>
-                    <th className="py-3.5 px-4 text-center">واحد سنجش</th>
-                    <th className="py-3.5 px-4 text-left">آخرین نرخ خرید ({getCurrencyLabel()})</th>
-                    <th className="py-3.5 px-4 text-left">میانگین موزون نرخ ({getCurrencyLabel()})</th>
-                    <th className="py-3.5 px-4 text-center">حداقل هشدار</th>
-                    <th className="py-3.5 px-4 text-center">موجودی کل انبارها</th>
+                    {(
+                      [
+                        { key: 'code', label: 'کد', align: 'center', extraClass: 'w-20' },
+                        { key: 'name', label: 'عنوان کالا', align: 'right' },
+                        { key: 'category', label: 'دسته‌بندی', align: 'right' },
+                        { key: 'scope', label: 'انبارهای مجاز', align: 'right' },
+                        { key: 'unit', label: 'واحد سنجش', align: 'center' },
+                        { key: 'unitPrice', label: `آخرین نرخ خرید (${getCurrencyLabel()})`, align: 'left' },
+                        { key: 'weightedAveragePrice', label: `میانگین موزون نرخ (${getCurrencyLabel()})`, align: 'left' },
+                        { key: 'minStockAlert', label: 'حداقل هشدار', align: 'center' },
+                        { key: 'totalQty', label: 'موجودی کل انبارها', align: 'center' },
+                      ] as Array<{ key: CatalogSortKey; label: string; align: 'right' | 'center' | 'left'; extraClass?: string }>
+                    ).map(col => {
+                      const active = catalogSortKey === col.key;
+                      return (
+                        <th key={col.key} className={`py-2.5 px-3 ${col.extraClass || ''}`}>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCatalogSort(col.key)}
+                            title="کلیک کنید: مرتب‌سازی صعودی/نزولی"
+                            className={`min-h-[34px] w-full flex items-center gap-1 px-1.5 rounded-lg transition-colors cursor-pointer select-none ${
+                              col.align === 'center' ? 'justify-center' : col.align === 'left' ? 'justify-end' : 'justify-start'
+                            } ${active ? 'text-blue-700 bg-blue-50/90 font-black' : 'hover:bg-slate-100 text-slate-600'}`}
+                          >
+                            <span>{col.label}</span>
+                            {active ? (
+                              catalogSortDir === 'asc' ? <ArrowUp size={13} className="shrink-0" /> : <ArrowDown size={13} className="shrink-0" />
+                            ) : (
+                              <ArrowUpDown size={12} className="opacity-45 shrink-0" />
+                            )}
+                          </button>
+                        </th>
+                      );
+                    })}
                     <th className="py-3.5 px-4 text-center w-24">عملیات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {rawMaterials.map(m => {
+                  {sortedCatalogMaterials.map(m => {
                     const totalQty = totalStockPerMaterial.get(m.id!) || 0;
                     const scopeLabel = formatMaterialWarehouseScopeLabel(m, warehouses);
                     const isRestricted = isMaterialWarehouseRestricted(m);
