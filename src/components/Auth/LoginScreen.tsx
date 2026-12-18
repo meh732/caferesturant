@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { db, User } from '../../lib/db';
-import { initialTwoWaySync, pushLocalDbToServer } from '../../lib/serverSync';
+import { initialTwoWaySync, pushLocalDbToServer, serverFetch, getAppExecutionMode, safeTimeoutSignal } from '../../lib/serverSync';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Lock, User as UserIcon, LogIn, ShieldCheck, KeyRound, AlertCircle, UserPlus, RefreshCw } from 'lucide-react';
 
@@ -9,6 +9,8 @@ export default function LoginScreen() {
   const { login } = useAuth();
   const users = useLiveQuery(() => db.users.filter(u => u.isActive).toArray());
   const [isInitialSyncing, setIsInitialSyncing] = useState(true);
+  const [serverHasUsers, setServerHasUsers] = useState<boolean | null>(null);
+  const [serverCheckFailed, setServerCheckFailed] = useState(false);
   
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -20,24 +22,46 @@ export default function LoginScreen() {
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
+  const checkServerAndSync = React.useCallback(async () => {
+    setIsInitialSyncing(true);
+    setServerCheckFailed(false);
+    try {
+      const statusRes = await serverFetch('/api/auth/status', { signal: safeTimeoutSignal(3500) });
+      if (statusRes.ok) {
+        const statusJson = await statusRes.json().catch(() => null);
+        if (statusJson && typeof statusJson.hasUsers === 'boolean') {
+          setServerHasUsers(statusJson.hasUsers);
+          if (statusJson.hasUsers) {
+            return;
+          }
+        }
+      } else if (statusRes.status !== 404 && statusRes.status !== 405) {
+        setServerCheckFailed(true);
+      }
+    } catch {
+      if (getAppExecutionMode() === 'client') {
+        setServerCheckFailed(true);
+      }
+    }
+    await initialTwoWaySync().catch(() => {});
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     // Fast safety timeout so UI never hangs waiting on initial sync over slow links
     const fallbackTimer = setTimeout(() => {
       if (mounted) setIsInitialSyncing(false);
-    }, 2500);
+    }, 3500);
 
-    initialTwoWaySync()
-      .catch(() => {})
-      .finally(() => {
-        clearTimeout(fallbackTimer);
-        if (mounted) setIsInitialSyncing(false);
-      });
+    checkServerAndSync().finally(() => {
+      clearTimeout(fallbackTimer);
+      if (mounted) setIsInitialSyncing(false);
+    });
     return () => {
       mounted = false;
       clearTimeout(fallbackTimer);
     };
-  }, []);
+  }, [checkServerAndSync]);
 
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -83,8 +107,16 @@ export default function LoginScreen() {
     }
   };
 
-  const isWaitingFirstSync = isInitialSyncing && (users === undefined || users.length === 0);
-  const isRawCleanFirstUser = !isWaitingFirstSync && users !== undefined && users.length === 0;
+  const isClientMode = getAppExecutionMode() === 'client';
+  const isWaitingFirstSync = isInitialSyncing && serverHasUsers === null && (users === undefined || users.length === 0);
+  // Only show First-Time Admin Setup when local DB is empty AND the central server is confirmed empty (not a fresh client!)
+  const isRawCleanFirstUser =
+    !isWaitingFirstSync &&
+    !isClientMode &&
+    serverHasUsers !== true &&
+    !serverCheckFailed &&
+    users !== undefined &&
+    users.length === 0;
 
   return (
     <div className="min-h-screen w-screen flex items-center justify-center bg-[#F5F5F7] px-4 py-8 relative overflow-hidden select-none font-sans" dir="rtl">
@@ -122,6 +154,25 @@ export default function LoginScreen() {
                 : 'ورود ایمن به حساب کاربری و تعیین سطح دسترسی'}
           </p>
         </div>
+
+        {/* Client Server Unreachable Notice */}
+        {serverCheckFailed && isClientMode && !error && (
+          <div className="mb-5 p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle size={15} className="shrink-0 text-amber-600" />
+              <span>ارتباط با سرور مرکزی برقرار نشد. لطفاً شبکه و آدرس سرور را بررسی کنید.</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                checkServerAndSync().finally(() => setIsInitialSyncing(false));
+              }}
+              className="shrink-0 px-2.5 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer"
+            >
+              تلاش مجدد
+            </button>
+          </div>
+        )}
 
         {/* Error Notification */}
         {error && (

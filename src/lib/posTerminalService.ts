@@ -1,4 +1,5 @@
 import { BankAccount } from './db';
+import { serverFetch } from './serverSync';
 
 export type IranianPosDriver =
   | 'auto'
@@ -74,7 +75,7 @@ export async function scanLanPosTerminals(customSubnetBase?: string): Promise<{
   discovered: DiscoveredPosCandidate[];
   error?: string;
 }> {
-  const res = await fetch('/api/pos-terminal/scan', {
+  const res = await serverFetch('/api/pos-terminal/scan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ customSubnetBase }),
@@ -93,7 +94,7 @@ export async function testPosTerminal(config: {
   port?: number;
   bridgeUrl?: string;
 }): Promise<{ ok: boolean; reachable: boolean; latencyMs?: number; message: string }> {
-  const res = await fetch('/api/pos-terminal/test', {
+  const res = await serverFetch('/api/pos-terminal/test', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -127,7 +128,7 @@ export async function dispatchAmountToBankPos(
     bank.posCurrencyUnit || 'rial'
   );
 
-  const res = await fetch('/api/pos-terminal/pay', {
+  const res = await serverFetch('/api/pos-terminal/pay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

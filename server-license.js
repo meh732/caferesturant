@@ -2,13 +2,14 @@ import crypto from 'crypto';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const MASTER_SALT = 'ARKA_ENTERPRISE_OFFLINE_SECRET_2026_HARDWARE_LOCK_#POS_SALT!';
+// Prefer server-side ARKA_LICENSE_SALT env var; fallback keeps existing activated production licenses valid
+const MASTER_SALT = (process.env.ARKA_LICENSE_SALT || '').trim() || 'ARKA_ENTERPRISE_OFFLINE_SECRET_2026_HARDWARE_LOCK_#POS_SALT!';
 const LICENSE_DATA_DIR = (process.env.ARKA_DATA_DIR || '').trim() || path.join(__dirname, 'data');
 const LICENSE_FILE_PATH = path.join(LICENSE_DATA_DIR, 'arka_server_license.json');
 
@@ -284,9 +285,21 @@ export function activateServerLicense(activationKey) {
 
   // 2. Permanently record in Windows Registry (persists even if app is completely uninstalled/reinstalled)
   if (os.platform() === 'win32') {
-    safeExec(`reg add "HKCU\\Software\\ArkaRestaurantPOS" /v LicenseKey /t REG_SZ /d "${cleanKey}" /f`);
-    safeExec(`reg add "HKCU\\Software\\ArkaRestaurantPOS" /v MachineId /t REG_SZ /d "${machineId}" /f`);
-    safeExec(`reg add "HKCU\\Software\\ArkaRestaurantPOS" /v ActivatedAt /t REG_SZ /d "${licensePayload.activatedAt}" /f`);
+    const regKey = 'HKCU\\Software\\ArkaRestaurantPOS';
+    const regWrites = [
+      ['LicenseKey', String(cleanKey)],
+      ['MachineId', String(machineId)],
+      ['ActivatedAt', String(licensePayload.activatedAt)]
+    ];
+    for (const [valName, valData] of regWrites) {
+      try {
+        execFileSync('reg', ['add', regKey, '/v', valName, '/t', 'REG_SZ', '/d', valData, '/f'], {
+          stdio: 'ignore',
+          timeout: 3000,
+          windowsHide: true
+        });
+      } catch {}
+    }
   }
 
   if (!savedAny) {

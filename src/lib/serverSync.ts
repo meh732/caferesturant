@@ -229,7 +229,28 @@ export function hasPendingServerSync(): boolean {
   return isPushing || pendingPushQueued || pushDebounceTimer !== null || hasPendingSyncOutboxItems();
 }
 
-const MASTER_SALT = 'ARKA_ENTERPRISE_OFFLINE_SECRET_2026_HARDWARE_LOCK_#POS_SALT!';
+// Session auth token stored only in sessionStorage (cleared immediately when the app/tab closes)
+const SERVER_AUTH_TOKEN_KEY = 'arka_server_auth_token';
+
+export function getServerAuthToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return sessionStorage.getItem(SERVER_AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setServerAuthToken(token: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!token) {
+      sessionStorage.removeItem(SERVER_AUTH_TOKEN_KEY);
+    } else {
+      sessionStorage.setItem(SERVER_AUTH_TOKEN_KEY, token);
+    }
+  } catch {}
+}
 
 /**
  * Safe AbortSignal timeout helper with 100% compatibility for older iOS Safari (iOS 12-15)
@@ -608,7 +629,15 @@ export function serverFetch(endpoint: string, init?: RequestInit): Promise<Respo
   const url = endpoint.startsWith('http://') || endpoint.startsWith('https://')
     ? endpoint
     : (base ? `${base}${path}` : path);
-  return fetch(url, init);
+  const token = getServerAuthToken();
+  if (!token) {
+    return fetch(url, init);
+  }
+  const headers = new Headers(init?.headers || {});
+  if (!headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  return fetch(url, { ...init, headers });
 }
 
 export interface UnifiedLicenseStatus {
@@ -678,61 +707,7 @@ function sha256BytesPureJS(msgBytes: Uint8Array): Uint8Array {
   return out;
 }
 
-function hmacSha256BytesPureJS(keyBytes: Uint8Array, messageBytes: Uint8Array): Uint8Array {
-  const blockSize = 64;
-  let k = keyBytes;
-  if (k.length > blockSize) {
-    k = sha256BytesPureJS(k);
-  }
-  const keyBlock = new Uint8Array(blockSize);
-  keyBlock.set(k);
-
-  const oKeyPad = new Uint8Array(blockSize + 32);
-  const iKeyPad = new Uint8Array(blockSize + messageBytes.length);
-  for (let i = 0; i < blockSize; i++) {
-    oKeyPad[i] = keyBlock[i] ^ 0x5c;
-    iKeyPad[i] = keyBlock[i] ^ 0x36;
-  }
-  iKeyPad.set(messageBytes, blockSize);
-  const innerHash = sha256BytesPureJS(iKeyPad);
-  oKeyPad.set(innerHash, blockSize);
-  return sha256BytesPureJS(oKeyPad);
-}
-
-export async function computeActivationKeyWeb(machineId: string): Promise<string> {
-  const cleanId = (machineId || '').trim().toUpperCase();
-  const enc = new TextEncoder();
-  const keyData = enc.encode(MASTER_SALT);
-  const msgData = enc.encode(`SERVER_LICENSE:${cleanId}`);
-
-  let hashBytes: Uint8Array;
-  if (typeof window !== 'undefined' && window.crypto && window.crypto.subtle) {
-    try {
-      const cryptoKey = await window.crypto.subtle.importKey(
-        'raw',
-        keyData,
-        { name: 'HMAC', hash: 'SHA-256' },
-        false,
-        ['sign']
-      );
-      const signatureBuf = await window.crypto.subtle.sign('HMAC', cryptoKey, msgData);
-      hashBytes = new Uint8Array(signatureBuf);
-    } catch {
-      hashBytes = hmacSha256BytesPureJS(keyData, msgData);
-    }
-  } else {
-    hashBytes = hmacSha256BytesPureJS(keyData, msgData);
-  }
-
-  const hex = Array.from(hashBytes).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-
-  const k1 = hex.slice(0, 4);
-  const k2 = hex.slice(6, 10);
-  const k3 = hex.slice(12, 16);
-  const k4 = hex.slice(18, 22);
-
-  return `ARKA-KEY-${k1}-${k2}-${k3}-${k4}`;
-}
+// License activation is verified strictly on the server (/api/license/activate) and native desktop Rust layer.
 
 async function getFallbackBrowserHardwareId(): Promise<string> {
   const cached = localStorage.getItem('arka_server_machine_id');
@@ -857,24 +832,13 @@ export async function fetchUnifiedLicenseStatus(): Promise<UnifiedLicenseStatus>
     };
   }
 
-  // 4. Standalone / Offline Localhost fallback (only for local standalone desktop testing)
+  // 4. Standalone / Offline Localhost fallback: never trust client-forged keys without server/native verification
   const fallbackId = await getFallbackBrowserHardwareId();
-  const savedKey = localStorage.getItem('arka_server_license_key');
-  let isActivated = false;
-  if (savedKey) {
-    try {
-      const expected = await computeActivationKeyWeb(fallbackId);
-      if (savedKey.trim().toUpperCase() === expected) {
-        isActivated = true;
-      }
-    } catch (e) {}
-  }
-
   return {
-    isActivated,
+    isActivated: false,
     machineId: fallbackId,
-    licenseKey: isActivated ? savedKey : null,
-    activatedAt: isActivated ? localStorage.getItem('arka_server_license_at') : null
+    licenseKey: null,
+    activatedAt: null
   };
 }
 
@@ -889,29 +853,24 @@ export async function activateUnifiedServerLicense(rawKey: string): Promise<{
   }
 
   const currentStatus = await fetchUnifiedLicenseStatus();
-  const expectedKey = await computeActivationKeyWeb(currentStatus.machineId);
-
-  if (cleanKey !== expectedKey) {
-    return {
-      success: false,
-      message: 'کد فعال‌سازی وارد شده با شناسه سخت‌افزاری این رایانه مطابقت ندارد. لطفاً شناسه سخت‌افزار همین سیستم را در keygen.html وارد نمایید.'
-    };
-  }
 
   // 1. If in Tauri, persist via native Rust command so arka_server_license.json is written on disk
+  let nativeVerified = false;
   if (isTauriNative()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('activate_server_license', { licenseKey: cleanKey });
+      nativeVerified = true;
     } catch (e) {
       console.warn('[License] Tauri invoke activate_server_license warning:', e);
     }
   }
 
-  // 2. Also send to HTTP backend (/api/license/activate) if reachable
+  // 2. Verify and activate authoritatively on HTTP backend (/api/license/activate)
   let serverMessage = 'سرور آرکا با موفقیت فعال‌سازی شد و روی این آدرس/سرور قفل گردید.';
   let resolvedMachineId = currentStatus.machineId;
   let resolvedActivatedAt = new Date().toISOString();
+  let serverVerified = false;
 
   try {
     const srvRes = await serverFetch('/api/license/activate', {
@@ -920,17 +879,17 @@ export async function activateUnifiedServerLicense(rawKey: string): Promise<{
       body: JSON.stringify({ licenseKey: cleanKey }),
       signal: safeTimeoutSignal(6000)
     });
-    if (srvRes.ok) {
-      const srvJson = await srvRes.json().catch(() => null);
-      if (srvJson && srvJson.success === false) {
+    const srvJson = await srvRes.json().catch(() => null);
+    if (!srvRes.ok || (srvJson && srvJson.success === false)) {
+      if (!nativeVerified) {
         return {
           success: false,
-          message: srvJson.message || 'کد فعال‌سازی توسط سرور پذیرفته نشد.'
+          message: srvJson?.message || 'کد فعال‌سازی وارد شده با شناسه سخت‌افزاری این سرور مطابقت ندارد.'
         };
       }
-      if (srvJson && srvJson.message) {
-        serverMessage = srvJson.message;
-      }
+    } else if (srvJson && srvJson.success === true) {
+      serverVerified = true;
+      if (srvJson.message) serverMessage = srvJson.message;
       if (srvJson?.data?.machineId || srvJson?.machineId) {
         resolvedMachineId = srvJson.data?.machineId || srvJson.machineId;
       }
@@ -940,6 +899,19 @@ export async function activateUnifiedServerLicense(rawKey: string): Promise<{
     }
   } catch (e) {
     console.warn('[License] /api/license/activate warning:', e);
+    if (!nativeVerified) {
+      return {
+        success: false,
+        message: 'عدم دسترسی به سرور جهت اعتبارسنجی کد فعال‌سازی. لطفاً اتصال شبکه را بررسی کنید.'
+      };
+    }
+  }
+
+  if (!serverVerified && !nativeVerified) {
+    return {
+      success: false,
+      message: 'اعتبارسنجی کد فعال‌سازی انجام نشد.'
+    };
   }
 
   localStorage.setItem('arka_server_license_key', cleanKey);
@@ -1201,6 +1173,7 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
   }
 
   let succeeded = false;
+  let stopRetryForAuth = false;
   try {
     const data = useFullExport
       ? await exportLocalDbTablesToData(targetTables)
@@ -1265,6 +1238,12 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
       }
       succeeded = true;
       return true;
+    } else if (res.status === 401 || res.status === 403) {
+      // Not authenticated yet or session expired: keep local mutations safely queued in outbox without retry storm
+      stopRetryForAuth = true;
+      pendingPushQueued = true;
+      persistSyncOutbox();
+      return false;
     } else {
       pendingPushQueued = true;
       pushRetryAttempt = Math.min(pushRetryAttempt + 1, 5);
@@ -1277,7 +1256,7 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
     persistSyncOutbox();
   } finally {
     isPushing = false;
-    if (pendingPushQueued) {
+    if (pendingPushQueued && !stopRetryForAuth) {
       const retryDelayMs =
         localMutationSeq !== seqAtStart
           ? 150
@@ -1698,9 +1677,12 @@ function setupLiveSseConnection() {
 let activeInitialSyncPromise: Promise<boolean> | null = null;
 
 // Initial sync on startup: pushes ONLY genuinely pending outbox mutations, then always pulls authoritative server DB
-export async function initialTwoWaySync(): Promise<boolean> {
+export async function initialTwoWaySync(options?: { forcePull?: boolean }): Promise<boolean> {
   if (isLocalDbIndependent()) return false;
-  if (activeInitialSyncPromise) return activeInitialSyncPromise;
+  if (activeInitialSyncPromise) {
+    if (!options?.forcePull) return activeInitialSyncPromise;
+    await activeInitialSyncPromise.catch(() => {});
+  }
 
   activeInitialSyncPromise = (async () => {
     try {
@@ -1831,6 +1813,11 @@ export async function startServerDbSync(customIntervalMs?: number): Promise<bool
       } else {
         pullServerDbIfNewer();
       }
+    });
+
+    window.addEventListener('arka_auth_logged_in', () => {
+      void initialTwoWaySync({ forcePull: true });
+      if (!eventSource) setupLiveSseConnection();
     });
 
     window.addEventListener('online', () => {

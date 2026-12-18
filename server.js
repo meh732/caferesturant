@@ -6,9 +6,11 @@ import path from 'path';
 import os from 'os';
 import fs from 'fs';
 import zlib from 'zlib';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { getHardwareFingerprint, checkServerLicenseStatus, activateServerLicense } from './server-license.js';
 import {
+  ALLOWED_TABLES,
   initPostgresStore,
   isPostgresActive,
   saveFullStateToPg,
@@ -177,19 +179,101 @@ function bindNodePortLive(targetPort) {
 }
 
 
-app.use(express.json({ limit: '150mb' }));
-app.use(express.text({ type: ['application/sql', 'text/plain', 'text/sql'], limit: '150mb' }));
-app.use(express.urlencoded({ extended: true, limit: '150mb' }));
+// Hide Express server fingerprint
+app.disable('x-powered-by');
 
-// CORS headers for LAN & cross-device access + capture verified public domain for Bot links
-app.use((req, res, next) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+// ------------------------------------------------------------------------------
+// Security Headers, Restricted CORS & Auth/Rate-Limit Utilities
+// ------------------------------------------------------------------------------
+const CONFIGURED_ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+function isAllowedCorsOrigin(origin, hostHeader) {
+  if (!origin) return false;
+  if (CONFIGURED_ALLOWED_ORIGINS.has(origin)) return true;
+  if (
+    origin === 'http://tauri.localhost' ||
+    origin === 'https://tauri.localhost' ||
+    origin.startsWith('tauri://') ||
+    origin.startsWith('arka://') ||
+    origin.startsWith('app://')
+  ) {
+    return true;
+  }
   try {
-    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-    const rawProto = String(req.headers['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http')).split(',')[0].trim().toLowerCase();
-    if (rawHost && /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) && (rawProto === 'http' || rawProto === 'https')) {
+    const parsed = new URL(origin);
+    const protocol = (parsed.protocol || '').toLowerCase();
+    const hostname = (parsed.hostname || '').toLowerCase();
+    // Desktop custom protocol schemes (Tauri v1/v2 & Electron)
+    if (protocol === 'tauri:' || protocol === 'arka:' || protocol === 'app:') {
+      return true;
+    }
+    if (hostname === 'tauri.localhost' || hostname.endsWith('.tauri.localhost')) {
+      return true;
+    }
+    // Same host as request
+    if (hostHeader) {
+      const reqHostOnly = String(hostHeader).split(',')[0].trim().toLowerCase();
+      if (parsed.host.toLowerCase() === reqHostOnly || hostname === reqHostOnly.split(':')[0]) {
+        return true;
+      }
+    }
+    // Loopback & RFC1918 private LAN addresses for POS tablets / desktop terminals
+    if (
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '::1' ||
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(hostname)
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function isLoopbackRemoteAddress(addr) {
+  const s = String(addr || '').trim();
+  return s === '127.0.0.1' || s === '::1' || s === '::ffff:127.0.0.1';
+}
+
+function shouldTrustProxyHeaders(req) {
+  const envVal = String(process.env.TRUST_PROXY || '').trim().toLowerCase();
+  if (envVal === '1' || envVal === 'true' || envVal === 'yes') return true;
+  if (envVal === '0' || envVal === 'false' || envVal === 'no') return false;
+  // Auto-trust only a local reverse proxy (e.g. Nginx on the same host)
+  return isLoopbackRemoteAddress(req?.socket?.remoteAddress);
+}
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+  const origin = req.headers.origin;
+  const trustProxy = shouldTrustProxyHeaders(req);
+  const hostHeader = (trustProxy && req.headers['x-forwarded-host']) || req.headers.host || '';
+  if (origin && isAllowedCorsOrigin(String(origin), hostHeader)) {
+    res.setHeader('Access-Control-Allow-Origin', String(origin));
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, DELETE');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Cache-Control, Pragma');
+  }
+
+  // Only update lastPublicBaseUrl from trusted reverse proxy or configured domain to block Host header poisoning
+  try {
+    const rawHost = String(hostHeader).split(',')[0].trim();
+    const rawProto = String((trustProxy && req.headers['x-forwarded-proto']) || (req.socket?.encrypted ? 'https' : 'http')).split(',')[0].trim().toLowerCase();
+    const configuredHost = customDomain ? isPublicTelegramSafeUrl(customDomain) : '';
+    const matchesConfigured = Boolean(configuredHost && rawHost && new URL(configuredHost).host.toLowerCase() === rawHost.toLowerCase());
+    if ((trustProxy || matchesConfigured) && rawHost && /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) && (rawProto === 'http' || rawProto === 'https')) {
       setLastPublicBaseUrl(`${rawProto}://${rawHost}`);
     }
   } catch {}
@@ -199,19 +283,481 @@ app.use((req, res, next) => {
   next();
 });
 
+const defaultJsonParser = express.json({ limit: '1mb' });
+const mediumJsonParser = express.json({ limit: '15mb' });
+const largeJsonParser = express.json({ limit: '150mb' });
+const largeTextParser = express.text({ type: ['application/sql', 'text/plain', 'text/sql'], limit: '150mb' });
+const defaultUrlencodedParser = express.urlencoded({ extended: true, limit: '1mb' });
+
+const LARGE_BODY_ROUTES = new Set([
+  '/api/db/sync',
+  '/api/db/restore/sql',
+  '/api/bot/bale/document',
+  '/api/bot/telegram/document',
+  '/api/network/menu',
+  '/api/settings'
+]);
+
+app.use((req, res, next) => {
+  const isWriteMethod = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+  if (isWriteMethod && LARGE_BODY_ROUTES.has(req.path)) {
+    const users = Array.isArray(serverDbState?.data?.users) ? serverDbState.data.users : [];
+    const authCtx = getAuthenticatedUser(req);
+    if (users.length > 0 && !authCtx) {
+      return res.status(401).json({
+        ok: false,
+        error: 'UNAUTHORIZED',
+        message: 'نشست کاربری معتبر نیست. لطفاً مجدداً وارد حساب کاربری شوید.'
+      });
+    }
+    if (req.path === '/api/db/sync' && authCtx && authCtx.user.role !== 'admin' && authCtx.user.role !== 'accountant') {
+      return mediumJsonParser(req, res, next);
+    }
+    return largeJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
+app.use((req, res, next) => {
+  if (req.method === 'POST' && req.path === '/api/db/restore/sql') {
+    const users = Array.isArray(serverDbState?.data?.users) ? serverDbState.data.users : [];
+    const authCtx = getAuthenticatedUser(req);
+    if (users.length > 0 && (!authCtx || authCtx.user.role !== 'admin')) {
+      return res.status(authCtx ? 403 : 401).json({
+        ok: false,
+        error: authCtx ? 'FORBIDDEN' : 'UNAUTHORIZED',
+        message: authCtx ? 'شما مجوز دسترسی به این عملیات را ندارید.' : 'نشست کاربری معتبر نیست.'
+      });
+    }
+    return largeTextParser(req, res, next);
+  }
+  return next();
+});
+app.use(defaultUrlencodedParser);
+
+function getClientIp(req) {
+  const remoteAddr = String(req?.socket?.remoteAddress || 'unknown').trim();
+  if (shouldTrustProxyHeaders(req) && req.headers['x-forwarded-for']) {
+    const parts = String(req.headers['x-forwarded-for'])
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    // Use rightmost hop appended by the trusted proxy rather than client-spoofable leftmost value
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return remoteAddr;
+}
+
+function createRateLimiter({ windowMs = 60_000, max = 30, message = 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.' } = {}) {
+  const buckets = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = getClientIp(req);
+    const entry = buckets.get(key);
+    if (!entry || now >= entry.resetAt) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      if (buckets.size > 2000) {
+        for (const [k, v] of buckets.entries()) {
+          if (now >= v.resetAt) buckets.delete(k);
+        }
+      }
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED', message });
+    }
+    return next();
+  };
+}
+
+const loginRateLimiter = createRateLimiter({ windowMs: 60_000, max: 15, message: 'تعداد تلاش‌های ورود بیش از حد مجاز است. یک دقیقه صبر کنید.' });
+const licenseRateLimiter = createRateLimiter({ windowMs: 60_000, max: 10 });
+const destructiveRateLimiter = createRateLimiter({ windowMs: 60_000, max: 8 });
+const portalRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const publicOrderRateLimiter = createRateLimiter({ windowMs: 60_000, max: 25 });
+const failedLoginBuckets = new Map(); // key -> { count, resetAt }
+
+function checkFailedLoginThrottle(ip, username) {
+  const now = Date.now();
+  const keys = [
+    { key: `ipuser:${ip}:${username}`, max: 8, windowMs: 60_000 },
+    { key: `user:${username}`, max: 40, windowMs: 5 * 60_000 }
+  ];
+  for (const { key, max } of keys) {
+    const entry = failedLoginBuckets.get(key);
+    if (entry && now < entry.resetAt && entry.count >= max) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recordFailedLogin(ip, username) {
+  const now = Date.now();
+  const keys = [
+    { key: `ipuser:${ip}:${username}`, windowMs: 60_000 },
+    { key: `user:${username}`, windowMs: 5 * 60_000 }
+  ];
+  for (const { key, windowMs } of keys) {
+    const entry = failedLoginBuckets.get(key);
+    if (!entry || now >= entry.resetAt) {
+      failedLoginBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    } else {
+      entry.count += 1;
+    }
+  }
+  if (failedLoginBuckets.size > 5000) {
+    for (const [k, v] of failedLoginBuckets.entries()) {
+      if (now >= v.resetAt) failedLoginBuckets.delete(k);
+    }
+  }
+}
+
+function clearFailedLogin(ip, username) {
+  failedLoginBuckets.delete(`ipuser:${ip}:${username}`);
+}
+
+const SENSITIVE_SETTINGS_KEYS = new Set([
+  'telegramBotToken',
+  'telegramChatId',
+  'telegramAdminChatIds',
+  'telegramBackupEnabled',
+  'baleBotToken',
+  'baleChatId',
+  'baleAdminChatIds',
+  'baleBackupEnabled',
+  'snappfoodApiKey',
+  'snappfoodUsername',
+  'snappfoodPassword',
+  'snappfoodClientId',
+  'snappfoodClientSecret',
+  'localServerPort',
+  'isActivated',
+  'licenseKey',
+  'customDomain'
+]);
+
+const PROTECTED_SETTINGS_SECRET_KEYS = new Set([
+  'telegramBotToken',
+  'telegramChatId',
+  'telegramAdminChatIds',
+  'telegramBackupEnabled',
+  'baleBotToken',
+  'baleChatId',
+  'baleAdminChatIds',
+  'baleBackupEnabled',
+  'snappfoodApiKey',
+  'snappfoodUsername',
+  'snappfoodPassword',
+  'snappfoodClientId',
+  'snappfoodClientSecret',
+  'licenseKey',
+  'customDomain'
+]);
+
+function stripDangerousKeys(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function redactSettingsSecretsForRole(settingsArr, role) {
+  if (!Array.isArray(settingsArr)) return settingsArr;
+  if (role === 'admin' || role === 'accountant') return settingsArr;
+  return settingsArr.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const copy = {};
+    for (const [k, v] of Object.entries(item)) {
+      if (PROTECTED_SETTINGS_SECRET_KEYS.has(k)) continue;
+      copy[k] = v;
+    }
+    return copy;
+  });
+}
+
+function isScryptHash(val) {
+  return typeof val === 'string' && val.startsWith('scrypt$') && val.split('$').length === 3;
+}
+
+function hashPasswordScrypt(plainPassword) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plainPassword), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordConstantTime(plainPassword, storedValue) {
+  const plain = String(plainPassword || '');
+  const stored = String(storedValue || '');
+  if (!plain || !stored) return false;
+  if (isScryptHash(stored)) {
+    const [, salt, hashHex] = stored.split('$');
+    if (!salt || !hashHex) return false;
+    try {
+      const derived = crypto.scryptSync(plain, salt, 64);
+      const expected = Buffer.from(hashHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+  // Legacy plaintext compatibility: constant-time compare before transparent upgrade on login
+  const a = Buffer.from(plain, 'utf8');
+  const b = Buffer.from(stored, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeUserRecord(user) {
+  if (!user || typeof user !== 'object') return user;
+  const { password, ...rest } = user;
+  return rest;
+}
+
+function sanitizeSettingsForPublic(s) {
+  if (!s || typeof s !== 'object') return null;
+  return {
+    id: s.id || 1,
+    restaurantName: s.restaurantName || '',
+    phone: s.phone || '',
+    address: s.address || '',
+    logoUrl: s.logoUrl || '',
+    currencyUnit: s.currencyUnit === 'rial' ? 'rial' : 'toman',
+    posCurrencyUnit: (s.posCurrencyUnit || s.currencyUnit) === 'rial' ? 'rial' : 'toman',
+    taxEnabled: Boolean(s.taxEnabled),
+    taxPercentage: Number(s.taxPercentage || 0),
+    localServerPort: s.localServerPort,
+    isActivated: s.isActivated
+  };
+}
+
+function isValidTelegramBotToken(token) {
+  return /^\d{5,15}:[A-Za-z0-9_-]{20,100}$/.test(String(token || '').trim());
+}
+
+function isValidBaleBotToken(token) {
+  return /^\d{3,15}:[A-Za-z0-9_-]{10,120}$/.test(String(token || '').trim());
+}
+
+function maskPhoneNumber(phone) {
+  const s = String(phone || '').trim();
+  if (s.length < 7) return s ? '***' : '';
+  return `${s.slice(0, 4)}****${s.slice(-3)}`;
+}
+
+function computeLowStockFromServerDb(data) {
+  const rawMaterials = Array.isArray(data?.rawMaterials) ? data.rawMaterials : [];
+  if (rawMaterials.length > 0) {
+    const warehouses = Array.isArray(data?.warehouses) ? data.warehouses : [];
+    const stocks = Array.isArray(data?.warehouseStocks) ? data.warehouseStocks : [];
+    const wasteWhIds = new Set(warehouses.filter((w) => w && w.type === 'waste').map((w) => Number(w.id)));
+    const stockTotals = new Map();
+    for (const s of stocks) {
+      if (!s) continue;
+      const whId = Number(s.warehouseId);
+      if (wasteWhIds.has(whId)) continue;
+      const matId = Number(s.materialId);
+      stockTotals.set(matId, (stockTotals.get(matId) || 0) + (Number(s.quantity) || 0));
+    }
+    return rawMaterials
+      .filter((m) => m && m.id !== undefined)
+      .map((m) => {
+        const cur = Math.round(((stockTotals.get(Number(m.id)) || 0) + Number.EPSILON) * 10000) / 10000;
+        const min = Number(m.minStockThreshold ?? m.minStock ?? 5);
+        return {
+          name: m.name || m.title || 'کالا',
+          unit: m.unit || 'عدد',
+          currentStock: cur,
+          minStock: min
+        };
+      })
+      .filter((it) => it.currentStock <= it.minStock);
+  }
+  const legacy = data?.inventoryItems || data?.ingredients || [];
+  return legacy
+    .filter((item) => Number(item.currentStock || item.stock || 0) <= Number(item.minStock || 5))
+    .map((item) => ({
+      name: item.name || item.title || 'کالا',
+      unit: item.unit || 'عدد',
+      currentStock: Number(item.currentStock || item.stock || 0),
+      minStock: Number(item.minStock || 5)
+    }));
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const activeSessions = new Map(); // token -> { userId, username, role, expiresAt }
+
+function extractBearerToken(req) {
+  const auth = String(req.headers.authorization || '').trim();
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+function getAuthenticatedUser(req) {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  const session = activeSessions.get(token);
+  if (!session) return null;
+  if (Date.now() >= session.expiresAt) {
+    activeSessions.delete(token);
+    return null;
+  }
+  const users = Array.isArray(serverDbState?.data?.users) ? serverDbState.data.users : [];
+  const user = users.find((u) => u && Number(u.id) === Number(session.userId));
+  if (!user || user.isActive === false) {
+    activeSessions.delete(token);
+    return null;
+  }
+  return { user, token };
+}
+
+function revokeSessionsForUser(userId) {
+  for (const [tok, sess] of activeSessions.entries()) {
+    if (Number(sess.userId) === Number(userId)) {
+      activeSessions.delete(tok);
+    }
+  }
+}
+
+function requireAuth(allowedRoles) {
+  return (req, res, next) => {
+    const users = Array.isArray(serverDbState?.data?.users) ? serverDbState.data.users : [];
+    // Allow first-time initial setup when no user account exists yet
+    if (users.length === 0) {
+      return next();
+    }
+    const authCtx = getAuthenticatedUser(req);
+    if (!authCtx) {
+      return res.status(401).json({
+        ok: false,
+        error: 'UNAUTHORIZED',
+        message: 'نشست کاربری معتبر نیست. لطفاً مجدداً وارد حساب کاربری شوید.'
+      });
+    }
+    if (Array.isArray(allowedRoles) && allowedRoles.length > 0 && !allowedRoles.includes(authCtx.user.role)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'FORBIDDEN',
+        message: 'شما مجوز دسترسی به این عملیات را ندارید.'
+      });
+    }
+    req.authUser = authCtx.user;
+    req.authToken = authCtx.token;
+    return next();
+  };
+}
+
+// Periodic cleanup of expired session tokens
+setInterval(() => {
+  const now = Date.now();
+  for (const [tok, sess] of activeSessions.entries()) {
+    if (now >= sess.expiresAt) activeSessions.delete(tok);
+  }
+}, 15 * 60 * 1000).unref?.();
+
+// Auth Endpoints (scrypt password verification + legacy plaintext auto-upgrade)
+app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
+  try {
+    const cleanUsername = String(req.body?.username || '').trim().toLowerCase();
+    const cleanPassword = String(req.body?.password || '').trim();
+    if (!cleanUsername || !cleanPassword) {
+      return res.status(400).json({ ok: false, message: 'لطفا نام کاربری و کلمه عبور را وارد کنید.' });
+    }
+
+    const clientIp = getClientIp(req);
+    if (!checkFailedLoginThrottle(clientIp, cleanUsername)) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED', message: 'تعداد تلاش‌های ناموفق برای این حساب بیش از حد مجاز است. کمی بعد دوباره تلاش کنید.' });
+    }
+
+    const users = Array.isArray(serverDbState?.data?.users) ? serverDbState.data.users : [];
+    const user = users.find((u) => u && String(u.username || '').trim().toLowerCase() === cleanUsername);
+    if (!user || !verifyPasswordConstantTime(cleanPassword, user.password)) {
+      recordFailedLogin(clientIp, cleanUsername);
+      return res.status(401).json({ ok: false, message: 'نام کاربری یا رمز عبور اشتباه است.' });
+    }
+    if (user.isActive === false) {
+      return res.status(403).json({ ok: false, message: 'این حساب کاربری غیرفعال شده است. با مدیر تماس بگیرید.' });
+    }
+    clearFailedLogin(clientIp, cleanUsername);
+
+    // Transparently upgrade legacy plaintext password to salted scrypt hash on successful login
+    if (!isScryptHash(user.password)) {
+      user.password = hashPasswordScrypt(cleanPassword);
+      user.updatedAt = new Date().toISOString();
+      serverDbState.version = (serverDbState.version || 0) + 1;
+      serverDbState.lastUpdated = Date.now();
+      await saveServerDb({ changedTables: { users } }).catch(() => {});
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    activeSessions.set(token, {
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+      expiresAt: Date.now() + SESSION_TTL_MS
+    });
+
+    return res.json({
+      ok: true,
+      token,
+      user: sanitizeUserRecord(user)
+    });
+  } catch (err) {
+    console.error('[Auth Login Error]', err);
+    return res.status(500).json({ ok: false, message: 'خطای سرور در احراز هویت.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractBearerToken(req);
+  if (token) activeSessions.delete(token);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/status', (req, res) => {
+  const users = Array.isArray(serverDbState?.data?.users) ? serverDbState.data.users : [];
+  const hasUsers = users.some((u) => u && u.isActive !== false);
+  res.json({
+    ok: true,
+    hasUsers,
+    requiresAuth: hasUsers
+  });
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const authCtx = getAuthenticatedUser(req);
+  if (!authCtx) {
+    return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+  }
+  res.json({ ok: true, user: sanitizeUserRecord(authCtx.user) });
+});
+
 // ------------------------------------------------------------------------------
 // Hardware-Locked Server License Endpoints
 // ------------------------------------------------------------------------------
 app.get('/api/license/status', (req, res) => {
   try {
     const status = checkServerLicenseStatus();
-    res.json(status);
+    const authCtx = getAuthenticatedUser(req);
+    const isAdminCaller = Boolean(authCtx && authCtx.user.role === 'admin');
+    res.json({
+      isActivated: Boolean(status.isActivated),
+      machineId: status.machineId,
+      activatedAt: status.activatedAt || null,
+      licenseKey: isAdminCaller ? (status.licenseKey || null) : null
+    });
   } catch (err) {
     res.status(500).json({ error: 'LICENSE_ERROR', message: err.message });
   }
 });
 
-app.post('/api/license/activate', (req, res) => {
+app.post('/api/license/activate', licenseRateLimiter, (req, res) => {
   try {
     const { licenseKey } = req.body || {};
     if (!licenseKey) {
@@ -247,6 +793,7 @@ app.use((req, res, next) => {
   // Always allow license check/activation endpoints, health/network info, and static icons/fonts
   if (
     reqPath.startsWith('/api/license') ||
+    reqPath.startsWith('/api/auth/') ||
     reqPath === '/api/health' ||
     reqPath === '/api/network/info' ||
     reqPath === '/activate.html' ||
@@ -574,7 +1121,23 @@ async function initializeDatabase() {
 // -----------------------------------------------------------------------------
 // Real-time Push Endpoint (SSE) - Instant notification to all connected clients
 // -----------------------------------------------------------------------------
+const MAX_TOTAL_SSE_CLIENTS = 150;
+const MAX_SSE_CLIENTS_PER_IP = 20;
+const sseClientIps = new WeakMap();
+
 app.get('/api/db/events', (req, res) => {
+  const clientIp = getClientIp(req);
+  if (sseClients.length >= MAX_TOTAL_SSE_CLIENTS) {
+    return res.status(429).json({ ok: false, error: 'TOO_MANY_CONNECTIONS' });
+  }
+  let ipCount = 0;
+  for (const c of sseClients) {
+    if (sseClientIps.get(c) === clientIp) ipCount++;
+  }
+  if (ipCount >= MAX_SSE_CLIENTS_PER_IP) {
+    return res.status(429).json({ ok: false, error: 'TOO_MANY_CONNECTIONS' });
+  }
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -584,6 +1147,7 @@ app.get('/api/db/events', (req, res) => {
   // Initial welcome event
   res.write(`data: ${JSON.stringify({ type: 'CONNECTED', version: serverDbState.version, timestamp: Date.now() })}\n\n`);
 
+  sseClientIps.set(res, clientIp);
   sseClients.push(res);
 
   // Keep connection alive with periodic heartbeat ping
@@ -595,15 +1159,26 @@ app.get('/api/db/events', (req, res) => {
     }
   }, 15000);
 
-  req.on('close', () => {
+  const cleanup = () => {
     clearInterval(heartbeat);
     sseClients = sseClients.filter(c => c !== res);
-  });
+  };
+  req.on('close', cleanup);
+  res.on('error', cleanup);
 });
 
 // Central DB Status & PostgreSQL Backup Endpoints
 app.get('/api/db/status', async (req, res) => {
   try {
+    const authCtx = getAuthenticatedUser(req);
+    if (!authCtx) {
+      const pgActive = isPostgresActive();
+      return res.json({
+        status: 'ok',
+        active: pgActive,
+        engine: pgActive ? 'postgresql' : 'json-fallback'
+      });
+    }
     const status = await getPgStatus(serverDbState);
     res.json({ status: 'ok', ...status });
   } catch (err) {
@@ -618,7 +1193,7 @@ app.get('/api/db/backup/json', async (req, res) => {
   });
 });
 
-app.get('/api/db/backup/sql', async (req, res) => {
+app.get('/api/db/backup/sql', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { sql, method, recordCount } = await generatePgSqlDump(serverDbState);
     if (isPostgresActive()) {
@@ -651,7 +1226,7 @@ app.get('/api/db/backup/sql', async (req, res) => {
   }
 });
 
-app.post('/api/db/restore/sql', async (req, res) => {
+app.post('/api/db/restore/sql', destructiveRateLimiter, requireAuth(['admin']), async (req, res) => {
   try {
     let sqlText = '';
     if (typeof req.body === 'string') {
@@ -702,7 +1277,7 @@ app.post('/api/db/restore/sql', async (req, res) => {
   }
 });
 
-app.post('/api/db/compact', async (req, res) => {
+app.post('/api/db/compact', requireAuth(['admin']), async (req, res) => {
   try {
     const beforeMemBytes = Buffer.byteLength(JSON.stringify(serverDbState.data || {}), 'utf-8');
     let compactedRecords = 0;
@@ -762,7 +1337,7 @@ app.post('/api/db/compact', async (req, res) => {
   }
 });
 
-app.post('/api/db/backup/snapshot', async (req, res) => {
+app.post('/api/db/backup/snapshot', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     if (!isPostgresActive()) {
       return res.json({ status: 'ok', engine: 'json-fallback', recorded: false });
@@ -785,15 +1360,25 @@ app.get('/api/db/version', (req, res) => {
   });
 });
 
-app.get('/api/db/sync', (req, res) => {
+app.get('/api/db/sync', requireAuth(), (req, res) => {
   const isRawClean = !!(serverDbState.data && serverDbState.data.isRawClean === true);
+  const callerRole = req.authUser?.role || 'cashier';
+  const safeData = { ...(serverDbState.data || {}) };
+  if (Array.isArray(safeData.users)) {
+    // Never transmit passwords (even hashed) back over sync payloads
+    safeData.users = safeData.users.map(sanitizeUserRecord);
+  }
+  if (Array.isArray(safeData.settings)) {
+    // Only admin & accountant receive bot tokens and integration credentials
+    safeData.settings = redactSettingsSecretsForRole(safeData.settings, callerRole);
+  }
   res.json({
     status: 'ok',
     version: serverDbState.version,
     lastUpdated: serverDbState.lastUpdated,
     storageEngine: isPostgresActive() ? 'postgresql' : 'json-fallback',
     isRawClean,
-    data: serverDbState.data || {}
+    data: safeData
   });
 });
 
@@ -804,15 +1389,126 @@ function runSerializedSyncWrite(task) {
   return next;
 }
 
-app.post('/api/db/sync', async (req, res) => {
+app.post('/api/db/sync', requireAuth(), async (req, res) => {
   try {
     const result = await runSerializedSyncWrite(async () => {
       const payload = req.body || {};
-      const clientData = payload.data || {};
-      const deleted = payload.deleted || {};
+      const clientData = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : {};
+      const deleted = payload.deleted && typeof payload.deleted === 'object' && !Array.isArray(payload.deleted) ? payload.deleted : {};
       const replaceAll = payload.replaceAll === true;
+      const hasExistingUsers = Array.isArray(serverDbState.data?.users) && serverDbState.data.users.length > 0;
+      const callerRole = req.authUser?.role || (hasExistingUsers ? 'cashier' : 'admin');
+      const isAdminCaller = !hasExistingUsers || callerRole === 'admin';
+      const isAdminOrAccountant = isAdminCaller || callerRole === 'accountant';
+
+      const makeForbidden = (code, msg) => {
+        const forbiddenErr = new Error(code);
+        forbiddenErr.statusCode = 403;
+        forbiddenErr.userMessage = msg;
+        return forbiddenErr;
+      };
+
+      if (replaceAll && !isAdminCaller) {
+        throw makeForbidden('FORBIDDEN_REPLACE_ALL', 'فقط مدیر کل مجاز به بازنویسی کامل دیتابیس است.');
+      }
 
       if (clientData && typeof clientData === 'object') {
+        // Protect existing user passwords & hash any newly provided plaintext passwords
+        const existingUsersArr = Array.isArray(serverDbState.data?.users) ? serverDbState.data.users : [];
+        const existingUsersById = new Map(
+          existingUsersArr
+            .filter((u) => u && u.id !== undefined)
+            .map((u) => [Number(u.id), u])
+        );
+
+        // Enforce strict RBAC on security-sensitive tables for non-admin callers
+        if (!isAdminCaller) {
+          if (Array.isArray(deleted.users) && deleted.users.length > 0) {
+            console.warn(`[SECURITY] Non-admin user ${req.authUser?.username} blocked from deleting users.`);
+            throw makeForbidden('FORBIDDEN_USERS_DELETE', 'فقط مدیر کل مجاز به حذف کاربران است.');
+          }
+          if (Array.isArray(deleted.settings) && deleted.settings.length > 0) {
+            console.warn(`[SECURITY] Non-admin user ${req.authUser?.username} blocked from deleting settings.`);
+            throw makeForbidden('FORBIDDEN_SETTINGS_DELETE', 'فقط مدیر کل مجاز به حذف تنظیمات است.');
+          }
+          if (Array.isArray(deleted.activityLogs) && deleted.activityLogs.length > 0) {
+            console.warn(`[SECURITY] Non-admin user ${req.authUser?.username} blocked from deleting activityLogs.`);
+            throw makeForbidden('FORBIDDEN_LOGS_DELETE', 'فقط مدیر کل مجاز به حذف لاگ فعالیت‌ها است.');
+          }
+          if (Array.isArray(clientData.users)) {
+            for (const incomingUser of clientData.users) {
+              if (!incomingUser || typeof incomingUser !== 'object') continue;
+              const prev = incomingUser.id !== undefined ? existingUsersById.get(Number(incomingUser.id)) : null;
+              if (!prev) {
+                console.warn(`[SECURITY] Non-admin user ${req.authUser?.username} blocked from creating a user via sync.`);
+                throw makeForbidden('FORBIDDEN_USERS_CREATE', 'فقط مدیر کل مجاز به افزودن کاربر جدید است.');
+              }
+              const incomingPass = typeof incomingUser.password === 'string' ? incomingUser.password.trim() : '';
+              const roleChanged = incomingUser.role !== undefined && String(incomingUser.role) !== String(prev.role);
+              const usernameChanged = incomingUser.username !== undefined && String(incomingUser.username).trim().toLowerCase() !== String(prev.username || '').trim().toLowerCase();
+              const activeChanged = incomingUser.isActive !== undefined && Boolean(incomingUser.isActive) !== Boolean(prev.isActive !== false);
+              const permsChanged = incomingUser.permissions !== undefined && JSON.stringify(incomingUser.permissions) !== JSON.stringify(prev.permissions);
+              const passChanged = Boolean(incomingPass && incomingPass !== prev.password);
+              if (roleChanged || usernameChanged || activeChanged || permsChanged || passChanged) {
+                console.warn(`[SECURITY] Non-admin user ${req.authUser?.username} blocked from modifying protected user fields (target id=${prev.id}).`);
+                throw makeForbidden('FORBIDDEN_USERS_MODIFY', 'فقط مدیر کل مجاز به تغییر نقش، رمز عبور یا دسترسی کاربران است.');
+              }
+            }
+          }
+          if (Array.isArray(clientData.settings) && clientData.settings.length > 0) {
+            const existingSetting = (Array.isArray(serverDbState.data?.settings) ? serverDbState.data.settings[0] : null) || {};
+            const cleanedSettings = [];
+            for (const rawSetting of clientData.settings) {
+              if (!rawSetting || typeof rawSetting !== 'object') continue;
+              const safeSetting = stripDangerousKeys(rawSetting);
+              for (const secKey of SENSITIVE_SETTINGS_KEYS) {
+                if (Object.prototype.hasOwnProperty.call(safeSetting, secKey)) {
+                  const incomingVal = safeSetting[secKey];
+                  const prevVal = existingSetting[secKey];
+                  // Reject explicit attempts by non-admins to tamper with secret bot tokens/credentials
+                  if (
+                    PROTECTED_SETTINGS_SECRET_KEYS.has(secKey) &&
+                    incomingVal !== undefined &&
+                    incomingVal !== null &&
+                    String(incomingVal) !== '' &&
+                    String(incomingVal) !== String(prevVal ?? '')
+                  ) {
+                    console.warn(`[SECURITY] Non-admin user ${req.authUser?.username} blocked from modifying setting "${secKey}".`);
+                    throw makeForbidden('FORBIDDEN_SETTINGS_MODIFY', 'فقط مدیر کل مجاز به تغییر تنظیمات امنیتی و ربات‌ها است.');
+                  }
+                  delete safeSetting[secKey];
+                }
+              }
+              cleanedSettings.push(safeSetting);
+            }
+            clientData.settings = cleanedSettings;
+          }
+        }
+        if (!isAdminOrAccountant) {
+          if (Array.isArray(deleted.fiscalYears) && deleted.fiscalYears.length > 0) {
+            console.warn(`[SECURITY] Role ${callerRole} blocked from deleting fiscalYears.`);
+            throw makeForbidden('FORBIDDEN_FISCAL_YEARS', 'فقط مدیر یا حسابدار مجاز به تغییر سال مالی است.');
+          }
+        }
+
+        const normalizeIncomingUsers = (incomingUsers) => {
+          if (!Array.isArray(incomingUsers)) return incomingUsers;
+          return incomingUsers.map((u) => {
+            if (!u || typeof u !== 'object') return u;
+            const clean = stripDangerousKeys(u);
+            const prev = clean.id !== undefined ? existingUsersById.get(Number(clean.id)) : null;
+            const rawPass = typeof clean.password === 'string' ? clean.password.trim() : '';
+            let finalPass = prev?.password || '';
+            if (rawPass) {
+              finalPass = isScryptHash(rawPass) ? rawPass : hashPasswordScrypt(rawPass);
+            }
+            if (clean.isActive === false && clean.id !== undefined) {
+              revokeSessionsForUser(clean.id);
+            }
+            return { ...clean, password: finalPass };
+          });
+        };
+
         if (replaceAll) {
           // Save a safety snapshot before full replace/restore
           if (isPostgresActive()) {
@@ -820,9 +1516,10 @@ app.post('/api/db/sync', async (req, res) => {
           }
           const replacedData = {};
           for (const [tableName, rows] of Object.entries(clientData)) {
-            if (tableName === 'isRawClean' || tableName === 'version' || tableName === 'exportedAt' || tableName === 'data' || tableName === 'storageEngine' || tableName === 'database') continue;
+            if (!ALLOWED_TABLES.has(tableName)) continue;
             if (Array.isArray(rows)) {
-              replacedData[tableName] = rows;
+              const sanitizedRows = rows.map((r) => (r && typeof r === 'object' ? stripDangerousKeys(r) : r));
+              replacedData[tableName] = tableName === 'users' ? normalizeIncomingUsers(sanitizedRows) : sanitizedRows;
             }
           }
           serverDbState.data = replacedData;
@@ -833,17 +1530,27 @@ app.post('/api/db/sync', async (req, res) => {
           broadcastDbChange();
         } else {
           const allTableNames = new Set([
-            ...Object.keys(serverDbState.data || {}),
             ...Object.keys(clientData),
             ...Object.keys(deleted)
           ]);
           const changedTables = {};
 
           for (const tableName of allTableNames) {
-            if (tableName === 'isRawClean') continue;
-            const incomingTable = clientData[tableName];
+            if (!ALLOWED_TABLES.has(tableName)) continue;
+            // Non-admins never mutate users table; non-admin/non-accountant never mutate fiscalYears
+            if (tableName === 'users' && !isAdminCaller) continue;
+            if (tableName === 'fiscalYears' && !isAdminOrAccountant) continue;
+
+            const rawIncoming = Array.isArray(clientData[tableName])
+              ? clientData[tableName].map((r) => (r && typeof r === 'object' ? stripDangerousKeys(r) : r))
+              : clientData[tableName];
+            const incomingTable = tableName === 'users' ? normalizeIncomingUsers(rawIncoming) : rawIncoming;
             const existingTable = serverDbState.data[tableName] || [];
-            const deletedIds = deleted[tableName] || [];
+            const deletedIds = Array.isArray(deleted[tableName]) ? deleted[tableName] : [];
+
+            if (tableName === 'users' && deletedIds.length > 0) {
+              for (const delId of deletedIds) revokeSessionsForUser(delId);
+            }
 
             // If client sent table or deletions, merge them
             if (Array.isArray(incomingTable) || deletedIds.length > 0) {
@@ -857,10 +1564,12 @@ app.post('/api/db/sync', async (req, res) => {
             delete serverDbState.data.isRawClean;
           }
 
-          serverDbState.version = (serverDbState.version || 0) + 1;
-          serverDbState.lastUpdated = Date.now();
-          await saveServerDb({ changedTables, deletedMap: deleted });
-          broadcastDbChange();
+          if (Object.keys(changedTables).length > 0) {
+            serverDbState.version = (serverDbState.version || 0) + 1;
+            serverDbState.lastUpdated = Date.now();
+            await saveServerDb({ changedTables, deletedMap: deleted });
+            broadcastDbChange();
+          }
         }
       }
 
@@ -875,12 +1584,20 @@ app.post('/api/db/sync', async (req, res) => {
 
     res.json(result);
   } catch (err) {
+    if (err && err.statusCode === 403) {
+      return res.status(403).json({
+        ok: false,
+        error: 'FORBIDDEN',
+        message: err.userMessage || 'شما مجوز انجام این عملیات را ندارید.'
+      });
+    }
     res.status(500).json({ error: 'Failed to sync database', details: String(err) });
   }
 });
 
-app.post('/api/db/reset', async (req, res) => {
+app.post('/api/db/reset', destructiveRateLimiter, requireAuth(['admin']), async (req, res) => {
   try {
+    activeSessions.clear();
     await runSerializedSyncWrite(async () => {
       if (isPostgresActive()) {
         await recordPgBackupSnapshot('pre_reset_safety', serverDbState).catch(() => {});
@@ -1007,7 +1724,7 @@ app.get('/api/server/port', (req, res) => {
   });
 });
 
-app.post('/api/server/port', async (req, res) => {
+app.post('/api/server/port', requireAuth(['admin']), async (req, res) => {
   try {
     const rawPort = req.body?.port;
     const newPort = Number(rawPort);
@@ -1077,7 +1794,7 @@ app.get('/api/network/menu', (req, res) => {
   });
 });
 
-app.post('/api/network/menu', async (req, res) => {
+app.post('/api/network/menu', requireAuth(['admin', 'stock', 'accountant']), async (req, res) => {
   try {
     const result = await runSerializedSyncWrite(async () => {
       const body = req.body || {};
@@ -1137,25 +1854,27 @@ app.post('/api/network/menu', async (req, res) => {
 app.get('/api/settings', (req, res) => {
   const settingsList = serverDbState.data.settings || [];
   const activeSettings = settingsList.length > 0 ? settingsList[0] : null;
+  const authCtx = getAuthenticatedUser(req);
+  const canViewSecrets = Boolean(authCtx && (authCtx.user.role === 'admin' || authCtx.user.role === 'accountant'));
   res.json({
     status: 'ok',
-    settings: activeSettings
+    settings: canViewSecrets ? activeSettings : sanitizeSettingsForPublic(activeSettings)
   });
 });
 
-app.post('/api/settings', (req, res) => {
+app.post('/api/settings', requireAuth(['admin']), (req, res) => {
   try {
     const incoming = req.body || {};
-    if (!incoming || typeof incoming !== 'object') {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
       return res.status(400).json({ error: 'Invalid settings payload' });
     }
 
     const existingList = Array.isArray(serverDbState.data.settings) ? serverDbState.data.settings : [];
-    const existingMerged = existingList.reduce((acc, item) => ({ ...acc, ...(item || {}) }), {});
+    const existingMerged = existingList.reduce((acc, item) => ({ ...acc, ...stripDangerousKeys(item || {}) }), {});
 
     const finalSettings = {
       ...existingMerged,
-      ...incoming,
+      ...stripDangerousKeys(incoming),
       id: 1,
       updatedAt: new Date().toISOString()
     };
@@ -1184,11 +1903,14 @@ app.post('/api/settings', (req, res) => {
 // -----------------------------------------------------------------------------
 
 // Bale - Test Bot Token
-app.post('/api/bot/bale/test', async (req, res) => {
+app.post('/api/bot/bale/test', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { token } = req.body || {};
     if (!token) return res.status(400).json({ ok: false, error: 'توکن ربات بله الزامی است.' });
     const cleanToken = String(token).trim();
+    if (!isValidBaleBotToken(cleanToken)) {
+      return res.status(400).json({ ok: false, error: 'فرمت توکن ربات بله نامعتبر است.' });
+    }
 
     const response = await fetch(`https://tapi.bale.ai/bot${cleanToken}/getMe`);
     const data = await response.json().catch(() => null);
@@ -1213,7 +1935,7 @@ app.post('/api/bot/bale/test', async (req, res) => {
 });
 
 // Bale - Send Message
-app.post('/api/bot/bale/send', async (req, res) => {
+app.post('/api/bot/bale/send', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { token, chatId, text } = req.body || {};
     if (!token || !chatId || !text) {
@@ -1221,6 +1943,12 @@ app.post('/api/bot/bale/send', async (req, res) => {
     }
     const cleanToken = String(token).trim();
     const cleanChatId = String(chatId).trim();
+    if (!isValidBaleBotToken(cleanToken)) {
+      return res.status(400).json({ ok: false, error: 'فرمت توکن ربات بله نامعتبر است.' });
+    }
+    if (!/^-?\d{4,20}$/.test(cleanChatId) && !/^@[A-Za-z0-9_]{4,64}$/.test(cleanChatId)) {
+      return res.status(400).json({ ok: false, error: 'شناسه چت بله نامعتبر است.' });
+    }
 
     const response = await fetch(`https://tapi.bale.ai/bot${cleanToken}/sendMessage`, {
       method: 'POST',
@@ -1249,7 +1977,7 @@ app.post('/api/bot/bale/send', async (req, res) => {
 });
 
 // Bale - Send Document (Backup File)
-app.post('/api/bot/bale/document', async (req, res) => {
+app.post('/api/bot/bale/document', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { token, chatId, fileContent, fileContentBase64, fileName, caption } = req.body || {};
     if (!token || !chatId || (!fileContent && !fileContentBase64)) {
@@ -1257,6 +1985,12 @@ app.post('/api/bot/bale/document', async (req, res) => {
     }
     const cleanToken = String(token).trim();
     const cleanChatId = String(chatId).trim();
+    if (!isValidBaleBotToken(cleanToken)) {
+      return res.status(400).json({ ok: false, error: 'فرمت توکن ربات بله نامعتبر است.' });
+    }
+    if (!/^-?\d{4,20}$/.test(cleanChatId) && !/^@[A-Za-z0-9_]{4,64}$/.test(cleanChatId)) {
+      return res.status(400).json({ ok: false, error: 'شناسه چت بله نامعتبر است.' });
+    }
 
     const safeName = String(fileName || 'ArkaPos_PostgreSQL_Backup.sql.gz');
     const lowerName = safeName.toLowerCase();
@@ -1297,11 +2031,14 @@ app.post('/api/bot/bale/document', async (req, res) => {
 });
 
 // Telegram - Test Bot Token
-app.post('/api/bot/telegram/test', async (req, res) => {
+app.post('/api/bot/telegram/test', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { token } = req.body || {};
     if (!token) return res.status(400).json({ ok: false, error: 'توکن ربات تلگرام الزامی است.' });
     const cleanToken = String(token).trim();
+    if (!isValidTelegramBotToken(cleanToken)) {
+      return res.status(400).json({ ok: false, error: 'فرمت توکن ربات تلگرام نامعتبر است.' });
+    }
 
     const response = await fetch(`https://api.telegram.org/bot${cleanToken}/getMe`);
     const data = await response.json().catch(() => null);
@@ -1326,7 +2063,7 @@ app.post('/api/bot/telegram/test', async (req, res) => {
 });
 
 // Telegram - Send Message
-app.post('/api/bot/telegram/send', async (req, res) => {
+app.post('/api/bot/telegram/send', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { token, chatId, text } = req.body || {};
     if (!token || !chatId || !text) {
@@ -1334,6 +2071,12 @@ app.post('/api/bot/telegram/send', async (req, res) => {
     }
     const cleanToken = String(token).trim();
     const cleanChatId = String(chatId).trim();
+    if (!isValidTelegramBotToken(cleanToken)) {
+      return res.status(400).json({ ok: false, error: 'فرمت توکن ربات تلگرام نامعتبر است.' });
+    }
+    if (!/^-?\d{4,20}$/.test(cleanChatId) && !/^@[A-Za-z0-9_]{4,64}$/.test(cleanChatId)) {
+      return res.status(400).json({ ok: false, error: 'شناسه چت تلگرام نامعتبر است.' });
+    }
 
     const response = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
       method: 'POST',
@@ -1363,7 +2106,7 @@ app.post('/api/bot/telegram/send', async (req, res) => {
 });
 
 // Telegram - Send Document (Backup File)
-app.post('/api/bot/telegram/document', async (req, res) => {
+app.post('/api/bot/telegram/document', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const { token, chatId, fileContent, fileContentBase64, fileName, caption } = req.body || {};
     if (!token || !chatId || (!fileContent && !fileContentBase64)) {
@@ -1371,6 +2114,12 @@ app.post('/api/bot/telegram/document', async (req, res) => {
     }
     const cleanToken = String(token).trim();
     const cleanChatId = String(chatId).trim();
+    if (!isValidTelegramBotToken(cleanToken)) {
+      return res.status(400).json({ ok: false, error: 'فرمت توکن ربات تلگرام نامعتبر است.' });
+    }
+    if (!/^-?\d{4,20}$/.test(cleanChatId) && !/^@[A-Za-z0-9_]{4,64}$/.test(cleanChatId)) {
+      return res.status(400).json({ ok: false, error: 'شناسه چت تلگرام نامعتبر است.' });
+    }
 
     const safeName = String(fileName || 'ArkaPos_PostgreSQL_Backup.sql.gz');
     const lowerName = safeName.toLowerCase();
@@ -1414,13 +2163,17 @@ app.post('/api/bot/telegram/document', async (req, res) => {
 });
 
 // 3. Orders API (Unified with serverDbState)
-app.get('/api/network/orders', (req, res) => {
+app.get('/api/network/orders', requireAuth(), (req, res) => {
   res.json(serverDbState.data.networkOrders || []);
 });
 
-app.post('/api/network/orders', async (req, res) => {
-  const orderData = req.body;
-  if (!orderData || typeof orderData !== 'object') return res.status(400).json({ error: 'Missing order data' });
+app.post('/api/network/orders', publicOrderRateLimiter, async (req, res) => {
+  const rawOrder = req.body;
+  if (!rawOrder || typeof rawOrder !== 'object' || Array.isArray(rawOrder)) {
+    return res.status(400).json({ error: 'Missing order data' });
+  }
+  const orderData = stripDangerousKeys(rawOrder);
+  const isStaff = Boolean(getAuthenticatedUser(req));
 
   const normLookup = (val) => {
     if (!val) return '';
@@ -1433,12 +2186,36 @@ app.post('/api/network/orders', async (req, res) => {
       .trim();
   };
 
+  if (Array.isArray(orderData.items) && orderData.items.length > 100) {
+    return res.status(400).json({ error: 'تعداد اقلام سفارش بیش از حد مجاز است.' });
+  }
+  if (orderData.subtotal !== undefined && (!Number.isFinite(Number(orderData.subtotal)) || Number(orderData.subtotal) < 0)) {
+    return res.status(400).json({ error: 'مبلغ سفارش نامعتبر است.' });
+  }
+  if (orderData.total !== undefined && (!Number.isFinite(Number(orderData.total)) || Number(orderData.total) < 0)) {
+    return res.status(400).json({ error: 'جمع کل سفارش نامعتبر است.' });
+  }
+
   orderData.id = orderData.id || Date.now();
   orderData.createdAt = orderData.createdAt || new Date().toISOString();
-  orderData.status = orderData.status || 'pending';
+  if (typeof orderData.customerName === 'string') orderData.customerName = orderData.customerName.slice(0, 100);
+  if (typeof orderData.notes === 'string') orderData.notes = orderData.notes.slice(0, 500);
+  if (typeof orderData.tableTitle === 'string') orderData.tableTitle = orderData.tableTitle.slice(0, 80);
+
+  if (!isStaff) {
+    // Public unauthenticated orders can NEVER self-approve or mark themselves completed
+    orderData.status = 'pending';
+    delete orderData.completedOrderId;
+    delete orderData.completedInvoiceNumber;
+    delete orderData.acceptedAt;
+    delete orderData.completedAt;
+    if (orderData.source === 'waiter_tablet') orderData.source = 'qr_menu';
+  } else {
+    orderData.status = orderData.status || 'pending';
+  }
 
   // Server-side safeguard: only verified/approved club members may place a club-debt ('credit') order from the digital menu
-  if (orderData.paymentMethod === 'credit' && orderData.source !== 'waiter_tablet') {
+  if (orderData.paymentMethod === 'credit' && (!isStaff || orderData.source !== 'waiter_tablet')) {
     const customers = Array.isArray(serverDbState.data.customers) ? serverDbState.data.customers : [];
     const normPhone = normLookup(orderData.customerPhone);
     const normSub = normLookup(orderData.customerSubscriptionCode);
@@ -1460,6 +2237,9 @@ app.post('/api/network/orders', async (req, res) => {
     (o) => (orderData.tempId && o.tempId === orderData.tempId) || (orderData.id && o.id === orderData.id)
   );
   if (existingIdx >= 0) {
+    if (!isStaff) {
+      return res.status(409).json({ error: 'ORDER_ID_EXISTS', message: 'شناسه سفارش تکراری است.' });
+    }
     serverDbState.data.networkOrders[existingIdx] = { ...serverDbState.data.networkOrders[existingIdx], ...orderData };
   } else {
     serverDbState.data.networkOrders.unshift(orderData);
@@ -1494,6 +2274,7 @@ app.post('/api/network/orders', async (req, res) => {
       isRead: false,
       createdAt: orderData.createdAt
     });
+    serverDbState.data.systemNotifications = capEphemeralTableRows('systemNotifications', serverDbState.data.systemNotifications);
   }
 
   serverDbState.version = (serverDbState.version || 0) + 1;
@@ -1509,7 +2290,7 @@ app.post('/api/network/orders', async (req, res) => {
   res.status(201).json({ status: 'ok', order: orderData });
 });
 
-app.post('/api/network/orders/status', async (req, res) => {
+app.post('/api/network/orders/status', requireAuth(), async (req, res) => {
   const {
     id,
     tempId,
@@ -1520,6 +2301,10 @@ app.post('/api/network/orders/status', async (req, res) => {
     customerPhone,
     customerSubscriptionCode
   } = req.body || {};
+  const allowedStatuses = new Set(['pending', 'accepted', 'rejected', 'completed']);
+  if (!allowedStatuses.has(String(status || ''))) {
+    return res.status(400).json({ ok: false, error: 'INVALID_STATUS', message: 'وضعیت سفارش نامعتبر است.' });
+  }
   if (Array.isArray(serverDbState.data.networkOrders)) {
     const found = serverDbState.data.networkOrders.find(
       (o) =>
@@ -1568,14 +2353,21 @@ app.post('/api/network/orders/status', async (req, res) => {
 });
 
 // 4. Waiter Call API (Unified with serverDbState)
-app.get('/api/network/waiter-call', (req, res) => {
+app.get('/api/network/waiter-call', requireAuth(), (req, res) => {
   res.json(serverDbState.data.waiterCalls || []);
 });
 
-app.post('/api/network/waiter-call', (req, res) => {
-  const callData = req.body || {};
-  callData.id = Date.now();
-  callData.createdAt = new Date().toISOString();
+app.post('/api/network/waiter-call', publicOrderRateLimiter, (req, res) => {
+  const raw = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const tableNumber = Number.isFinite(Number(raw.tableNumber)) ? Math.max(0, Math.min(9999, Math.trunc(Number(raw.tableNumber)))) : 0;
+  const callData = {
+    id: Date.now(),
+    tableNumber,
+    tableTitle: String(raw.tableTitle || `میز ${tableNumber || 1}`).slice(0, 80),
+    note: String(raw.note || '').slice(0, 300),
+    status: 'pending',
+    createdAt: new Date().toISOString()
+  };
 
   if (!Array.isArray(serverDbState.data.waiterCalls)) {
     serverDbState.data.waiterCalls = [];
@@ -1587,14 +2379,14 @@ app.post('/api/network/waiter-call', (req, res) => {
 
   serverDbState.version = (serverDbState.version || 0) + 1;
   serverDbState.lastUpdated = Date.now();
-  saveServerDb();
+  saveServerDb({ changedTables: { waiterCalls: serverDbState.data.waiterCalls } }).catch(() => {});
   broadcastDbChange();
 
   res.status(201).json({ status: 'ok' });
 });
 
 // 5. Customer Club Portal API (Live Wallet, Credit Debt, Default Discount, Invoices & Requests over LAN/Web)
-app.get('/api/network/customer-portal', (req, res) => {
+app.get('/api/network/customer-portal', portalRateLimiter, (req, res) => {
   const norm = (val) => {
     if (!val) return '';
     const fa = '۰۱۲۳۴۵۶۷۸۹';
@@ -1611,7 +2403,7 @@ app.get('/api/network/customer-portal', (req, res) => {
   };
 
   const q = norm(req.query.q);
-  if (!q) return res.status(400).json({ error: 'Missing query parameter q' });
+  if (!q || q.length < 2) return res.status(400).json({ error: 'Invalid query parameter q' });
 
   const customers = serverDbState.data.customers || [];
   const customer = customers.find(
@@ -1668,12 +2460,13 @@ app.get('/api/network/customer-portal', (req, res) => {
     .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
   const creditDebt = Math.max(0, Math.round(creditOrdersTotal - creditSettledTotal));
 
+  const isPortalAuthed = Boolean(getAuthenticatedUser(req));
   const safeCustomer = {
     id: customer.id,
     name: customer.name || '',
-    phone: customer.phone || '',
+    phone: isPortalAuthed ? (customer.phone || '') : maskPhoneNumber(customer.phone),
     subscriptionCode: customer.subscriptionCode || '',
-    address: customer.address || '',
+    address: isPortalAuthed ? (customer.address || '') : '',
     tier: customer.tier || 'bronze',
     walletBalance: Number(customer.walletBalance || 0),
     loyaltyPoints: Number(customer.loyaltyPoints || 0),
@@ -1695,10 +2488,20 @@ app.get('/api/network/customer-portal', (req, res) => {
   });
 });
 
-app.post('/api/network/customer-portal/request', async (req, res) => {
+app.post('/api/network/customer-portal/request', portalRateLimiter, async (req, res) => {
   try {
-    const body = req.body || {};
-    const { type, subscriptionCode, phone, name, amount, trackingCode, note } = body;
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const type = body.type === 'wallet_topup' ? 'wallet_topup' : 'order_request';
+    const subscriptionCode = String(body.subscriptionCode || '').trim().slice(0, 32);
+    const phone = String(body.phone || '').trim().slice(0, 24);
+    const name = String(body.name || '').trim().slice(0, 100);
+    const trackingCode = String(body.trackingCode || '').trim().slice(0, 64);
+    const note = String(body.note || '').trim().slice(0, 400);
+    const numericAmount = Number(body.amount || 0);
+
+    if (type === 'wallet_topup' && (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 500_000_000)) {
+      return res.status(400).json({ ok: false, error: 'مبلغ شارژ نامعتبر است.' });
+    }
 
     if (!Array.isArray(serverDbState.data.systemNotifications)) {
       serverDbState.data.systemNotifications = [];
@@ -1711,7 +2514,7 @@ app.post('/api/network/customer-portal/request', async (req, res) => {
 
     const notifMsg =
       type === 'wallet_topup'
-        ? `${name || 'مشترک'} (${phone || ''}) درخواست شارژ کیف پول به مبلغ ${Number(amount || 0).toLocaleString('fa-IR')} تومان ثبت کرد.${trackingCode ? ` کد پیگیری: ${trackingCode}` : ''}`
+        ? `${name || 'مشترک'} (${phone || ''}) درخواست شارژ کیف پول به مبلغ ${numericAmount.toLocaleString('fa-IR')} تومان ثبت کرد.${trackingCode ? ` کد پیگیری: ${trackingCode}` : ''}`
         : `${name || 'مشترک'} درخواست سفارش جدید ثبت نمود.`;
 
     serverDbState.data.systemNotifications.unshift({
@@ -1724,16 +2527,17 @@ app.post('/api/network/customer-portal/request', async (req, res) => {
       isRead: false,
       createdAt: new Date().toISOString()
     });
+    serverDbState.data.systemNotifications = capEphemeralTableRows('systemNotifications', serverDbState.data.systemNotifications);
 
     serverDbState.version = (serverDbState.version || 0) + 1;
     serverDbState.lastUpdated = Date.now();
-    saveServerDb();
+    saveServerDb({ changedTables: { systemNotifications: serverDbState.data.systemNotifications } }).catch(() => {});
     broadcastDbChange();
 
     // Forward notification to configured Telegram & Bale bots (ALL configured admins)
     const activeSettings = (serverDbState.data.settings || [])[0];
     if (activeSettings) {
-      const botText = `💳 <b>${notifTitle}</b>\n👤 نام: ${name || '-'}\n📱 موبایل: ${phone || '-'}\n🔢 کد اشتراک: #${subscriptionCode || '-'}\n💰 مبلغ: ${Number(amount || 0).toLocaleString('fa-IR')} تومان\n🧾 کد پیگیری: ${trackingCode || '-'}\n📝 توضیحات: ${note || '-'}`;
+      const botText = `💳 <b>${escapeTelegramHtml(notifTitle)}</b>\n👤 نام: ${escapeTelegramHtml(name || '-')}\n📱 موبایل: ${escapeTelegramHtml(phone || '-')}\n🔢 کد اشتراک: #${escapeTelegramHtml(subscriptionCode || '-')}\n💰 مبلغ: ${numericAmount.toLocaleString('fa-IR')} تومان\n🧾 کد پیگیری: ${escapeTelegramHtml(trackingCode || '-')}\n📝 توضیحات: ${escapeTelegramHtml(note || '-')}`;
       
       // Notify all Bale admins
       if (activeSettings.baleBotToken) {
@@ -1980,7 +2784,7 @@ async function dispatchServerAutoBackup(isManual = false, targetChatId = null, t
   const engineLabel = pgActive ? '🐘 PostgreSQL (تراکنشی ACID)' : '🐘 PostgreSQL SQL Dump';
 
   const caption = `💾 <b>فایل پشتیبان فشرده PostgreSQL آرکا (.sql.gz)</b>\n\n` +
-    `🏢 مجموعه: <b>${restaurantName}</b>\n` +
+    `🏢 مجموعه: <b>${escapeTelegramHtml(restaurantName)}</b>\n` +
     `🗄 موتور دیتابیس: <b>${engineLabel}</b>\n` +
     `📄 فرمت فایل: <code>PostgreSQL SQL Gzip (.sql.gz)</code>\n` +
     `📅 زمان تهیه: <code>${jalaliStr}</code>\n` +
@@ -2049,7 +2853,7 @@ async function dispatchServerAutoBackup(isManual = false, targetChatId = null, t
 }
 
 // REST endpoint for manual or client-triggered bot backup
-app.post('/api/bot/backup/dispatch', async (req, res) => {
+app.post('/api/bot/backup/dispatch', requireAuth(['admin', 'accountant']), async (req, res) => {
   try {
     const result = await dispatchServerAutoBackup(true);
     res.json(result);
@@ -2065,7 +2869,7 @@ app.get('/api/pos-terminal/drivers', (req, res) => {
   res.json({ ok: true, drivers: IRANIAN_POS_DRIVERS });
 });
 
-app.post('/api/pos-terminal/test', async (req, res) => {
+app.post('/api/pos-terminal/test', requireAuth(['admin', 'cashier', 'accountant']), async (req, res) => {
   try {
     const result = await testPosTerminalConnection(req.body || {});
     res.status(result.ok ? 200 : 200).json(result);
@@ -2074,7 +2878,7 @@ app.post('/api/pos-terminal/test', async (req, res) => {
   }
 });
 
-app.post('/api/pos-terminal/scan', async (req, res) => {
+app.post('/api/pos-terminal/scan', requireAuth(['admin', 'cashier', 'accountant']), async (req, res) => {
   try {
     const result = await scanLanPosTerminals({ customSubnetBase: req.body?.customSubnetBase });
     res.json(result);
@@ -2083,7 +2887,7 @@ app.post('/api/pos-terminal/scan', async (req, res) => {
   }
 });
 
-app.post('/api/pos-terminal/pay', async (req, res) => {
+app.post('/api/pos-terminal/pay', requireAuth(['admin', 'cashier', 'accountant']), async (req, res) => {
   try {
     const result = await sendAmountToPosTerminal(req.body || {});
     res.json(result);
@@ -2357,7 +3161,7 @@ async function handleBotIncoming({
 
       const salesReport =
         `📊 <b>گزارش فروش امروز (${todayJalaliDate})</b>\n` +
-        `🏢 <b>مجموعه:</b> ${restaurantName}\n` +
+        `🏢 <b>مجموعه:</b> ${escapeTelegramHtml(restaurantName)}\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
         `🧾 <b>تعداد کل فاکتورها:</b> ${todayOrders.length.toLocaleString('fa-IR')}\n` +
         `💰 <b>مجموع فروش کل:</b> <b>${totalSales.toLocaleString('fa-IR')} تومان</b>\n` +
@@ -2389,24 +3193,16 @@ async function handleBotIncoming({
       return;
     }
 
-    // 3. Low Stock / Critical Inventory Alert
+    // 3. Low Stock / Critical Inventory Alert (real rawMaterials + warehouseStocks calculation)
     if (action === 'adm_stock' || text === '/stock' || text === 'انبار' || text === 'کسری') {
-      const inventory = serverDbState.data.inventoryItems || serverDbState.data.ingredients || [];
-      const lowStockItems = inventory.filter(item => {
-        const cur = Number(item.currentStock || item.stock || 0);
-        const min = Number(item.minStock || 5);
-        return cur <= min;
-      });
+      const lowStockItems = computeLowStockFromServerDb(serverDbState.data);
 
       let itemsText = '';
       if (lowStockItems.length === 0) {
         itemsText = '✅ کلیه اقلام انبار دارای موجودی کافی و بالاتر از نقطه سفارش هستند.';
       } else {
         itemsText = lowStockItems.slice(0, 15).map((it, idx) => {
-          const cur = Number(it.currentStock || it.stock || 0);
-          const min = Number(it.minStock || 5);
-          const unit = it.unit || 'عدد';
-          return `${idx + 1}. <b>${it.name || it.title}</b>: <code>${cur} ${unit}</code> (حداقل: ${min})`;
+          return `${idx + 1}. <b>${escapeTelegramHtml(it.name)}</b>: <code>${it.currentStock} ${escapeTelegramHtml(it.unit)}</code> (حداقل: ${it.minStock})`;
         }).join('\n');
         if (lowStockItems.length > 15) {
           itemsText += `\n... و ${lowStockItems.length - 15} قلم کالای دیگر.`;
@@ -2415,7 +3211,7 @@ async function handleBotIncoming({
 
       const stockReport =
         `⚠️ <b>هشدار موجودی بحرانی انبار</b>\n` +
-        `🏢 <b>مجموعه:</b> ${restaurantName}\n` +
+        `🏢 <b>مجموعه:</b> ${escapeTelegramHtml(restaurantName)}\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
         `تعداد اقلام رو به اتمام: <b>${lowStockItems.length}</b>\n\n` +
         `${itemsText}\n` +
@@ -2452,7 +3248,7 @@ async function handleBotIncoming({
           const tTitle = o.tableTitle || (o.tableNumber ? `میز ${o.tableNumber}` : 'بیرون‌بر / آنلاین');
           const amt = Number(o.subtotal || o.total || 0).toLocaleString('fa-IR');
           const cName = o.customerName || 'مشتری';
-          return `${idx + 1}. <b>${tTitle}</b> (${cName}): <b>${amt} تومان</b>\n   یادداشت: ${o.notes || 'سفارش آنلاین'}`;
+          return `${idx + 1}. <b>${escapeTelegramHtml(tTitle)}</b> (${escapeTelegramHtml(cName)}): <b>${amt} تومان</b>\n   یادداشت: ${escapeTelegramHtml(o.notes || 'سفارش آنلاین')}`;
         }).join('\n\n');
       }
 
@@ -2494,7 +3290,7 @@ async function handleBotIncoming({
       const statusReport =
         `⚡ <b>وضعیت سلامت و مانیتورینگ سرور آرکا پوز</b>\n` +
         `━━━━━━━━━━━━━━━━━━\n` +
-        `🏢 <b>مجموعه:</b> ${restaurantName}\n` +
+        `🏢 <b>مجموعه:</b> ${escapeTelegramHtml(restaurantName)}\n` +
         `🟢 <b>وضعیت سرور:</b> فعال و آنلاین\n` +
         `🗄 <b>موتور دیتابیس:</b> ${dbEngineText}\n` +
         `⏱ <b>مدت فعالیت مستمر (Uptime):</b> ${hours} ساعت و ${mins} دقیقه\n` +
@@ -2543,13 +3339,12 @@ async function handleBotIncoming({
     };
     const todaySum = todayOrders.reduce((sum, o) => sum + toBotAcc(o.total, o.currencyUnit), 0);
 
-    const inventory = serverDbState.data.inventoryItems || serverDbState.data.ingredients || [];
-    const lowCount = inventory.filter(i => Number(i.currentStock || i.stock || 0) <= Number(i.minStock || 5)).length;
+    const lowCount = computeLowStockFromServerDb(serverDbState.data).length;
     const pendingOrders = (serverDbState.data.networkOrders || []).filter(o => o.status === 'pending').length;
 
     const adminPanelText =
       `👑 <b>پنل اختصاصی مدیریت آرکا پوز (ویژه مدیران)</b>\n` +
-      `🏢 <b>مجموعه:</b> <b>${restaurantName}</b>\n` +
+      `🏢 <b>مجموعه:</b> <b>${escapeTelegramHtml(restaurantName)}</b>\n` +
       `📅 <b>امروز:</b> <code>${nowJalali}</code>\n` +
       `────────────────────\n` +
       `💰 <b>فروش امروز:</b> <b>${todaySum.toLocaleString('fa-IR')} ${botAccLabel}</b> (${todayOrders.length} فاکتور)\n` +
@@ -3259,7 +4054,7 @@ if (fs.existsSync(distPath)) {
 
     const safeRel = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, '');
     const fullPath = path.join(distPath, safeRel);
-    if (!fullPath.startsWith(distPath) || !fs.existsSync(fullPath)) {
+    if (!(fullPath === distPath || fullPath.startsWith(distPath + path.sep)) || !fs.existsSync(fullPath)) {
       return next();
     }
 

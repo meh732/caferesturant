@@ -685,7 +685,7 @@ export default function SettingsScreen() {
       } else {
         await db.settings.add(updated);
       }
-      await fetch('/api/settings', {
+      await serverFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updated)

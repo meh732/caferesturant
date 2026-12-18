@@ -44,7 +44,7 @@ export default function UsersScreen() {
 
   const handleOpenEdit = (user: User) => {
     setEditingUser(user);
-    setPasswordInput(user.password);
+    setPasswordInput('');
     setFormError(null);
     setIsModalOpen(true);
   };
@@ -69,8 +69,14 @@ export default function UsersScreen() {
       return;
     }
 
-    if (!passwordInput.trim()) {
-      setFormError('لطفا رمز عبور کاربر را وارد کنید.');
+    const isEditing = Boolean(editingUser.id);
+    const trimmedPassword = passwordInput.trim();
+    if (!isEditing && trimmedPassword.length < 4) {
+      setFormError('لطفا کلمه عبور حداقل ۴ کاراکتری برای کاربر وارد کنید.');
+      return;
+    }
+    if (isEditing && trimmedPassword && trimmedPassword.length < 4) {
+      setFormError('کلمه عبور جدید باید حداقل ۴ کاراکتر باشد.');
       return;
     }
 
@@ -84,7 +90,7 @@ export default function UsersScreen() {
     const userData: User = {
       name: editingUser.name.trim(),
       username: cleanUsername,
-      password: passwordInput.trim(),
+      password: trimmedPassword ? trimmedPassword : (editingUser.password || ''),
       role: (editingUser.role as UserRole) || 'cashier',
       isActive: editingUser.isActive ?? true,
       createdAt: editingUser.createdAt || new Date(),
@@ -415,15 +421,18 @@ export default function UsersScreen() {
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-neutral-700 mb-1.5">کلمه عبور</label>
+                      <label className="block text-xs font-semibold text-neutral-700 mb-1.5">
+                        {editingUser?.id ? 'کلمه عبور جدید (اختیاری)' : 'کلمه عبور'}
+                      </label>
                       <input
-                        type="text"
+                        type="password"
                         value={passwordInput}
                         onChange={e => setPasswordInput(e.target.value)}
-                        placeholder="حداقل ۴ کاراکتر"
+                        placeholder={editingUser?.id ? 'خالی = بدون تغییر' : 'حداقل ۴ کاراکتر'}
                         className="w-full px-3.5 py-2.5 rounded-2xl bg-black/[0.03] border border-black/[0.08] focus:bg-white focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/20 outline-none text-xs font-mono transition-all"
                         dir="ltr"
-                        required
+                        required={!editingUser?.id}
+                        autoComplete="new-password"
                       />
                     </div>
                   </div>

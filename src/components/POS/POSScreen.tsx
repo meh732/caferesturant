@@ -829,8 +829,21 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
         if (cogsResult && cogsResult.totalCOGS > 0) {
           savedOrder.cogsAmount = cogsResult.totalCOGS;
         }
-      } catch (stockErr) {
+        const warningParts: string[] = [];
+        if (cogsResult?.unmatchedItems?.length) {
+          const uniqueUnmatched = Array.from(new Set(cogsResult.unmatchedItems)).slice(0, 4);
+          warningParts.push(`اقلام بدون فرمول تولید/کالای مستقیم متصل (کسر نشدند): ${uniqueUnmatched.join('، ')}`);
+        }
+        if (cogsResult?.skippedMaterials?.length) {
+          const uniqueSkipped = Array.from(new Set(cogsResult.skippedMaterials)).slice(0, 4);
+          warningParts.push(`مواد بدون انبار مجاز (کسر نشدند): ${uniqueSkipped.join('، ')}`);
+        }
+        if (warningParts.length > 0) {
+          setPosActionError(`فاکتور #${nextInvoiceNum} ثبت شد اما — ${warningParts.join(' | ')}`);
+        }
+      } catch (stockErr: any) {
         console.error('Failed to deduct production stock for order:', stockErr);
+        setPosActionError(`فاکتور #${nextInvoiceNum} ثبت شد اما کسر موجودی انبار با خطا مواجه شد: ${stockErr?.message || 'خطای نامشخص'}`);
       }
 
       // Record financial transaction & update bank/cash balances

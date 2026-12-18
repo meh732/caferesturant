@@ -131,7 +131,7 @@ function registerClientProtocol() {
       // Enforce containment strictly inside distDir
       const resolvedTarget = path.resolve(targetFile);
       const resolvedDist = path.resolve(distDir);
-      if (!resolvedTarget.startsWith(resolvedDist)) {
+      if (!(resolvedTarget === resolvedDist || resolvedTarget.startsWith(resolvedDist + path.sep))) {
         targetFile = path.join(distDir, 'index.html');
       }
 

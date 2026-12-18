@@ -1,5 +1,5 @@
 import Dexie, { Table } from 'dexie';
-import { triggerServerDbSync, pushFullRestoreToServer, hasPendingServerSync } from './serverSync';
+import { triggerServerDbSync, pushFullRestoreToServer, hasPendingServerSync, serverFetch } from './serverSync';
 
 export interface Category {
   id?: number;
@@ -2210,13 +2210,15 @@ export function normalizePersianText(str: string): string {
     .replace(/[\u064A\u0649]/g, '\u06CC') // Arabic Yeh (ي, ى) -> Persian Ye (ی)
     .replace(/\u0643/g, '\u06A9')         // Arabic Kaf (ك) -> Persian Keh (ک)
     .replace(/[\u064B\u064C\u064D\u064E\u064F\u0650\u0651\u0652]/g, '') // Remove diacritics
+    .replace(/[\u200C\u00A0]+/g, ' ')     // Normalize ZWNJ & NBSP -> single space
+    .replace(/\s+/g, ' ')                 // Collapse repeated whitespace
     .trim()
     .toLowerCase();
 }
 
 /**
- * Smart ingredient cost calculation that handles Grams -> Kg, ML -> Liters conversion,
- * and auto-converts raw quantities if specified in grams for Kg materials.
+ * Smart ingredient cost calculation that handles Grams <-> Kg and ML/CC <-> Liters conversions
+ * with exact unit validation to prevent silent 1000x errors.
  */
 export function computeIngredientCostAndQty(
   qty: number,
@@ -2236,39 +2238,45 @@ export function computeIngredientCostAndQty(
   const isIngKg = normIngUnit.includes('کیلو') || normIngUnit === 'kg';
   const isIngGram = (normIngUnit === 'گرم' || normIngUnit === 'g' || normIngUnit === 'gm' || normIngUnit === 'grm' || (normIngUnit.includes('گرم') && !normIngUnit.includes('کیلو')));
   
-  const isIngLiter = (normIngUnit.includes('لیتر') && !normIngUnit.includes('میلی'));
-  const isIngMl = (normIngUnit.includes('میلی') || normIngUnit.includes('سی‌سی') || normIngUnit === 'ml' || normIngUnit === 'cc');
+  const isIngLiter = (normIngUnit.includes('لیتر') && !normIngUnit.includes('میلی')) || normIngUnit === 'l';
+  const isIngMl = (normIngUnit.includes('میلی') || normIngUnit.includes('سی سی') || normIngUnit.includes('سیسی') || normIngUnit === 'ml' || normIngUnit === 'cc');
 
-  const isMatKg = normMatUnit.includes('کیلو') || normMatUnit === 'kg' || normMatUnit === '';
-  const isMatLiter = normMatUnit.includes('لیتر') || normMatUnit === 'l';
+  const isMatKg = normMatUnit.includes('کیلو') || normMatUnit === 'kg';
+  const isMatGram = (normMatUnit === 'گرم' || normMatUnit === 'g' || normMatUnit === 'gm' || normMatUnit === 'grm' || (normMatUnit.includes('گرم') && !normMatUnit.includes('کیلو')));
+  const isMatLiter = (normMatUnit.includes('لیتر') && !normMatUnit.includes('میلی')) || normMatUnit === 'l';
+  const isMatMl = (normMatUnit.includes('میلی') || normMatUnit.includes('سی سی') || normMatUnit.includes('سیسی') || normMatUnit === 'ml' || normMatUnit === 'cc');
 
   // 1. Explicit Grams -> Kilograms conversion
   if (isIngGram && isMatKg) {
     normalizedQty = rawQty / 1000;
     isUnitConverted = true;
   }
-  // 2. Explicit Milliliters / CC -> Liters conversion
+  // 2. Explicit Kilograms -> Grams conversion (reverse)
+  else if (isIngKg && isMatGram) {
+    normalizedQty = rawQty * 1000;
+    isUnitConverted = true;
+  }
+  // 3. Explicit Milliliters / CC -> Liters conversion
   else if (isIngMl && isMatLiter) {
     normalizedQty = rawQty / 1000;
     isUnitConverted = true;
   }
-  // 3. Explicit Kilograms -> Kilograms (keep exact raw decimal quantity like 0.150 kg)
-  else if (isIngKg && isMatKg) {
+  // 4. Explicit Liters -> Milliliters / CC conversion (reverse)
+  else if (isIngLiter && isMatMl) {
+    normalizedQty = rawQty * 1000;
+    isUnitConverted = true;
+  }
+  // 5. Same-unit mass/volume quantities stay exact
+  else if ((isIngKg && isMatKg) || (isIngGram && isMatGram) || (isIngLiter && isMatLiter) || (isIngMl && isMatMl)) {
     normalizedQty = rawQty;
     isUnitConverted = false;
   }
-  // 4. Explicit Liters -> Liters (keep exact raw decimal quantity like 0.250 L)
-  else if (isIngLiter && isMatLiter) {
-    normalizedQty = rawQty;
-    isUnitConverted = false;
-  }
-  // 5. Smart Fallback: If material is in Kg, unit is NOT explicitly Kg, and raw qty >= 10 (e.g. 150)
-  else if (isMatKg && !isIngKg && rawQty >= 10) {
+  // 6. Smart Fallback ONLY when ingredient unit was left blank on a Kg/Liter material and qty >= 10
+  else if (isMatKg && !normIngUnit && rawQty >= 10) {
     normalizedQty = rawQty / 1000;
     isUnitConverted = true;
   }
-  // 6. Smart Fallback for Liters
-  else if (isMatLiter && !isIngLiter && rawQty >= 10) {
+  else if (isMatLiter && !normIngUnit && rawQty >= 10) {
     normalizedQty = rawQty / 1000;
     isUnitConverted = true;
   }
@@ -2355,7 +2363,7 @@ export async function resetDatabaseToRawCleanStateLocally(): Promise<void> {
 export async function resetDatabaseToRawCleanState(): Promise<void> {
   // 1. Reset central server DB file & state first with strict timeout
   try {
-    await fetch('/api/db/reset', { 
+    await serverFetch('/api/db/reset', { 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: typeof (AbortSignal as any)?.timeout === 'function' ? (AbortSignal as any).timeout(4000) : undefined
@@ -3086,56 +3094,8 @@ export function resolveMenuItemStockMode(params: {
     }
   }
 
-  // 4. Partial recipe name & dish category fallback for unlinked restaurant dishes
-  if (cleanItemName) {
-    recipe = allRecipes.find(r => {
-      if (r.isActive === false || !Array.isArray(r.ingredients) || r.ingredients.length === 0) return false;
-      const rName = normalizePersianText(r.menuItemName);
-      return rName.includes(cleanItemName) || cleanItemName.includes(rName);
-    });
-    if (!recipe) {
-      if (cleanItemName.includes('پیتزا') || cleanItemName.includes('pizza')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('پیتزا') && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
-      } else if (cleanItemName.includes('برگر') || cleanItemName.includes('burger')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('برگر') && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
-      } else if (cleanItemName.includes('سیب‌زمینی') || cleanItemName.includes('fries')) {
-        recipe = allRecipes.find(r => normalizePersianText(r.menuItemName).includes('سیب‌زمینی') && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0);
-      } else if (cleanItemName.includes('مرغ') || cleanItemName.includes('جوجه')) {
-        recipe = allRecipes.find(r => {
-          const rNorm = normalizePersianText(r.menuItemName);
-          return (rNorm.includes('مرغ') || rNorm.includes('جوجه')) && r.isActive !== false && Array.isArray(r.ingredients) && r.ingredients.length > 0;
-        });
-      }
-    }
-    if (recipe) {
-      return { kind: 'recipe', recipe };
-    }
-  }
-
-  // 5. Partial countable RawMaterial fallback (packaged retail goods with length >= 4)
-  if (cleanItemName.length >= 4) {
-    const isWeightOrVolUnit = (u?: string) => {
-      const nu = normalizePersianText(u || '');
-      return nu.includes('کیلو') || nu === 'kg' || nu.includes('گرم') || nu.includes('لیتر') || nu.includes('میلی');
-    };
-    const partialMat = materialsList.find(m => {
-      if (isWeightOrVolUnit(m.unit)) return false;
-      const mNorm = normalizePersianText(m.name);
-      return mNorm.length >= 4 && (mNorm.includes(cleanItemName) || cleanItemName.includes(mNorm));
-    });
-    if (partialMat && partialMat.id) {
-      const qty = Math.round(((Number(menuItem?.directSaleQuantity) || 1) + Number.EPSILON) * 10000) / 10000;
-      return {
-        kind: 'direct',
-        material: partialMat,
-        quantityPerSale: qty > 0 ? qty : 1,
-        saleUnit: menuItem?.directSaleUnit || partialMat.unit || 'عدد',
-        preferredWarehouseId: menuItem?.directWarehouseId ? Number(menuItem.directWarehouseId) : undefined,
-        isExplicitLink: false,
-      };
-    }
-  }
-
+  // Unlinked items return 'none' instead of guessing a random keyword recipe or substring material,
+  // preventing silent mis-deductions of the wrong warehouse items.
   return { kind: 'none' };
 }
 
@@ -3143,17 +3103,42 @@ export function resolveMenuItemStockMode(params: {
  * Automatically deducts raw materials from warehouse inventory based on each sold item:
  * - Direct buy-and-sell items deduct directly from the linked/purchased warehouse & material without requiring a recipe.
  * - Manufactured menu items deduct BOM ingredients from the kitchen/production warehouse based on Recipe.
+ * Idempotent per order.id so duplicate calls never double-deduct stock.
  */
 export async function deductProductionStockForOrder(order: Order, preferredWhId?: number): Promise<{
   totalCOGS: number;
   productionWarehouseId: number;
   deductedCount: number;
+  unmatchedItems: string[];
+  skippedMaterials: string[];
+  skippedExistingDeduction?: boolean;
 }> {
   const roundQty4 = (v: number) => Math.round((v + Number.EPSILON) * 10000) / 10000;
   const isMatAllowedInWh = (mat: Pick<RawMaterial, 'allowedWarehouseIds'> | undefined, targetWhId: number): boolean => {
     if (!mat || !Array.isArray(mat.allowedWarehouseIds)) return true;
     return mat.allowedWarehouseIds.some(id => Number(id) === Number(targetWhId));
   };
+
+  // Idempotency guard: if this order already has net sale_production_out transactions, do not deduct twice.
+  if (order.id !== undefined) {
+    const existingOrderSaleTxs = await db.stockTransactions
+      .where('referenceType')
+      .equals('order_sale')
+      .filter(tx => Number(tx.orderId) === Number(order.id))
+      .toArray();
+    const existingOutCount = existingOrderSaleTxs.filter(tx => tx.type === 'sale_production_out').length;
+    const netStillOut = existingOrderSaleTxs.reduce((sum, tx) => sum + (Number(tx.quantityChange) || 0), 0);
+    if (existingOutCount > 0 && netStillOut < -0.0001) {
+      return {
+        totalCOGS: Number(order.cogsAmount) || 0,
+        productionWarehouseId: Number(order.productionWarehouseId) || 0,
+        deductedCount: existingOutCount,
+        unmatchedItems: [],
+        skippedMaterials: [],
+        skippedExistingDeduction: true
+      };
+    }
+  }
 
   // 1. Load active warehouses, live stocks, menu items, raw materials, and recipes
   const [allWh, allExistingStocks, allMenuItems, materialsList, allRecipes] = await Promise.all([
@@ -3185,7 +3170,13 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
 
   if (!productionWh || !productionWh.id) {
     console.warn('No active warehouse found to deduct stock.');
-    return { totalCOGS: 0, productionWarehouseId: 0, deductedCount: 0 };
+    return {
+      totalCOGS: 0,
+      productionWarehouseId: 0,
+      deductedCount: 0,
+      unmatchedItems: order.items.map(i => i.name).filter(Boolean),
+      skippedMaterials: []
+    };
   }
 
   const defaultWhId = Number(productionWh.id);
@@ -3266,6 +3257,8 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
   let totalCOGS = 0;
   let deductedCount = 0;
   let firstDeductedWhId = 0;
+  const unmatchedItems: string[] = [];
+  const skippedMaterials: string[] = [];
 
   const materialsMap = new Map<number, RawMaterial>();
   materialsList.forEach(m => {
@@ -3319,6 +3312,9 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
 
         const targetWh = resolveWarehouseForMaterial(liveMat);
         if (!targetWh || !targetWh.id || totalUsedQty <= 0) {
+          if (!targetWh || !targetWh.id) {
+            skippedMaterials.push(`${liveMat?.name || ingredient.materialName} (${orderItem.name})`);
+          }
           continue;
         }
         const whId = Number(targetWh.id);
@@ -3363,6 +3359,7 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
         explicitDirectWhId: resolved.preferredWarehouseId,
       });
       if (!targetWh || !targetWh.id) {
+        skippedMaterials.push(`${directMat.name} (${orderItem.name})`);
         continue;
       }
       const whId = Number(targetWh.id);
@@ -3406,6 +3403,10 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
       });
 
       deductedCount++;
+    } else {
+      if (orderItem.name) {
+        unmatchedItems.push(orderItem.name);
+      }
     }
   }
 
@@ -3424,7 +3425,9 @@ export async function deductProductionStockForOrder(order: Order, preferredWhId?
   return {
     totalCOGS: finalCOGS,
     productionWarehouseId: resolvedOrderWhId,
-    deductedCount
+    deductedCount,
+    unmatchedItems,
+    skippedMaterials
   };
 }
 
@@ -3500,7 +3503,7 @@ export async function restoreProductionStockForOrder(order: Order, reason = 'ل�
     for (const grp of groups.values()) {
       // Negative netChange means net stock is still deducted for this order
       if (grp.netChange >= -0.0001) continue;
-      const qtyToRestore = Math.round((-grp.netChange) * 1000) / 1000;
+      const qtyToRestore = Math.round((-grp.netChange + Number.EPSILON) * 10000) / 10000;
       if (qtyToRestore <= 0) continue;
 
       const { prevQty, newQty } = await applyDeltaToWarehouseStock(grp.warehouseId, grp.materialId, qtyToRestore);

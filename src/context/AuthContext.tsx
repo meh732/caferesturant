@@ -6,6 +6,7 @@ import {
   getUserEffectivePermissions, 
 } from '../lib/permissions';
 import { setActiveAuditActor, recordUserActivity, attachAuditHooks } from '../lib/activityLogger';
+import { serverFetch, setServerAuthToken, initialTwoWaySync } from '../lib/serverSync';
 
 export type TabType = 'pos' | 'menu' | 'tables' | 'accounting' | 'reports' | 'customers' | 'settings' | 'users' | 'chat' | 'notifications';
 
@@ -144,6 +145,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     currentUserRef.current = null;
     setActiveAuditActor(null);
     writeActiveSessionUserId(null);
+    serverFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    setServerAuthToken(null);
     try {
       sessionStorage.removeItem(UNLOAD_TS_KEY);
     } catch {}
@@ -157,6 +160,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Clear any leftover session unless this mount is an immediate F5 / intra-session reload
         if (!isIntactIntraSessionReload()) {
           writeActiveSessionUserId(null);
+          setServerAuthToken(null);
         }
         await refreshCurrentUser();
       } catch (err) {
@@ -205,16 +209,72 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const user = await db.users.where('username').equalsIgnoreCase(cleanUsername).first();
+      let user: User | undefined;
+      let serverHandled = false;
+
+      // 1. Primary: Authenticate against the central server (verifies scrypt hash & issues session Bearer token)
+      try {
+        const res = await serverFetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: cleanUsername, password: cleanPassword }),
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data && data.ok && data.user) {
+            serverHandled = true;
+            if (data.token) {
+              setServerAuthToken(String(data.token));
+            }
+            const existingLocal = data.user.id ? await db.users.get(Number(data.user.id)) : undefined;
+            const mergedUser: User = {
+              ...(existingLocal || {}),
+              ...data.user,
+              password: existingLocal?.password && !existingLocal.password.startsWith('scrypt$') ? '' : (existingLocal?.password || ''),
+            };
+            if (mergedUser.id) {
+              await db.users.put(mergedUser).catch(() => {});
+            }
+            user = mergedUser;
+            // Synchronize authoritative server database immediately after obtaining the Bearer token
+            await initialTwoWaySync({ forcePull: true }).catch(() => {});
+            window.dispatchEvent(new CustomEvent('arka_auth_logged_in'));
+          } else if (data && data.ok === false) {
+            return { success: false, message: data.message || 'نام کاربری یا رمز عبور اشتباه است.' };
+          }
+        } else if (res.status === 401 || res.status === 403 || res.status === 429) {
+          const data = await res.json().catch(() => null);
+          return {
+            success: false,
+            message: data?.message || (res.status === 429 ? 'تعداد تلاش‌های ورود بیش از حد مجاز است. لطفاً کمی بعد دوباره تلاش کنید.' : 'نام کاربری یا رمز عبور اشتباه است.'),
+          };
+        } else if (res.status === 404 || res.status === 405 || res.status === 501) {
+          // Embedded Tauri Rust LAN server without /api/auth/login: pull users first if local cache is empty
+          const localCount = await db.users.count();
+          if (localCount === 0) {
+            await initialTwoWaySync({ forcePull: true }).catch(() => {});
+          }
+        }
+      } catch {
+        // Server unreachable (offline standalone mode) — fall back to local Dexie check below
+      }
+
+      // 2. Fallback: Offline standalone mode or legacy Rust LAN server without /api/auth/login
+      if (!serverHandled) {
+        const localUser = await db.users.where('username').equalsIgnoreCase(cleanUsername).first();
+        if (!localUser) {
+          return { success: false, message: 'نام کاربری یا رمز عبور اشتباه است.' };
+        }
+        if (!localUser.isActive) {
+          return { success: false, message: 'این حساب کاربری غیرفعال شده است. با مدیر تماس بگیرید.' };
+        }
+        if (!localUser.password || localUser.password.startsWith('scrypt$') || localUser.password !== cleanPassword) {
+          return { success: false, message: 'نام کاربری یا رمز عبور اشتباه است.' };
+        }
+        user = localUser;
+      }
+
       if (!user) {
-        return { success: false, message: 'نام کاربری یا رمز عبور اشتباه است.' };
-      }
-
-      if (!user.isActive) {
-        return { success: false, message: 'این حساب کاربری غیرفعال شده است. با مدیر تماس بگیرید.' };
-      }
-
-      if (user.password !== cleanPassword) {
         return { success: false, message: 'نام کاربری یا رمز عبور اشتباه است.' };
       }
 

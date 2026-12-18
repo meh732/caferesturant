@@ -55,15 +55,25 @@ export function capEphemeralTableRows(tableName, rows) {
   return rows;
 }
 
+function stripUnsafeKeys(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
 // Smart merge table records by ID (with singleton, natural-key deduplication & updatedAt conflict protection)
 export function mergeTableData(existingArr = [], incomingArr = [], deletedIds = [], tableName = '') {
   if (tableName === 'settings') {
     const combined = [
       ...(Array.isArray(existingArr) ? existingArr : []),
       ...(Array.isArray(incomingArr) ? incomingArr : [])
-    ].filter(Boolean);
+    ].filter((it) => it && typeof it === 'object');
     if (combined.length === 0) return [];
-    const merged = combined.reduce((acc, item) => ({ ...acc, ...item }), {});
+    const merged = combined.reduce((acc, item) => ({ ...acc, ...stripUnsafeKeys(item) }), {});
     merged.id = 1;
     return [compactRecordPayload(merged)];
   }
