@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { db, User } from '../../lib/db';
-import { initialTwoWaySync, pushLocalDbToServer, serverFetch, getAppExecutionMode, safeTimeoutSignal } from '../../lib/serverSync';
+import { initialTwoWaySync, pushLocalDbToServer, serverFetch, getAppExecutionMode, bootstrapTauriInstallerConfig, safeTimeoutSignal } from '../../lib/serverSync';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { Lock, User as UserIcon, LogIn, ShieldCheck, KeyRound, AlertCircle, UserPlus, RefreshCw } from 'lucide-react';
 
@@ -25,6 +25,8 @@ export default function LoginScreen() {
   const checkServerAndSync = React.useCallback(async () => {
     setIsInitialSyncing(true);
     setServerCheckFailed(false);
+    // Ensure Electron/Tauri client-config.json serverUrl is hydrated BEFORE first API request
+    await bootstrapTauriInstallerConfig().catch(() => {});
     try {
       const statusRes = await serverFetch('/api/auth/status', { signal: safeTimeoutSignal(3500) });
       if (statusRes.ok) {

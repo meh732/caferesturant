@@ -96,6 +96,7 @@ export default function UserPermissionsModal({
       // Save custom permissions on user object
       await db.users.update(user.id, {
         permissions: selectedPermissions,
+        updatedAt: new Date(),
       });
 
       setSaveSuccess(true);

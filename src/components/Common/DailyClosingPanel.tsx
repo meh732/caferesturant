@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { useReactToPrint } from 'react-to-print';
 import DatePicker from 'react-multi-date-picker';
 import persian from 'react-date-object/calendars/persian';
 import persian_fa from 'react-date-object/locales/persian_fa';
@@ -20,10 +21,12 @@ import {
   Lock,
   LockOpen,
   Printer,
+  ReceiptText,
   RefreshCw,
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
+import { DailyClosingThermalReceipt } from './DailyClosingThermalReceipt';
 import { db, DailyClosing } from '../../lib/db';
 import { useAuth } from '../../context/AuthContext';
 import { useFiscalYear } from '../../context/FiscalYearContext';
@@ -406,6 +409,43 @@ export default function DailyClosingPanel({
     );
   };
 
+  const thermalReceiptRef = useRef<HTMLDivElement>(null);
+  const is58mm = settings?.receiptSettings?.paperWidth === '58mm';
+
+  const handlePrintThermalZReport = useReactToPrint({
+    contentRef: thermalReceiptRef,
+    documentTitle: `Z-Report-${summary.jalaliDate.replace(/\//g, '-')}`,
+    pageStyle: `
+      @page {
+        size: ${is58mm ? '58mm auto' : '80mm auto'};
+        margin: 1.5mm 2mm 1.5mm 2mm;
+      }
+      @media print {
+        * {
+          box-sizing: border-box !important;
+        }
+        html, body {
+          width: 100% !important;
+          max-width: ${is58mm ? '52mm' : '72mm'} !important;
+          margin: 0 auto !important;
+          padding: 0 !important;
+          background: #fff !important;
+          color: #000 !important;
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+        }
+        .daily-closing-thermal-wrapper {
+          width: 100% !important;
+          max-width: ${is58mm ? '50mm' : '70mm'} !important;
+          margin: 0 auto !important;
+          padding: 1mm 1.5mm !important;
+          box-sizing: border-box !important;
+          overflow: hidden !important;
+        }
+      }
+    `,
+  });
+
   const gridColsClass = compact
     ? 'grid-cols-1 sm:grid-cols-2 gap-3'
     : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5';
@@ -489,11 +529,22 @@ export default function DailyClosingPanel({
 
           <button
             type="button"
+            onClick={() => handlePrintThermalZReport()}
+            title={`چاپ مستقیم گزارش بستن صندوق روی فیش‌پرینتر حرارتی (${is58mm ? '۵۸' : '۸۰'} میلی‌متر)`}
+            className="px-3.5 py-2 min-h-[40px] rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <ReceiptText size={15} />
+            <span>چاپ فیش پرینتر</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handlePrintZReport}
+            title="چاپ گزارش رسمی در ابعاد A4 یا ذخیره فایل PDF"
             className="px-3.5 py-2 min-h-[40px] rounded-xl bg-[#007AFF] hover:bg-[#0062cc] text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <Printer size={15} />
-            <span>چاپ گزارش بستن صندوق</span>
+            <span>چاپ گزارش A4</span>
           </button>
         </div>
       </div>
@@ -1096,13 +1147,23 @@ export default function DailyClosingPanel({
 
             {feedback && (
               <div
-                className={`p-3 rounded-xl border text-xs font-medium ${
+                className={`p-3 rounded-xl border text-xs font-medium flex flex-wrap items-center justify-between gap-2 ${
                   feedback.type === 'success'
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                     : 'bg-rose-50 border-rose-200 text-rose-900'
                 }`}
               >
-                {feedback.message}
+                <span>{feedback.message}</span>
+                {feedback.type === 'success' && (
+                  <button
+                    type="button"
+                    onClick={() => handlePrintThermalZReport()}
+                    className="px-3 py-1.5 min-h-[34px] rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-[11px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  >
+                    <ReceiptText size={14} />
+                    <span>چاپ روی فیش پرینتر</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -1245,6 +1306,22 @@ export default function DailyClosingPanel({
             </table>
           </div>
         )}
+      </div>
+
+      {/* Off-screen Thermal Receipt Z-Report for 80mm/58mm POS Receipt Printers */}
+      <div className="fixed -top-[9999px] -left-[9999px] pointer-events-none print:static">
+        <DailyClosingThermalReceipt
+          ref={thermalReceiptRef}
+          summary={summary}
+          settings={settings}
+          existingClosing={existingClosing}
+          openingCash={parsedOpeningCash}
+          expectedBookCash={expectedBookCash}
+          physicalCash={parsedPhysicalCash}
+          cashDiscrepancy={cashDiscrepancy}
+          notes={notesInput}
+          operatorName={currentUser?.name || currentUser?.username || 'صندوق‌دار'}
+        />
       </div>
     </div>
   );

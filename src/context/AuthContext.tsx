@@ -6,7 +6,7 @@ import {
   getUserEffectivePermissions, 
 } from '../lib/permissions';
 import { setActiveAuditActor, recordUserActivity, attachAuditHooks } from '../lib/activityLogger';
-import { serverFetch, setServerAuthToken, initialTwoWaySync } from '../lib/serverSync';
+import { serverFetch, setServerAuthToken, initialTwoWaySync, setImportingServerData } from '../lib/serverSync';
 
 export type TabType = 'pos' | 'menu' | 'tables' | 'accounting' | 'reports' | 'customers' | 'settings' | 'users' | 'chat' | 'notifications';
 
@@ -233,12 +233,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               password: existingLocal?.password && !existingLocal.password.startsWith('scrypt$') ? '' : (existingLocal?.password || ''),
             };
             if (mergedUser.id) {
-              await db.users.put(mergedUser).catch(() => {});
+              setImportingServerData(true);
+              try {
+                await db.users.put(mergedUser).catch(() => {});
+              } finally {
+                setImportingServerData(false);
+              }
             }
             user = mergedUser;
             // Synchronize authoritative server database immediately after obtaining the Bearer token
             await initialTwoWaySync({ forcePull: true }).catch(() => {});
-            window.dispatchEvent(new CustomEvent('arka_auth_logged_in'));
+            window.dispatchEvent(new CustomEvent('arka_auth_logged_in', { detail: { skipInitialPull: true } }));
           } else if (data && data.ok === false) {
             return { success: false, message: data.message || 'نام کاربری یا رمز عبور اشتباه است.' };
           }

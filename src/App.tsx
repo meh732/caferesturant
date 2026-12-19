@@ -369,8 +369,11 @@ function MainApp() {
         await startServerDbSync();
 
         // 3. Guarantee standard Chart of Accounts, Raw Material Categories & Orphaned Items cleanup
-        await ensureDefaultChartOfAccounts();
-        await ensureDefaultRawMaterialCategories();
+        // (Client editions always pull these authoritatively from the central server upon login)
+        if (currentMode !== 'client') {
+          await ensureDefaultChartOfAccounts();
+          await ensureDefaultRawMaterialCategories();
+        }
         await cleanupOrphanedMenuItemsAndRecipes();
 
         const usersCount = await db.users.count();

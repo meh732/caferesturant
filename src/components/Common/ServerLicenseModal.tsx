@@ -262,7 +262,7 @@ export const ServerLicenseModal: React.FC<ServerLicenseModalProps> = ({ onActiva
               )}
             </button>
 
-            {typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window || window.location.protocol.startsWith('tauri') || window.location.hostname === 'tauri.localhost') && (
+            {typeof window !== 'undefined' && ('arkaDesktop' in window || '__TAURI_INTERNALS__' in window || '__TAURI__' in window || window.location.protocol.startsWith('tauri') || window.location.hostname === 'tauri.localhost') && (
               <button
                 type="button"
                 onClick={() => window.dispatchEvent(new CustomEvent('open-tauri-mode-modal'))}

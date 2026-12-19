@@ -143,6 +143,7 @@ export interface User {
   role: UserRole;
   isActive: boolean;
   createdAt: Date;
+  updatedAt?: Date | string;
   permissions?: string[]; // دسترسی‌های تفکیک‌شده و سفارشی کاربر
 }
 

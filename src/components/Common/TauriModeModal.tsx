@@ -6,6 +6,7 @@ import {
   setAppExecutionMode,
   getServerBaseUrl,
   initialTwoWaySync,
+  resetServerSyncState,
   fetchUnifiedLicenseStatus,
   activateUnifiedServerLicense,
   safeTimeoutSignal
@@ -234,10 +235,11 @@ export const TauriModeModal: React.FC<TauriModeModalProps> = ({ isOpen, onClose,
         return;
       }
 
+      resetServerSyncState(true);
       setAppExecutionMode('client', url);
       window.dispatchEvent(new CustomEvent('arka_license_updated'));
       setSuccessMessage('حالت «کلاینت متصل به سرور» با موفقیت ثبت شد!');
-      await initialTwoWaySync().catch(() => {});
+      await initialTwoWaySync({ forcePull: true }).catch(() => {});
 
       setTimeout(() => {
         setIsApplying(false);

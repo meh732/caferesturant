@@ -51,6 +51,8 @@ let pushRetryAttempt = 0;
 let lastGeneratedUniqueId = 0;
 let outboxHydrated = false;
 let lifecycleFlushAttached = false;
+let serverRequiresAuth = false;
+let authBlockedPush = false;
 
 const SYNC_OUTBOX_STORAGE_KEY = 'arka_sync_outbox_v1';
 
@@ -60,6 +62,7 @@ const tableMutationSeq: Record<string, number> = {};
 
 // Catalog & entity tables whose records carry updatedAt for safe conflict resolution
 const TIMESTAMPED_SYNC_TABLES = new Set([
+  'users',
   'categories',
   'menuItems',
   'recipes',
@@ -248,8 +251,23 @@ export function setServerAuthToken(token: string | null): void {
       sessionStorage.removeItem(SERVER_AUTH_TOKEN_KEY);
     } else {
       sessionStorage.setItem(SERVER_AUTH_TOKEN_KEY, token);
+      serverRequiresAuth = false;
+      authBlockedPush = false;
     }
   } catch {}
+}
+
+export function resetServerSyncState(clearAuthToken = true): void {
+  knownServerVersion = -1;
+  serverRequiresAuth = false;
+  authBlockedPush = false;
+  if (clearAuthToken) {
+    setServerAuthToken(null);
+  }
+  if (eventSource) {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+  }
 }
 
 /**
@@ -1222,6 +1240,8 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
       }
 
       pushRetryAttempt = 0;
+      authBlockedPush = false;
+      serverRequiresAuth = false;
 
       // Only mark queue clean if no new local mutations happened while the POST was in flight
       if (localMutationSeq === seqAtStart && !hasPendingSyncOutboxItems()) {
@@ -1239,8 +1259,12 @@ export async function pushLocalDbToServer(options?: { forceFull?: boolean }): Pr
       succeeded = true;
       return true;
     } else if (res.status === 401 || res.status === 403) {
-      // Not authenticated yet or session expired: keep local mutations safely queued in outbox without retry storm
+      // Not authenticated yet or session expired: keep local mutations safely queued in outbox without retry storm or blocking pulls
       stopRetryForAuth = true;
+      authBlockedPush = true;
+      if (res.status === 401) {
+        serverRequiresAuth = true;
+      }
       pendingPushQueued = true;
       persistSyncOutbox();
       return false;
@@ -1537,6 +1561,9 @@ export function attachSyncHooks() {
 export async function pullServerDbIfNewer(): Promise<boolean> {
   if (isLocalDbIndependent() || isSyncing || isPushing || isImportingServerData) return false;
 
+  // Avoid spamming 401 requests every 3.5s before user signs in against an auth-protected server
+  if (serverRequiresAuth && !getServerAuthToken()) return false;
+
   // Defer background pulls while an interactive editing modal/bulk-selection is open
   if (activeSyncHolds.size > 0) {
     pendingPullAfterHold = true;
@@ -1544,8 +1571,8 @@ export async function pullServerDbIfNewer(): Promise<boolean> {
   }
 
   // Never pull & overwrite if there are unpushed local changes or a recent local write
-  if (pendingPushQueued || pushDebounceTimer !== null || (Date.now() - lastLocalMutationAt < 2500)) {
-    if (pendingPushQueued && !isPushing && pushDebounceTimer === null) {
+  if ((pendingPushQueued && !authBlockedPush) || pushDebounceTimer !== null || (Date.now() - lastLocalMutationAt < 2500)) {
+    if (pendingPushQueued && !authBlockedPush && !isPushing && pushDebounceTimer === null) {
       triggerServerDbSync(100);
     }
     return false;
@@ -1565,7 +1592,7 @@ export async function pullServerDbIfNewer(): Promise<boolean> {
     if (
       activeSyncHolds.size > 0 ||
       localMutationSeq !== seqAtPullStart ||
-      pendingPushQueued ||
+      (pendingPushQueued && !authBlockedPush) ||
       isPushing ||
       pushDebounceTimer !== null
     ) {
@@ -1579,12 +1606,18 @@ export async function pullServerDbIfNewer(): Promise<boolean> {
 
     if (serverVersion !== knownServerVersion) {
       const syncRes = await serverFetch('/api/db/sync', { signal: safeTimeoutSignal(8000) });
+      if (syncRes.status === 401) {
+        serverRequiresAuth = true;
+        isSyncing = false;
+        return false;
+      }
       if (syncRes.ok) {
+        serverRequiresAuth = false;
         // Abort pull if user made local changes or opened an editing modal while payload was downloading
         if (
           activeSyncHolds.size > 0 ||
           localMutationSeq !== seqAtPullStart ||
-          pendingPushQueued ||
+          (pendingPushQueued && !authBlockedPush) ||
           isPushing ||
           pushDebounceTimer !== null ||
           (Date.now() - lastLocalMutationAt < 2500)
@@ -1688,27 +1721,39 @@ export async function initialTwoWaySync(options?: { forcePull?: boolean }): Prom
     try {
       hydrateOutboxFromStorage();
       const localUsersCount = await db.users.count();
+      const isClient = isRemoteLanClientBrowser() || getAppExecutionMode() === 'client';
+
+      if (options?.forcePull) {
+        knownServerVersion = -1;
+        serverRequiresAuth = false;
+        authBlockedPush = false;
+      }
 
       // If previous session closed before genuinely modified local mutations finished syncing, push the outbox delta FIRST
-      if (hasPendingSyncOutboxItems() || (pendingPushQueued && localUsersCount > 0)) {
+      // (skip pushing before login if server already requires auth and we have no token)
+      if ((!serverRequiresAuth || Boolean(getServerAuthToken())) && (hasPendingSyncOutboxItems() || (pendingPushQueued && localUsersCount > 0 && !isClient))) {
         await pushLocalDbToServer().catch(() => false);
       }
 
       const syncRes = await serverFetch('/api/db/sync', { signal: safeTimeoutSignal(12000) });
+      if (syncRes.status === 401) {
+        serverRequiresAuth = true;
+        return false;
+      }
       if (syncRes.ok) {
+        serverRequiresAuth = false;
         const syncData = await syncRes.json();
         const serverData = syncData.data || {};
-        const isClient = isRemoteLanClientBrowser() || getAppExecutionMode() === 'client';
         const serverHasData = Object.keys(serverData).some(
           k => Array.isArray(serverData[k]) && serverData[k].length > 0
         );
 
-        if (serverHasData || isClient) {
+        if (serverHasData || isClient || options?.forcePull) {
           await importServerDataToLocalDb(serverData);
           if (syncData.version) {
             knownServerVersion = syncData.version;
           }
-          if (hasPendingSyncOutboxItems()) {
+          if (hasPendingSyncOutboxItems() && !authBlockedPush) {
             setTimeout(() => { void pushLocalDbToServer(); }, 80);
           }
           return true;
@@ -1815,8 +1860,13 @@ export async function startServerDbSync(customIntervalMs?: number): Promise<bool
       }
     });
 
-    window.addEventListener('arka_auth_logged_in', () => {
-      void initialTwoWaySync({ forcePull: true });
+    window.addEventListener('arka_auth_logged_in', (ev: Event) => {
+      serverRequiresAuth = false;
+      authBlockedPush = false;
+      const skipInitialPull = Boolean((ev as CustomEvent)?.detail?.skipInitialPull);
+      if (!skipInitialPull) {
+        void initialTwoWaySync({ forcePull: true });
+      }
       if (!eventSource) setupLiveSseConnection();
     });
 

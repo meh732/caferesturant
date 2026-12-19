@@ -94,6 +94,7 @@ export default function UsersScreen() {
       role: (editingUser.role as UserRole) || 'cashier',
       isActive: editingUser.isActive ?? true,
       createdAt: editingUser.createdAt || new Date(),
+      updatedAt: new Date(),
       permissions: editingUser.permissions,
     };
 
@@ -131,7 +132,7 @@ export default function UsersScreen() {
       return;
     }
 
-    await db.users.update(user.id, { isActive: !user.isActive });
+    await db.users.update(user.id, { isActive: !user.isActive, updatedAt: new Date() });
     await refreshCurrentUser();
   };
 
