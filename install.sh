@@ -224,6 +224,87 @@ take_backup() {
   fi
 }
 
+# Send pre-update compressed PostgreSQL backup (.sql.gz) to configured Telegram & Bale bots BEFORE starting update
+send_preupdate_bot_backup() {
+  local target_dir="${1:-$DEFAULT_INSTALL_DIR}"
+  local reason="${2:-pre-update}"
+
+  if [ ! -d "$target_dir" ] || ! command -v node &>/dev/null; then
+    return 0
+  fi
+
+  echo -e "${CYAN}[BOT BACKUP] Sending pre-update database backup to Telegram & Bale bots before starting update...${NC}"
+
+  if [ -f "$target_dir/scripts/send-preupdate-bot-backup.mjs" ]; then
+    (cd "$target_dir" && node scripts/send-preupdate-bot-backup.mjs --reason="$reason") || {
+      echo -e "${YELLOW}[WARNING] Pre-update bot backup finished with warnings (local backup in $BACKUP_DIR is intact).${NC}"
+    }
+    return 0
+  fi
+
+  # Fallback for first-time upgrade before git pull adds scripts/send-preupdate-bot-backup.mjs
+  local latest_sql_file=""
+  latest_sql_file=$(ls -1t "$BACKUP_DIR"/ArkaPos_PostgreSQL_Backup_*.sql "$BACKUP_DIR"/arka_pg_*.sql.gz 2>/dev/null | head -n 1 || true)
+  (
+    cd "$target_dir" && LATEST_SQL_FILE="$latest_sql_file" node --input-type=module -e '
+      import "dotenv/config";
+      import fs from "fs";
+      import zlib from "zlib";
+      const pgMod = await import("./server-pg.js").catch(() => null);
+      let state = null;
+      if (pgMod) {
+        try {
+          const r = await pgMod.initPostgresStore({ dbFilePath: "./data/arka_db.json" });
+          if (r?.active && pgMod.isPostgresActive()) state = await pgMod.loadStateFromPg();
+        } catch {}
+      }
+      if (!state && fs.existsSync("./data/arka_db.json")) {
+        try { const p = JSON.parse(fs.readFileSync("./data/arka_db.json", "utf8")); state = p?.data ? p : { data: p }; } catch {}
+      }
+      const s = Array.isArray(state?.data?.settings) ? state.data.settings[0] : null;
+      if (!s) { if (pgMod) await pgMod.closePostgresPool().catch(() => {}); process.exit(0); }
+      const parseIds = (a, b) => Array.from(new Set([a || "", b || ""].join(" ").split(/[\s,;\n]+/).map(x => x.trim()).filter(Boolean)));
+      const tgToken = String(s.telegramBotToken || "").trim();
+      const baleToken = String(s.baleBotToken || "").trim();
+      const tgIds = tgToken && s.telegramBackupEnabled !== false ? parseIds(s.telegramAdminChatIds, s.telegramChatId) : [];
+      const baleIds = baleToken && s.baleBackupEnabled !== false ? parseIds(s.baleAdminChatIds, s.baleChatId) : [];
+      if (tgIds.length === 0 && baleIds.length === 0) { if (pgMod) await pgMod.closePostgresPool().catch(() => {}); process.exit(0); }
+      let buf = null;
+      if (pgMod?.generatePgSqlDump) {
+        const dump = await pgMod.generatePgSqlDump(state);
+        buf = zlib.gzipSync(Buffer.from(dump.sql, "utf8"), { level: 9 });
+      } else if (process.env.LATEST_SQL_FILE && fs.existsSync(process.env.LATEST_SQL_FILE)) {
+        const raw = fs.readFileSync(process.env.LATEST_SQL_FILE);
+        buf = process.env.LATEST_SQL_FILE.endsWith(".gz") ? raw : zlib.gzipSync(raw, { level: 9 });
+      }
+      if (!buf) { if (pgMod) await pgMod.closePostgresPool().catch(() => {}); process.exit(0); }
+      const d = new Date();
+      const stamp = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}_${String(d.getHours()).padStart(2,"0")}-${String(d.getMinutes()).padStart(2,"0")}`;
+      const fname = `ArkaPos_PreUpdate_Backup_${stamp}.sql.gz`;
+      const caption = `💾 فایل پشتیبان خودکار پیش از بروزرسانی آرکا (.sql.gz)\n🏢 مجموعه: ${s.restaurantName || "آرکا پوز"}\n🗜 حجم: ${(buf.length/1024).toFixed(1)} کیلوبایت`;
+      const sendDoc = async (url, chatId) => {
+        const ac = new AbortController(); const t = setTimeout(() => ac.abort(), 20000);
+        try {
+          const fd = new FormData();
+          fd.append("chat_id", chatId);
+          fd.append("document", new Blob([buf], { type: "application/gzip" }), fname);
+          fd.append("caption", caption);
+          const res = await fetch(url, { method: "POST", body: fd, signal: ac.signal });
+          const j = await res.json().catch(() => ({ ok: false }));
+          return Boolean(j?.ok);
+        } catch { return false; } finally { clearTimeout(t); }
+      };
+      let tgOk = 0, baleOk = 0;
+      await Promise.allSettled([
+        ...tgIds.map(id => sendDoc(`https://api.telegram.org/bot${tgToken}/sendDocument`, id).then(ok => { if (ok) tgOk++; })),
+        ...baleIds.map(id => sendDoc(`https://tapi.bale.ai/bot${baleToken}/sendDocument`, id).then(ok => { if (ok) baleOk++; }))
+      ]);
+      console.log(`[BOT BACKUP] Pre-update dispatch complete -> Telegram: ${tgOk}/${tgIds.length}, Bale: ${baleOk}/${baleIds.length}`);
+      if (pgMod) await pgMod.closePostgresPool().catch(() => {});
+    '
+  ) || echo -e "${YELLOW}[WARNING] Pre-update bot backup fallback finished with warnings (local backup is intact).${NC}"
+}
+
 # Safely wait for or release any lingering apt/dpkg locks (e.g. unattended-upgrades)
 wait_for_apt_lock() {
   local timeout=60
@@ -524,8 +605,9 @@ update_arka() {
     return 1
   fi
 
-  # 1. MANDATORY AUTOMATED BACKUP
+  # 1. MANDATORY AUTOMATED BACKUP + PRE-UPDATE BOT DISPATCH (BEFORE PULLING CODE OR RESTARTING)
   take_backup "$INSTALL_DIR"
+  send_preupdate_bot_backup "$INSTALL_DIR" "pre-update"
 
   echo -e "\n${CYAN}[1/4] Pulling latest updates from Git...${NC}"
   cd "$INSTALL_DIR" || return 1

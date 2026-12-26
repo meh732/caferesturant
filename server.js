@@ -2704,6 +2704,8 @@ async function answerCallbackQuery(token, platform, queryId) {
 }
 
 async function sendTelegramDocDirect(token, chatId, caption, buffer, filename) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
   try {
     const safeName = filename || 'ArkaPos_PostgreSQL_Backup.sql.gz';
     const lowerName = safeName.toLowerCase();
@@ -2720,15 +2722,20 @@ async function sendTelegramDocDirect(token, chatId, caption, buffer, filename) {
     formData.append('parse_mode', 'HTML');
     const res = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
       method: 'POST',
-      body: formData
+      body: formData,
+      signal: controller.signal
     });
     return await res.json().catch(() => ({ ok: false }));
   } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: err?.name === 'AbortError' ? 'Timeout (20s)' : String(err) };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 async function sendBaleDocDirect(token, chatId, caption, buffer, filename) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
   try {
     const safeName = filename || 'ArkaPos_PostgreSQL_Backup.sql.gz';
     const lowerName = safeName.toLowerCase();
@@ -2744,11 +2751,14 @@ async function sendBaleDocDirect(token, chatId, caption, buffer, filename) {
     if (caption) formData.append('caption', String(caption).replace(/<\/?[^>]+(>|$)/g, ''));
     const res = await fetch(`https://tapi.bale.ai/bot${token}/sendDocument`, {
       method: 'POST',
-      body: formData
+      body: formData,
+      signal: controller.signal
     });
     return await res.json().catch(() => ({ ok: false }));
   } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: err?.name === 'AbortError' ? 'Timeout (20s)' : String(err) };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -2794,6 +2804,7 @@ async function dispatchServerAutoBackup(isManual = false, targetChatId = null, t
   let telegramSent = 0;
   let baleSent = 0;
   const errors = [];
+  const dispatchTasks = [];
 
   // 1. Telegram
   const tgToken = activeSettings.telegramBotToken?.trim();
@@ -2804,13 +2815,16 @@ async function dispatchServerAutoBackup(isManual = false, targetChatId = null, t
       tgAdmins = tgAdmins.includes(cleanTarget) ? [cleanTarget] : [];
     }
     for (const chatId of tgAdmins) {
-      try {
-        const res = await sendTelegramDocDirect(tgToken, chatId, caption, buffer, filename);
-        if (res?.ok) telegramSent++;
-        else errors.push(`Telegram (${chatId}): ${res?.error || 'ارسال ناموفق'}`);
-      } catch (err) {
-        errors.push(`Telegram (${chatId}): ${String(err)}`);
-      }
+      dispatchTasks.push(
+        sendTelegramDocDirect(tgToken, chatId, caption, buffer, filename)
+          .then((res) => {
+            if (res?.ok) telegramSent++;
+            else errors.push(`Telegram (${chatId}): ${res?.error || 'ارسال ناموفق'}`);
+          })
+          .catch((err) => {
+            errors.push(`Telegram (${chatId}): ${String(err)}`);
+          })
+      );
     }
   }
 
@@ -2823,15 +2837,20 @@ async function dispatchServerAutoBackup(isManual = false, targetChatId = null, t
       baleAdmins = baleAdmins.includes(cleanTarget) ? [cleanTarget] : [];
     }
     for (const chatId of baleAdmins) {
-      try {
-        const res = await sendBaleDocDirect(baleToken, chatId, caption, buffer, filename);
-        if (res?.ok) baleSent++;
-        else errors.push(`Bale (${chatId}): ${res?.error || 'ارسال ناموفق'}`);
-      } catch (err) {
-        errors.push(`Bale (${chatId}): ${String(err)}`);
-      }
+      dispatchTasks.push(
+        sendBaleDocDirect(baleToken, chatId, caption, buffer, filename)
+          .then((res) => {
+            if (res?.ok) baleSent++;
+            else errors.push(`Bale (${chatId}): ${res?.error || 'ارسال ناموفق'}`);
+          })
+          .catch((err) => {
+            errors.push(`Bale (${chatId}): ${String(err)}`);
+          })
+      );
     }
   }
+
+  await Promise.allSettled(dispatchTasks);
 
   const success = (telegramSent + baleSent) > 0;
   if (success || isManual) {

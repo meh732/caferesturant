@@ -14,11 +14,13 @@ import {
   Building2, Package, ArrowLeftRight, ClipboardCheck, Plus, Minus, Search, Filter, 
   AlertTriangle, CheckCircle2, TrendingDown, Layers, DollarSign, Edit2, Trash2, 
   Eye, ShieldCheck, MapPin, Phone, User, ArrowDownRight, ArrowUpRight, SlidersHorizontal, X, FileSpreadsheet,
-  ArrowUpDown, ArrowUp, ArrowDown
+  ArrowUpDown, ArrowUp, ArrowDown, Flame, ShoppingCart
 } from 'lucide-react';
 import RawMaterialCategoryModal from './RawMaterialCategoryModal';
 import MaterialWarehouseAssignmentModal from './MaterialWarehouseAssignmentModal';
+import MigrateSalesWarehouseModal from './MigrateSalesWarehouseModal';
 import PaginationBar, { paginateItems } from '../Common/PaginationBar';
+import { setDefaultWarehouseRole, WarehouseDefaultRole } from '../../lib/warehouseMigrationService';
 
 interface WarehousesInventoryTabProps {
   onOpenNewWarehouse: () => void;
@@ -102,6 +104,9 @@ export default function WarehousesInventoryTab({
   const [assignmentNotice, setAssignmentNotice] = useState<string | null>(null);
   const [isOutOfScopeModalOpen, setIsOutOfScopeModalOpen] = useState(false);
   const [isCleaningOutOfScope, setIsCleaningOutOfScope] = useState(false);
+  const [isMigrateSalesModalOpen, setIsMigrateSalesModalOpen] = useState(false);
+  const [migrateTargetWhId, setMigrateTargetWhId] = useState<number | null>(null);
+  const [isUpdatingDefaultRole, setIsUpdatingDefaultRole] = useState<WarehouseDefaultRole | null>(null);
   const [matrixSortKey, setMatrixSortKey] = useState<MatrixSortKey>('code');
   const [matrixSortDir, setMatrixSortDir] = useState<SortDir>('asc');
   const [matrixPage, setMatrixPage] = useState<number>(1);
@@ -289,7 +294,18 @@ export default function WarehousesInventoryTab({
     }
   };
 
-  const kitchenWh = useMemo(() => warehouses.find(w => w.isProductionDefault), [warehouses]);
+  const activeWarehouses = useMemo(
+    () => warehouses.filter(w => w.id && w.isActive !== false),
+    [warehouses]
+  );
+  const kitchenWh = useMemo(
+    () => warehouses.find(w => w.isProductionDefault && w.isActive !== false) || warehouses.find(w => w.isProductionDefault),
+    [warehouses]
+  );
+  const purchaseWh = useMemo(
+    () => warehouses.find(w => w.isPurchaseDefault && w.isActive !== false) || warehouses.find(w => w.isPurchaseDefault),
+    [warehouses]
+  );
   const centralWh = useMemo(() => warehouses.find(w => w.type === 'central'), [warehouses]);
 
   // Filtered & sorted materials for Live Matrix table (strictly respects allowedWarehouseIds per warehouse)
@@ -492,6 +508,31 @@ export default function WarehousesInventoryTab({
       reason: delta > 0 ? `افزایش سریع موجودی (${mat.name})` : `کاهش سریع موجودی (${mat.name})`,
       referenceId: 'QUICK-ADJ',
     });
+  };
+
+  const handleChangeDefaultWarehouseRole = async (warehouseId: number, role: WarehouseDefaultRole) => {
+    if (!warehouseId || !canManageWh || isUpdatingDefaultRole) return;
+    setIsUpdatingDefaultRole(role);
+    try {
+      const updated = await setDefaultWarehouseRole(warehouseId, role);
+      const roleLabel =
+        role === 'production'
+          ? 'انبار پیش‌فرض فروش، تولید و پخت‌وپز'
+          : 'انبار پیش‌فرض ورود فاکتورهای خرید';
+      setAssignmentNotice(`${roleLabel} با موفقیت به «${updated.name}» تغییر یافت.`);
+      setTimeout(() => setAssignmentNotice(null), 6000);
+    } catch (err: any) {
+      console.error('Failed to change default warehouse role:', err);
+      setAssignmentNotice(err?.message || 'خطا در تغییر انبار پیش‌فرض.');
+      setTimeout(() => setAssignmentNotice(null), 6000);
+    } finally {
+      setIsUpdatingDefaultRole(null);
+    }
+  };
+
+  const handleOpenMigrateSalesModal = (targetWhId?: number | null) => {
+    setMigrateTargetWhId(targetWhId ?? kitchenWh?.id ?? activeWarehouses[0]?.id ?? null);
+    setIsMigrateSalesModalOpen(true);
   };
 
   const handleZeroOutResidualEntries = async () => {
@@ -1336,19 +1377,138 @@ export default function WarehousesInventoryTab({
       {/* ----------------- VIEW 2: WAREHOUSES LIST ----------------- */}
       {innerView === 'warehouses' && (
         <div className="space-y-4">
-          <div className="flex justify-between items-center">
+          <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
             <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
               <Building2 size={20} className="text-blue-600" />
               <span>فهرست انبارهای تعریف‌شده در سیستم</span>
             </h3>
-            <button
-              onClick={onOpenNewWarehouse}
-              className="py-2 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
-            >
-              <Plus size={15} />
-              <span>تعریف انبار جدید</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {canManageWh && warehouses.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenMigrateSalesModal(kitchenWh?.id ?? activeWarehouses[0]?.id)}
+                  className="min-h-[38px] py-2 px-3.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-bold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <ArrowLeftRight size={15} className="text-amber-600" />
+                  <span>انتقال فاکتورهای فروش قبلی</span>
+                </button>
+              )}
+              {canManageWh && (
+                <button
+                  onClick={onOpenNewWarehouse}
+                  className="min-h-[38px] py-2 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <Plus size={15} />
+                  <span>تعریف انبار جدید</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* Default Sales / Production / Purchase Warehouse Switcher & One-Click Historical Migration Panel */}
+          {warehouses.length > 0 && (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Flame size={17} className="text-amber-600 shrink-0" />
+                    <span>تنظیم انبار پیش‌فرض فروش، تولید/پخت‌وپز و خرید</span>
+                  </h4>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    در این بخش می‌توانید انبار کسر خودکار فروش و پخت‌وپز و انبار پیش‌فرض خرید را مستقیماً تغییر دهید و در صورت نیاز همه فاکتورهای فروش قبلی را به انبار جدید منتقل کنید.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {/* Sales & Production/Cooking Default Warehouse */}
+                <div className="p-3.5 rounded-2xl bg-amber-50/50 border border-amber-200/80 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                      <Flame size={14} className="text-amber-600 shrink-0" />
+                      <span>انبار فروش، تولید و پخت‌وپز (کسر خودکار فاکتورها)</span>
+                    </label>
+                    {kitchenWh && (
+                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-900">
+                        {kitchenWh.code}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <select
+                      value={kitchenWh?.id || ''}
+                      disabled={!canManageWh || isUpdatingDefaultRole !== null}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        if (nextId && nextId !== kitchenWh?.id) {
+                          handleChangeDefaultWarehouseRole(nextId, 'production');
+                        }
+                      }}
+                      className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-amber-300 bg-white focus:ring-2 focus:ring-amber-500 outline-none text-xs sm:text-sm font-bold text-slate-800 disabled:opacity-60"
+                    >
+                      {!kitchenWh && <option value="">انتخاب انبار فروش و پخت‌وپز...</option>}
+                      {(activeWarehouses.length > 0 ? activeWarehouses : warehouses).map((wh) => (
+                        <option key={wh.id} value={wh.id}>
+                          {wh.name} ({wh.code})
+                        </option>
+                      ))}
+                    </select>
+
+                    {canManageWh && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenMigrateSalesModal(kitchenWh?.id ?? activeWarehouses[0]?.id)}
+                        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                      >
+                        <ArrowLeftRight size={14} />
+                        <span>انتقال همه فاکتورهای قبلی به این انبار</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Purchase Default Warehouse */}
+                <div className="p-3.5 rounded-2xl bg-blue-50/50 border border-blue-200/80 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-blue-950 flex items-center gap-1.5">
+                      <ShoppingCart size={14} className="text-blue-600 shrink-0" />
+                      <span>انبار پیش‌فرض ورود فاکتورهای خرید کالا</span>
+                    </label>
+                    {purchaseWh && (
+                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-blue-100 text-blue-900">
+                        {purchaseWh.code}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <select
+                      value={purchaseWh?.id || ''}
+                      disabled={!canManageWh || isUpdatingDefaultRole !== null}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        if (nextId && nextId !== purchaseWh?.id) {
+                          handleChangeDefaultWarehouseRole(nextId, 'purchase');
+                        }
+                      }}
+                      className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-blue-300 bg-white focus:ring-2 focus:ring-blue-500 outline-none text-xs sm:text-sm font-bold text-slate-800 disabled:opacity-60"
+                    >
+                      {!purchaseWh && <option value="">انتخاب انبار پیش‌فرض خرید...</option>}
+                      {(activeWarehouses.length > 0 ? activeWarehouses : warehouses).map((wh) => (
+                        <option key={wh.id} value={wh.id}>
+                          {wh.name} ({wh.code})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="text-[11px] text-blue-800/80">
+                    هنگام ثبت فاکتور خرید مواد اولیه و کالا، این انبار به‌طور خودکار به‌عنوان مقصد انتخاب می‌شود.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {warehouses.map(wh => {
@@ -1360,7 +1520,11 @@ export default function WarehousesInventoryTab({
               return (
                 <div
                   key={wh.id}
-                  className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs hover:shadow-md transition-shadow flex flex-col justify-between space-y-4"
+                  className={`bg-white p-5 rounded-2xl border shadow-xs hover:shadow-md transition-shadow flex flex-col justify-between space-y-4 ${
+                    wh.isProductionDefault
+                      ? 'border-amber-300 ring-1 ring-amber-200/70'
+                      : 'border-slate-200'
+                  }`}
                 >
                   <div>
                     {/* Header tags */}
@@ -1377,12 +1541,17 @@ export default function WarehousesInventoryTab({
                       <div className="flex flex-col items-end gap-1">
                         {wh.isProductionDefault && (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200">
-                            ★ خط تولید/آشپزخانه
+                            ★ فروش و تولید/پخت‌وپز
                           </span>
                         )}
                         {wh.isPurchaseDefault && (
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-900 border border-blue-200">
                             ★ پیش‌فرض خرید
+                          </span>
+                        )}
+                        {wh.isActive === false && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                            غیرفعال
                           </span>
                         )}
                       </div>
@@ -1412,15 +1581,40 @@ export default function WarehousesInventoryTab({
                   </div>
 
                   {/* Stats and Action Footer */}
-                  <div className="pt-3 border-t border-slate-100">
-                    <div className="flex justify-between items-center text-xs mb-3">
+                  <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                    <div className="flex justify-between items-center text-xs">
                       <span className="text-slate-500">ارزش کل کالاهای این انبار:</span>
                       <span className="font-mono font-bold text-slate-900 text-sm">
                         {formatCurrency(whValuation)}
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                    {/* Quick Role & Invoice Migration Actions */}
+                    {canManageWh && wh.isActive !== false && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {!wh.isProductionDefault && (
+                          <button
+                            type="button"
+                            disabled={isUpdatingDefaultRole !== null}
+                            onClick={() => handleChangeDefaultWarehouseRole(wh.id!, 'production')}
+                            className="min-h-[32px] py-1 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200/80 text-amber-900 text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Flame size={12} className="text-amber-600" />
+                            <span>انبار فروش/پخت شود</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenMigrateSalesModal(wh.id!)}
+                          className="min-h-[32px] py-1 px-2.5 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200/80 text-teal-800 text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                        >
+                          <ArrowLeftRight size={12} className="text-teal-600" />
+                          <span>انتقال فاکتورهای قبلی</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-slate-100">
                       <span className="text-[11px] text-slate-500">
                         {itemsCountInWh} قلم موجود • {rawMaterials.filter(m => isMaterialVisibleInWarehouse(m, wh.id)).length} کالای مجاز
                       </span>
@@ -1774,6 +1968,29 @@ export default function WarehousesInventoryTab({
           if (changedCount > 0) {
             setAssignmentNotice(`تنظیمات انبار برای ${changedCount} کالا با موفقیت ذخیره شد.`);
             setTimeout(() => setAssignmentNotice(null), 5500);
+          }
+        }}
+      />
+
+      {/* Historical Sales Invoices Warehouse Migration Modal */}
+      <MigrateSalesWarehouseModal
+        isOpen={isMigrateSalesModalOpen}
+        onClose={() => setIsMigrateSalesModalOpen(false)}
+        warehouses={warehouses}
+        initialTargetWarehouseId={migrateTargetWhId}
+        onCompleted={(res) => {
+          const parts: string[] = [];
+          if (res.migratedTransactionCount > 0 || res.migratedOrderCount > 0) {
+            parts.push(
+              `${res.migratedOrderCount.toLocaleString('fa-IR')} فاکتور فروش (${res.migratedTransactionCount.toLocaleString('fa-IR')} ردیف کاردکس) به انبار «${res.targetWarehouseName}» منتقل و موجودی‌ها دقیقاً بازمحاسبه شد.`
+            );
+          }
+          if (res.setAsProductionDefault) {
+            parts.push(`انبار «${res.targetWarehouseName}» به‌عنوان انبار پیش‌فرض فروش و پخت‌وپز ثبت شد.`);
+          }
+          if (parts.length > 0) {
+            setAssignmentNotice(parts.join(' '));
+            setTimeout(() => setAssignmentNotice(null), 8000);
           }
         }}
       />

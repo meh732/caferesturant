@@ -302,8 +302,12 @@ echo ===========================================================================
 echo             2. Update Arka POS from GitHub (Force Sync + Rebuild)
 echo ==============================================================================
 echo.
-echo [1/6] Creating automated pre-update safety backup...
+echo [1/6] Creating automated pre-update safety backup and sending to bots...
 call :CREATE_BACKUP_ACTION
+if exist "scripts\send-preupdate-bot-backup.mjs" (
+    echo [BOT BACKUP] Sending pre-update database backup to Telegram ^& Bale bots...
+    call node scripts\send-preupdate-bot-backup.mjs --reason=pre-update
+)
 
 echo.
 echo [2/6] Fetching and synchronizing latest code from GitHub...

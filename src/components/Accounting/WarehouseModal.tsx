@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { db, Warehouse, WarehouseType } from '../../lib/db';
-import { X, Building2, Save, AlertCircle, CheckCircle2, ShieldAlert } from 'lucide-react';
+import { triggerServerDbSync } from '../../lib/serverSync';
+import { X, Building2, Save, AlertCircle } from 'lucide-react';
 
 interface WarehouseModalProps {
   isOpen: boolean;
@@ -10,7 +11,7 @@ interface WarehouseModalProps {
 
 const WAREHOUSE_TYPES: { type: WarehouseType; label: string; desc: string }[] = [
   { type: 'central', label: 'انبار مرکزی (تدارکات و دپو)', desc: 'انبار مادر جهت دریافت عمده کالاها و توزیع' },
-  { type: 'kitchen_production', label: 'انبار خط تولید و آشپزخانه', desc: 'انبار مصرف مستقیم در پخت (کسر خودکار هنگام فروش)' },
+  { type: 'kitchen_production', label: 'انبار خط تولید، پخت‌وپز و فروش', desc: 'انبار مصرف مستقیم در پخت و فروش (کسر خودکار هنگام فروش)' },
   { type: 'cold_storage', label: 'سردخانه مواد پروتئینی و لبنی', desc: 'نگهداری گوشت، مرغ و اقلام فسادپذیر در دمای پایین' },
   { type: 'dry_storage', label: 'انبار مواد خشک و غلات', desc: 'برنج، روغن، حبوبات، ادویه و بسته‌بندی‌ها' },
   { type: 'bar', label: 'انبار بار، نوشیدنی و کافه', desc: 'نوشیدنی‌ها، سیروپ و ملزومات بار' },
@@ -82,45 +83,50 @@ export default function WarehouseModal({
     }
 
     try {
-      // If marking as default, unset other defaults
-      if (isProductionDefault) {
-        const others = await db.warehouses.where('isProductionDefault').equals(1 as any).toArray();
-        for (const o of others) {
-          if (o.id && (!initialWarehouse?.id || o.id !== initialWarehouse.id)) {
-            await db.warehouses.update(o.id, { isProductionDefault: false });
+      const effectiveIsActive = (isProductionDefault || isPurchaseDefault) ? true : isActive;
+
+      await db.transaction('rw', [db.warehouses], async () => {
+        const allWarehouses = await db.warehouses.toArray();
+
+        // IndexedDB does not reliably index JS booleans via .equals(1); scan all warehouses atomically.
+        if (isProductionDefault) {
+          for (const o of allWarehouses) {
+            if (o.id && o.isProductionDefault && (!initialWarehouse?.id || o.id !== initialWarehouse.id)) {
+              await db.warehouses.update(o.id, { isProductionDefault: false });
+            }
           }
         }
-      }
 
-      if (isPurchaseDefault) {
-        const others = await db.warehouses.where('isPurchaseDefault').equals(1 as any).toArray();
-        for (const o of others) {
-          if (o.id && (!initialWarehouse?.id || o.id !== initialWarehouse.id)) {
-            await db.warehouses.update(o.id, { isPurchaseDefault: false });
+        if (isPurchaseDefault) {
+          for (const o of allWarehouses) {
+            if (o.id && o.isPurchaseDefault && (!initialWarehouse?.id || o.id !== initialWarehouse.id)) {
+              await db.warehouses.update(o.id, { isPurchaseDefault: false });
+            }
           }
         }
-      }
 
-      const whData: Omit<Warehouse, 'id'> = {
-        name: name.trim(),
-        code: code.trim().toUpperCase(),
-        type,
-        manager: manager.trim(),
-        phone: phone.trim(),
-        location: location.trim(),
-        isProductionDefault,
-        isPurchaseDefault,
-        isActive,
-        notes: notes.trim(),
-        createdAt: initialWarehouse?.createdAt || new Date(),
-      };
+        const whData: Omit<Warehouse, 'id'> = {
+          name: name.trim(),
+          code: code.trim().toUpperCase(),
+          type,
+          manager: manager.trim(),
+          phone: phone.trim(),
+          location: location.trim(),
+          isProductionDefault,
+          isPurchaseDefault,
+          isActive: effectiveIsActive,
+          notes: notes.trim(),
+          createdAt: initialWarehouse?.createdAt || new Date(),
+        };
 
-      if (initialWarehouse?.id) {
-        await db.warehouses.update(initialWarehouse.id, whData);
-      } else {
-        await db.warehouses.add(whData as Warehouse);
-      }
+        if (initialWarehouse?.id) {
+          await db.warehouses.update(initialWarehouse.id, whData);
+        } else {
+          await db.warehouses.add(whData as Warehouse);
+        }
+      });
 
+      triggerServerDbSync(100);
       onClose();
     } catch (err: any) {
       console.error(err);
@@ -256,10 +262,10 @@ export default function WarehouseModal({
               />
               <div>
                 <span className="text-xs font-bold text-slate-800">
-                  انبار پیش‌فرض خط تولید و پخت (آشپزخانه)
+                  انبار پیش‌فرض فروش، خط تولید و پخت‌وپز (آشپزخانه)
                 </span>
                 <p className="text-[11px] text-slate-500">
-                  مواد اولیه مصرفی در فاکتورهای فروش رستوران به صورت اتوماتیک از این انبار کسر خواهد شد.
+                  مواد اولیه و کالاهای مصرفی در فاکتورهای فروش به‌صورت خودکار از این انبار کسر خواهند شد.
                 </p>
               </div>
             </label>

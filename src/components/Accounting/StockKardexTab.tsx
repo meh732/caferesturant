@@ -6,7 +6,7 @@ import PaginationBar, { paginateItems } from '../Common/PaginationBar';
 import { format } from 'date-fns-jalali';
 import { 
   FileSpreadsheet, Search, Filter, ArrowDownRight, ArrowUpRight, 
-  ArrowLeftRight, Trash2, Edit2, ShoppingBag, Utensils, ClipboardCheck, AlertTriangle, X
+  ArrowLeftRight, Trash2, Edit2, ShoppingBag, Utensils, ClipboardCheck, AlertTriangle, X, Check, Package
 } from 'lucide-react';
 
 interface StockKardexTabProps {
@@ -14,6 +14,98 @@ interface StockKardexTabProps {
   initialWarehouseId?: number;
   canEdit?: boolean;
   canDelete?: boolean;
+}
+
+interface SearchableMaterialOption {
+  id: number;
+  name: string;
+  code: string;
+  unit: string;
+  category: string;
+  txCount: number;
+}
+
+function normalizeSearchText(value?: string): string {
+  if (!value) return '';
+  const fa = '۰۱۲۳۴۵۶۷۸۹';
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  return String(value)
+    .replace(/ي/g, 'ی')
+    .replace(/ى/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/ة/g, 'ه')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/\u200c/g, ' ')
+    .replace(/[۰-۹]/g, d => String(fa.indexOf(d)))
+    .replace(/[٠-٩]/g, d => String(ar.indexOf(d)))
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function boundedLevenshtein(a: string, b: string, maxDist = 2): number {
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const m = a.length;
+  const n = b.length;
+  let prev = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    let rowMin = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    prev = curr;
+  }
+  return prev[n];
+}
+
+function scoreMaterialSuggestion(item: SearchableMaterialOption, rawQuery: string): number {
+  const q = normalizeSearchText(rawQuery);
+  if (!q) return 0;
+  const name = normalizeSearchText(item.name);
+  const code = normalizeSearchText(item.code);
+  const category = normalizeSearchText(item.category);
+
+  if (name === q || (code && code === q)) return 1000;
+  if (name.startsWith(q)) return 900;
+  if (code && code.startsWith(q)) return 860;
+
+  const nameWords = name.split(' ').filter(Boolean);
+  if (nameWords.some(w => w.startsWith(q))) return 820;
+
+  if (name.includes(q)) return 750;
+  if (code && code.includes(q)) return 700;
+
+  const queryTokens = q.split(' ').filter(Boolean);
+  if (queryTokens.length > 1 && queryTokens.every(t => name.includes(t) || code.includes(t) || category.includes(t))) {
+    return 680;
+  }
+
+  // Close / fuzzy match for slight typos or partial Persian spelling
+  if (q.length >= 2) {
+    const maxDist = q.length <= 4 ? 1 : 2;
+    let bestWordDist = maxDist + 1;
+    for (const w of nameWords) {
+      const d = boundedLevenshtein(q, w, maxDist);
+      if (d < bestWordDist) bestWordDist = d;
+      if (w.length > q.length) {
+        const prefixDist = boundedLevenshtein(q, w.slice(0, q.length), maxDist);
+        if (prefixDist < bestWordDist) bestWordDist = prefixDist;
+      }
+    }
+    const fullDist = boundedLevenshtein(q, name, maxDist);
+    if (fullDist < bestWordDist) bestWordDist = fullDist;
+    if (bestWordDist <= maxDist) {
+      return 600 - bestWordDist * 60;
+    }
+  }
+
+  if (category && category.includes(q)) return 420;
+  return 0;
 }
 
 export default function StockKardexTab({
@@ -30,14 +122,19 @@ export default function StockKardexTab({
   const [selectedMaterialId, setSelectedMaterialId] = useState<number | 'all'>(initialMaterialId || 'all');
   const [selectedType, setSelectedType] = useState<StockTransactionType | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [isSuggestionsOpen, setIsSuggestionsOpen] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [kardexNotice, setKardexNotice] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const tableCardRef = useRef<HTMLDivElement | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (initialMaterialId) {
       setSelectedMaterialId(initialMaterialId);
+      setSearchQuery('');
+      setIsSuggestionsOpen(false);
     }
   }, [initialMaterialId]);
 
@@ -46,6 +143,21 @@ export default function StockKardexTab({
       setSelectedWarehouseId(initialWarehouseId);
     }
   }, [initialWarehouseId]);
+
+  // Close suggestions dropdown on outside click/touch
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setIsSuggestionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, []);
 
   const handleEditStockTx = async (tx: StockTransaction) => {
     if (!tx.id) return;
@@ -87,27 +199,118 @@ export default function StockKardexTab({
     await db.stockTransactions.delete(tx.id);
   };
 
+  // Unified catalog of materials (active catalog + any historical items in Kardex) with live transaction counts
+  const searchableMaterials = useMemo<SearchableMaterialOption[]>(() => {
+    const countMap = new Map<number, number>();
+    const historicalMap = new Map<number, { name: string; unit: string }>();
+    for (const tx of transactions) {
+      if (selectedWarehouseId !== 'all' && tx.warehouseId !== selectedWarehouseId) continue;
+      countMap.set(tx.materialId, (countMap.get(tx.materialId) || 0) + 1);
+      if (!historicalMap.has(tx.materialId)) {
+        historicalMap.set(tx.materialId, { name: tx.materialName, unit: tx.unit });
+      }
+    }
+
+    const byId = new Map<number, SearchableMaterialOption>();
+    for (const m of rawMaterials) {
+      if (m.id === undefined) continue;
+      byId.set(m.id, {
+        id: m.id,
+        name: m.name,
+        code: m.code || '',
+        unit: m.unit || 'واحد',
+        category: m.category || '',
+        txCount: countMap.get(m.id) || 0,
+      });
+    }
+    for (const [matId, info] of historicalMap.entries()) {
+      if (!byId.has(matId)) {
+        byId.set(matId, {
+          id: matId,
+          name: info.name,
+          code: '',
+          unit: info.unit || 'واحد',
+          category: '',
+          txCount: countMap.get(matId) || 0,
+        });
+      }
+    }
+
+    return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'fa'));
+  }, [rawMaterials, transactions, selectedWarehouseId]);
+
+  const selectedMaterialOption = useMemo(() => {
+    if (selectedMaterialId === 'all') return null;
+    return searchableMaterials.find(m => m.id === selectedMaterialId) || null;
+  }, [searchableMaterials, selectedMaterialId]);
+
+  // Closest matching material suggestions for the search autocomplete dropdown
+  const materialSuggestions = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      return searchableMaterials
+        .filter(m => m.txCount > 0)
+        .sort((a, b) => b.txCount - a.txCount || a.name.localeCompare(b.name, 'fa'))
+        .slice(0, 12);
+    }
+    return searchableMaterials
+      .map(item => ({ item, score: scoreMaterialSuggestion(item, q) }))
+      .filter(entry => entry.score > 0)
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.item.txCount !== a.item.txCount) return b.item.txCount - a.item.txCount;
+        return a.item.name.localeCompare(b.item.name, 'fa');
+      })
+      .slice(0, 12)
+      .map(entry => entry.item);
+  }, [searchableMaterials, searchQuery]);
+
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [searchQuery, isSuggestionsOpen]);
+
+  const handleSelectSuggestedMaterial = (material: SearchableMaterialOption) => {
+    setSelectedMaterialId(material.id);
+    setSearchQuery(material.name);
+    setIsSuggestionsOpen(false);
+    setCurrentPage(1);
+  };
+
+  const handleClearSearchAndMaterial = () => {
+    setSearchQuery('');
+    setSelectedMaterialId('all');
+    setIsSuggestionsOpen(false);
+    setCurrentPage(1);
+  };
+
   // Filtered transactions
   const filteredTransactions = useMemo(() => {
+    const normalizedQuery = normalizeSearchText(searchQuery);
+    const isExactSelectedMaterialQuery =
+      selectedMaterialOption !== null &&
+      normalizedQuery !== '' &&
+      normalizedQuery === normalizeSearchText(selectedMaterialOption.name);
+
     return transactions
       .filter(tx => {
         if (selectedWarehouseId !== 'all' && tx.warehouseId !== selectedWarehouseId) return false;
         if (selectedMaterialId !== 'all' && tx.materialId !== selectedMaterialId) return false;
         if (selectedType !== 'all' && tx.type !== selectedType) return false;
 
-        if (searchQuery.trim()) {
-          const q = searchQuery.trim().toLowerCase();
-          const matchesMat = tx.materialName.toLowerCase().includes(q);
-          const matchesWh = tx.warehouseName.toLowerCase().includes(q);
-          const matchesRef = tx.referenceId?.toLowerCase().includes(q);
-          const matchesDesc = tx.description?.toLowerCase().includes(q);
+        // When user explicitly selected an exact material from suggestions, show strictly that exact item's rows
+        // without re-filtering descriptions/notes by the material name.
+        if (normalizedQuery && !isExactSelectedMaterialQuery) {
+          const matchesMat = normalizeSearchText(tx.materialName).includes(normalizedQuery);
+          const matchesWh = normalizeSearchText(tx.warehouseName).includes(normalizedQuery);
+          const matchesRef = normalizeSearchText(tx.referenceId).includes(normalizedQuery);
+          const matchesDesc = normalizeSearchText(tx.description).includes(normalizedQuery);
           return matchesMat || matchesWh || matchesRef || matchesDesc;
         }
 
         return true;
       })
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [transactions, selectedWarehouseId, selectedMaterialId, selectedType, searchQuery]);
+  }, [transactions, selectedWarehouseId, selectedMaterialId, selectedMaterialOption, selectedType, searchQuery]);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -208,7 +411,9 @@ export default function StockKardexTab({
           <div>
             <span className="text-xs font-semibold text-emerald-700">کل ورودی به انبار (+)</span>
             <h3 className="text-xl font-bold text-emerald-900 mt-1 font-mono">
-              {totalInboundQty.toLocaleString()} واحد
+              {selectedMaterialOption
+                ? formatQuantityWithSubUnit(totalInboundQty, selectedMaterialOption.unit)
+                : `${totalInboundQty.toLocaleString()} واحد`}
             </h3>
             <span className="text-[11px] text-emerald-600 mt-1 block">
               خرید و حواله ورودی
@@ -223,7 +428,9 @@ export default function StockKardexTab({
           <div>
             <span className="text-xs font-semibold text-amber-700">کل خروجی از انبار (-)</span>
             <h3 className="text-xl font-bold text-amber-900 mt-1 font-mono">
-              {totalOutboundQty.toLocaleString()} واحد
+              {selectedMaterialOption
+                ? formatQuantityWithSubUnit(totalOutboundQty, selectedMaterialOption.unit)
+                : `${totalOutboundQty.toLocaleString()} واحد`}
             </h3>
             <span className="text-[11px] text-amber-600 mt-1 block">
               مصرف فروش، پخت و حواله
@@ -253,23 +460,170 @@ export default function StockKardexTab({
       {/* Filters Bar */}
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 flex-1">
-          {/* Search */}
-          <div className="relative min-w-[200px] flex-1 max-w-xs">
+          {/* Smart Material Autocomplete Search */}
+          <div ref={searchBoxRef} className="relative min-w-[220px] flex-1 max-w-sm">
             <input
               type="text"
               value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder="جستجو در شرح سند یا کالا..."
-              className="w-full pl-3 pr-9 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 outline-none text-xs"
+              onFocus={() => setIsSuggestionsOpen(true)}
+              onChange={e => {
+                const nextVal = e.target.value;
+                setSearchQuery(nextVal);
+                setIsSuggestionsOpen(true);
+                // If user edits text away from a previously picked material, unlock exact filter to show new suggestions
+                if (
+                  selectedMaterialId !== 'all' &&
+                  (!selectedMaterialOption || normalizeSearchText(nextVal) !== normalizeSearchText(selectedMaterialOption.name))
+                ) {
+                  setSelectedMaterialId('all');
+                }
+              }}
+              onKeyDown={e => {
+                if (!isSuggestionsOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+                  setIsSuggestionsOpen(true);
+                  return;
+                }
+                if (!isSuggestionsOpen || materialSuggestions.length === 0) {
+                  if (e.key === 'Escape') setIsSuggestionsOpen(false);
+                  return;
+                }
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setHighlightedIndex(prev => (prev + 1) % materialSuggestions.length);
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setHighlightedIndex(prev => (prev - 1 + materialSuggestions.length) % materialSuggestions.length);
+                } else if (e.key === 'Enter') {
+                  const chosen = materialSuggestions[highlightedIndex];
+                  if (chosen) {
+                    e.preventDefault();
+                    handleSelectSuggestedMaterial(chosen);
+                  }
+                } else if (e.key === 'Escape') {
+                  setIsSuggestionsOpen(false);
+                }
+              }}
+              placeholder="جستجو و انتخاب دقیق کالا یا شماره سند..."
+              className={`w-full pl-9 pr-9 py-2 min-h-[40px] rounded-xl border text-xs outline-none transition-all ${
+                selectedMaterialOption
+                  ? 'border-blue-500 bg-blue-50/40 font-bold text-slate-900 ring-2 ring-blue-500/20'
+                  : 'border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500'
+              }`}
             />
-            <Search size={15} className="absolute right-3 top-2.5 text-slate-400" />
+            <Search size={15} className={`absolute right-3 top-3 ${selectedMaterialOption ? 'text-blue-600' : 'text-slate-400'}`} />
+
+            {(searchQuery || selectedMaterialId !== 'all') && (
+              <button
+                type="button"
+                onClick={handleClearSearchAndMaterial}
+                title="پاک کردن فیلتر کالا و جستجو"
+                className="absolute left-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            )}
+
+            {/* Autocomplete Suggestions Dropdown */}
+            {isSuggestionsOpen && (
+              <div className="absolute right-0 left-0 top-full mt-1.5 bg-white rounded-2xl border border-slate-200 shadow-xl z-40 overflow-hidden">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[11px] text-slate-500 font-semibold">
+                  <span>
+                    {searchQuery.trim()
+                      ? `کالاهای پیشنهادی نزدیک به «${searchQuery.trim()}»`
+                      : 'انتخاب سریع کالاهای دارای گردش'}
+                  </span>
+                  <span className="font-mono">{materialSuggestions.length} مورد</span>
+                </div>
+
+                {materialSuggestions.length === 0 ? (
+                  <div className="px-3.5 py-4 text-center text-xs text-slate-500">
+                    کالایی با نام مشابه یافت نشد.
+                    {searchQuery.trim() && (
+                      <div className="text-[11px] text-slate-400 mt-1">
+                        نتایج جدول به صورت متنی در شرح و شماره سند فیلتر شده‌اند.
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <ul className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                    {materialSuggestions.map((mat, idx) => {
+                      const isSelected = selectedMaterialId === mat.id;
+                      const isHighlighted = idx === highlightedIndex;
+                      return (
+                        <li key={mat.id}>
+                          <button
+                            type="button"
+                            onMouseDown={e => e.preventDefault()}
+                            onMouseEnter={() => setHighlightedIndex(idx)}
+                            onClick={() => handleSelectSuggestedMaterial(mat)}
+                            className={`w-full min-h-[44px] px-3 py-2 text-right flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                              isSelected
+                                ? 'bg-blue-50 text-blue-900'
+                                : isHighlighted
+                                ? 'bg-slate-100/90 text-slate-900'
+                                : 'hover:bg-slate-50 text-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Package size={14} className={isSelected ? 'text-blue-600 shrink-0' : 'text-slate-400 shrink-0'} />
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold truncate flex items-center gap-1.5">
+                                  <span className="truncate">{mat.name}</span>
+                                  {isSelected && <Check size={13} className="text-blue-600 shrink-0" />}
+                                </div>
+                                <div className="text-[10px] text-slate-500 flex items-center gap-1.5 mt-0.5">
+                                  {mat.code && <span className="font-mono">{mat.code}</span>}
+                                  {mat.code && <span>•</span>}
+                                  <span>{mat.unit}</span>
+                                  {mat.category && (
+                                    <>
+                                      <span>•</span>
+                                      <span className="truncate">{mat.category}</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <span
+                              className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-lg shrink-0 ${
+                                mat.txCount > 0
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/60'
+                                  : 'bg-slate-100 text-slate-400'
+                              }`}
+                            >
+                              {mat.txCount} ردیف
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+
+                {searchQuery.trim() && (
+                  <div className="px-3 py-2 bg-slate-50/90 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => {
+                        setSelectedMaterialId('all');
+                        setIsSuggestionsOpen(false);
+                      }}
+                      className="text-[11px] font-semibold text-blue-600 hover:text-blue-800 cursor-pointer truncate"
+                    >
+                      جستجوی آزاد «{searchQuery.trim()}» در کل شرح اسناد و فاکتورها
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Warehouse Filter */}
           <select
             value={selectedWarehouseId}
             onChange={e => setSelectedWarehouseId(e.target.value === 'all' ? 'all' : Number(e.target.value))}
-            className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 font-bold text-xs outline-none"
+            className="px-3 py-2 min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 font-bold text-xs outline-none"
           >
             <option value="all">همه انبارها</option>
             {warehouses.map(w => (
@@ -282,13 +636,23 @@ export default function StockKardexTab({
           {/* Material Filter */}
           <select
             value={selectedMaterialId}
-            onChange={e => setSelectedMaterialId(e.target.value === 'all' ? 'all' : Number(e.target.value))}
-            className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 font-bold text-xs outline-none"
+            onChange={e => {
+              const val = e.target.value === 'all' ? 'all' : Number(e.target.value);
+              setSelectedMaterialId(val);
+              if (val === 'all') {
+                setSearchQuery('');
+              } else {
+                const found = searchableMaterials.find(m => m.id === val);
+                if (found) setSearchQuery(found.name);
+              }
+              setIsSuggestionsOpen(false);
+            }}
+            className="px-3 py-2 min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 font-bold text-xs outline-none"
           >
             <option value="all">همه اقلام و کالاها</option>
-            {rawMaterials.map(m => (
+            {searchableMaterials.map(m => (
               <option key={m.id} value={m.id}>
-                {m.name} ({m.code})
+                {m.name}{m.code ? ` (${m.code})` : ''}
               </option>
             ))}
           </select>
