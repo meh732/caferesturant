@@ -106,6 +106,49 @@ export function escapeHtml(val: string | number | undefined | null): string {
     .replace(/'/g, '&#39;');
 }
 
+function collectLocalFontFaceCss(): string {
+  if (typeof document === 'undefined') return '';
+  const rules: string[] = [];
+  const origin = window.location.origin;
+
+  for (let i = 0; i < document.styleSheets.length; i++) {
+    const sheet = document.styleSheets[i] as CSSStyleSheet;
+    let cssRules: CSSRuleList | undefined;
+    try {
+      // Only read same-origin bundled stylesheets (never cross-origin)
+      if (sheet.href) {
+        const parsed = new URL(sheet.href, window.location.href);
+        if (parsed.origin !== origin) continue;
+      }
+      cssRules = sheet.cssRules;
+    } catch {
+      continue;
+    }
+    if (!cssRules) continue;
+
+    const baseHref = sheet.href || window.location.href;
+    for (let j = 0; j < cssRules.length; j++) {
+      const rule = cssRules[j];
+      if (rule.type === CSSRule.FONT_FACE_RULE || rule.cssText.trim().startsWith('@font-face')) {
+        // Resolve relative url(...) paths against stylesheet URL so about:blank iframe resolves local fonts
+        const normalized = rule.cssText.replace(/url\((['"]?)([^'")]+)\1\)/g, (_m, q, rawUrl: string) => {
+          const trimmed = rawUrl.trim();
+          if (/^(data:|blob:|https?:\/\/)/i.test(trimmed)) return `url(${q}${trimmed}${q})`;
+          try {
+            const abs = new URL(trimmed, baseHref).href;
+            return `url(${q}${abs}${q})`;
+          } catch {
+            return `url(${q}${trimmed}${q})`;
+          }
+        });
+        rules.push(normalized);
+      }
+    }
+  }
+
+  return rules.join('\n');
+}
+
 /**
  * Isolated hidden-iframe print engine (works cleanly across Desktop Web, PWA, Mobile, Android & Tauri without popup blockers or screen screenshots)
  */
@@ -129,6 +172,13 @@ export function printCustomHtml(html: string): void {
     return;
   }
 
+  const fontCss = collectLocalFontFaceCss();
+  const baseTag = `<base href="${window.location.origin}/" />`;
+  const fontStyleTag = fontCss ? `<style id="arka-print-fonts">${fontCss}</style>` : '';
+  const injectedHtml = html.includes('</head>')
+    ? html.replace('</head>', `${baseTag}${fontStyleTag}</head>`)
+    : `${baseTag}${fontStyleTag}${html}`;
+
   let printed = false;
   const triggerPrint = () => {
     if (printed) return;
@@ -147,10 +197,23 @@ export function printCustomHtml(html: string): void {
   };
 
   doc.open();
-  doc.write(html);
+  doc.write(injectedHtml);
   doc.close();
 
-  setTimeout(triggerPrint, 350);
+  // Wait for bundled local fonts to finish loading (bounded timeout so printing never hangs)
+  const fallbackTimer = setTimeout(triggerPrint, 600);
+  const fontsReady = (doc as Document & { fonts?: FontFaceSet }).fonts?.ready;
+  if (fontsReady && typeof fontsReady.then === 'function') {
+    fontsReady
+      .then(() => {
+        clearTimeout(fallbackTimer);
+        setTimeout(triggerPrint, 80);
+      })
+      .catch(() => {
+        clearTimeout(fallbackTimer);
+        triggerPrint();
+      });
+  }
 }
 
 /**

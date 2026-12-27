@@ -63,17 +63,29 @@ if ('serviceWorker' in navigator && !isTauri && !isCloudPreview) {
 if (typeof window !== 'undefined') {
   let initialVersion: string | null = null;
   const checkVersion = async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
-      const res = await fetch('/api/version?t=' + Date.now());
-      if (res.ok) {
-        const data = await res.json();
-        const currentVer = data.version || data.lastUpdated?.toString();
-        if (!initialVersion) {
-          initialVersion = currentVer;
-        } else if (currentVer && currentVer !== initialVersion) {
-          console.log('New app version detected, reloading...');
-          window.location.reload();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, 4000) : null;
+      try {
+        const res = await fetch('/api/version?t=' + Date.now(), {
+          cache: 'no-store',
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (res.ok) {
+          const ct = res.headers.get('content-type') || '';
+          if (!ct.includes('application/json')) return;
+          const data = await res.json();
+          const currentVer = data.version || data.lastUpdated?.toString();
+          if (!initialVersion) {
+            initialVersion = currentVer;
+          } else if (currentVer && currentVer !== initialVersion) {
+            console.log('New app version detected, reloading...');
+            window.location.reload();
+          }
         }
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     } catch (e) {}
   };

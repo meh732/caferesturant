@@ -44,7 +44,7 @@ export default function TopPWAInstallBar() {
 
   return (
     <div
-      className="bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-800 text-white px-3 py-1.5 sm:px-5 sm:py-2 flex items-center justify-between gap-3 shadow-sm z-40 border-b border-white/10 shrink-0"
+      className="hidden sm:flex bg-gradient-to-r from-blue-700 via-indigo-700 to-blue-800 text-white px-5 py-2 items-center justify-between gap-3 shadow-sm z-40 border-b border-white/10 shrink-0"
       dir="rtl"
     >
       <div className="flex items-center gap-2.5 min-w-0">

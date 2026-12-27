@@ -2,6 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import {defineConfig, Plugin} from 'vite';
 
 import fs from 'fs';
@@ -11,6 +12,10 @@ import {
   scanLanPosTerminals,
   sendAmountToPosTerminal
 } from './pos-terminal-bridge.js';
+import {
+  checkServerLicenseStatus,
+  activateServerLicense
+} from './server-license.js';
 
 function networkApiPlugin(): Plugin {
   // Persistent Server DB file storage in Vite dev mode
@@ -151,7 +156,16 @@ self.addEventListener('fetch', (e) => {
           return;
         }
 
-        if (!req.url?.startsWith('/api/network') && !req.url?.startsWith('/api/db') && !req.url?.startsWith('/api/bot/') && !req.url?.startsWith('/api/snappfood/') && !req.url?.startsWith('/api/pos-terminal/')) {
+        if (
+          !req.url?.startsWith('/api/network') &&
+          !req.url?.startsWith('/api/db') &&
+          !req.url?.startsWith('/api/bot/') &&
+          !req.url?.startsWith('/api/snappfood/') &&
+          !req.url?.startsWith('/api/pos-terminal/') &&
+          !req.url?.startsWith('/api/license/') &&
+          !req.url?.startsWith('/api/auth/') &&
+          !req.url?.startsWith('/api/version')
+        ) {
           return next();
         }
 
@@ -164,6 +178,106 @@ self.addEventListener('fetch', (e) => {
         if (req.method === 'OPTIONS') {
           res.statusCode = 204;
           res.end();
+          return;
+        }
+
+        // Dev-mode license endpoints (wired to real server-license.js)
+        if (url.pathname === '/api/license/status' && req.method === 'GET') {
+          const st = checkServerLicenseStatus();
+          res.statusCode = 200;
+          res.end(JSON.stringify({
+            isActivated: Boolean(st.isActivated),
+            machineId: st.machineId,
+            activatedAt: st.activatedAt || null,
+            licenseKey: st.isActivated ? st.licenseKey : null
+          }));
+          return;
+        }
+
+        if (url.pathname === '/api/license/activate' && req.method === 'POST') {
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            try {
+              const { licenseKey } = JSON.parse(body || '{}');
+              const result = activateServerLicense(licenseKey);
+              res.statusCode = result.success ? 200 : 400;
+              res.end(JSON.stringify(result));
+            } catch (e: any) {
+              res.statusCode = 500;
+              res.end(JSON.stringify({ success: false, message: e?.message || 'License error' }));
+            }
+          });
+          return;
+        }
+
+        if (url.pathname === '/api/auth/status' && req.method === 'GET') {
+          const users = Array.isArray(serverDbState.data?.users) ? serverDbState.data.users : [];
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true, hasUsers: users.length > 0 }));
+          return;
+        }
+
+        if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+          let body = '';
+          req.on('data', chunk => { body += chunk; });
+          req.on('end', () => {
+            try {
+              const { username, password } = JSON.parse(body || '{}');
+              const cleanUser = String(username || '').trim().toLowerCase();
+              const cleanPass = String(password || '').trim();
+              const users = Array.isArray(serverDbState.data?.users) ? serverDbState.data.users : [];
+              const found = users.find((u: any) => String(u?.username || '').trim().toLowerCase() === cleanUser);
+              if (!found) {
+                res.statusCode = 401;
+                res.end(JSON.stringify({ ok: false, message: 'نام کاربری یا رمز عبور اشتباه است.' }));
+                return;
+              }
+              if (found.isActive === false) {
+                res.statusCode = 403;
+                res.end(JSON.stringify({ ok: false, message: 'این حساب کاربری غیرفعال شده است. با مدیر تماس بگیرید.' }));
+                return;
+              }
+              let valid = false;
+              const stored = String(found.password || '');
+              if (stored.startsWith('scrypt$')) {
+                const parts = stored.split('$');
+                if (parts.length === 3) {
+                  const derived = crypto.scryptSync(cleanPass, parts[1], 64);
+                  const expected = Buffer.from(parts[2], 'hex');
+                  valid = derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
+                }
+              } else {
+                const a = Buffer.from(stored, 'utf8');
+                const b = Buffer.from(cleanPass, 'utf8');
+                valid = a.length === b.length && crypto.timingSafeEqual(a, b);
+              }
+              if (!valid) {
+                res.statusCode = 401;
+                res.end(JSON.stringify({ ok: false, message: 'نام کاربری یا رمز عبور اشتباه است.' }));
+                return;
+              }
+              const { password: _pw, ...safeUser } = found;
+              const token = crypto.randomBytes(24).toString('hex');
+              res.statusCode = 200;
+              res.end(JSON.stringify({ ok: true, user: safeUser, token }));
+            } catch (e: any) {
+              res.statusCode = 500;
+              res.end(JSON.stringify({ ok: false, message: e?.message || 'Auth error' }));
+            }
+          });
+          return;
+        }
+
+        if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+
+        if (url.pathname === '/api/version' && req.method === 'GET') {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ version: '1.2.4', lastUpdated: serverDbState.lastUpdated }));
           return;
         }
 

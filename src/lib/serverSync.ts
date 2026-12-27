@@ -663,6 +663,55 @@ export interface UnifiedLicenseStatus {
   machineId: string;
   licenseKey?: string | null;
   activatedAt: string | null;
+  verificationState?: 'activated' | 'unactivated' | 'unreachable';
+  errorReason?: string | null;
+}
+
+const LICENSE_VERIFIED_CACHE_PREFIX = 'arka_license_verified_host:';
+
+function getLicenseVerifiedCacheKey(): string {
+  if (typeof window === 'undefined') return `${LICENSE_VERIFIED_CACHE_PREFIX}local`;
+  const base = getServerBaseUrl();
+  if (base) return `${LICENSE_VERIFIED_CACHE_PREFIX}${base.toLowerCase()}`;
+  return `${LICENSE_VERIFIED_CACHE_PREFIX}${window.location.host.toLowerCase()}`;
+}
+
+function readVerifiedLicenseCache(): { activatedAt: string; machineId: string } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(getLicenseVerifiedCacheKey());
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.machineId && parsed.verified === true) {
+      return {
+        activatedAt: parsed.activatedAt || new Date().toISOString(),
+        machineId: parsed.machineId
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function writeVerifiedLicenseCache(machineId: string, activatedAt: string | null): void {
+  if (typeof window === 'undefined' || !machineId) return;
+  try {
+    localStorage.setItem(
+      getLicenseVerifiedCacheKey(),
+      JSON.stringify({
+        verified: true,
+        machineId,
+        activatedAt: activatedAt || new Date().toISOString(),
+        checkedAt: Date.now()
+      })
+    );
+  } catch {}
+}
+
+function clearVerifiedLicenseCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(getLicenseVerifiedCacheKey());
+  } catch {}
 }
 
 function sha256BytesPureJS(msgBytes: Uint8Array): Uint8Array {
@@ -788,12 +837,16 @@ export async function fetchUnifiedLicenseStatus(): Promise<UnifiedLicenseStatus>
         localStorage.setItem('arka_server_machine_id', nativeInfo.machineId);
         if (nativeInfo.isActivated && nativeInfo.licenseKey) {
           localStorage.setItem('arka_server_license_key', nativeInfo.licenseKey);
+          writeVerifiedLicenseCache(nativeInfo.machineId, normalizeActivatedAt(nativeInfo.activatedAt));
+        } else if (!nativeInfo.isActivated) {
+          clearVerifiedLicenseCache();
         }
         return {
           isActivated: !!nativeInfo.isActivated,
           machineId: nativeInfo.machineId,
           licenseKey: nativeInfo.licenseKey || null,
-          activatedAt: normalizeActivatedAt(nativeInfo.activatedAt)
+          activatedAt: normalizeActivatedAt(nativeInfo.activatedAt),
+          verificationState: nativeInfo.isActivated ? 'activated' : 'unactivated'
         };
       }
     } catch (e) {
@@ -801,62 +854,108 @@ export async function fetchUnifiedLicenseStatus(): Promise<UnifiedLicenseStatus>
     }
   }
 
-  // 2. Query server HTTP endpoint (/api/license/status)
-  // On Linux Web Server, this checks the Linux Server's hardware license.
-  // On Client mode (Windows Tauri Client or Mobile/Web LAN Client), this checks the Central Server's license!
-  try {
-    const signal = safeTimeoutSignal(4000);
-    const res = await serverFetch('/api/license/status', signal ? { signal } : undefined);
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.machineId) {
-        localStorage.setItem('arka_server_machine_id', data.machineId);
-        return {
-          isActivated: !!data.isActivated,
-          machineId: data.machineId,
-          licenseKey: data.licenseKey || null,
-          activatedAt: normalizeActivatedAt(data.activatedAt)
-        };
-      }
-    }
-  } catch (e) {
-    // Retry without signal in case of legacy webview AbortController constraints
+  // 2. Query server HTTP endpoint (/api/license/status) with bounded timeouts (never hang on VPN/Net-Melli)
+  let serverReturnedLicenseRequired = false;
+  let lastErrorReason: string | null = null;
+  const attempts = [5000, 4000];
+
+  for (let i = 0; i < attempts.length; i++) {
     try {
-      const retryRes = await serverFetch('/api/license/status');
-      if (retryRes.ok) {
-        const data = await retryRes.json();
+      const signal = safeTimeoutSignal(attempts[i]);
+      const res = await serverFetch('/api/license/status', {
+        cache: 'no-store',
+        ...(signal ? { signal } : {})
+      });
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          // Captive portal / VPN proxy HTML error page — NOT an unlicensed server response
+          lastErrorReason = 'پاسخ نامعتبر از شبکه یا پروکسی دریافت شد.';
+          continue;
+        }
+        const data = await res.json().catch(() => null);
         if (data && data.machineId) {
           localStorage.setItem('arka_server_machine_id', data.machineId);
+          const normAt = normalizeActivatedAt(data.activatedAt);
+          if (data.isActivated) {
+            writeVerifiedLicenseCache(data.machineId, normAt);
+            return {
+              isActivated: true,
+              machineId: data.machineId,
+              licenseKey: data.licenseKey || null,
+              activatedAt: normAt,
+              verificationState: 'activated'
+            };
+          } else {
+            clearVerifiedLicenseCache();
+            return {
+              isActivated: false,
+              machineId: data.machineId,
+              licenseKey: null,
+              activatedAt: normAt,
+              verificationState: 'unactivated'
+            };
+          }
+        }
+        lastErrorReason = 'پاسخ وضعیت لایسنس ناقص بود.';
+      } else if (res.status === 403) {
+        const errJson = await res.json().catch(() => null);
+        if (errJson?.error === 'LICENSE_REQUIRED') {
+          serverReturnedLicenseRequired = true;
+          clearVerifiedLicenseCache();
           return {
-            isActivated: !!data.isActivated,
-            machineId: data.machineId,
-            licenseKey: data.licenseKey || null,
-            activatedAt: normalizeActivatedAt(data.activatedAt)
+            isActivated: false,
+            machineId: errJson.machineId || localStorage.getItem('arka_server_machine_id') || 'ARKA-SRV-UNACTIVATED',
+            licenseKey: null,
+            activatedAt: null,
+            verificationState: 'unactivated'
           };
         }
+        lastErrorReason = `پاسخ خطا از سرور (${res.status})`;
+      } else {
+        lastErrorReason = `خطای موقت سرور یا شبکه (${res.status})`;
       }
-    } catch {}
+    } catch (err: any) {
+      lastErrorReason = err?.name === 'AbortError'
+        ? 'زمان انتظار برای پاسخ سرور به پایان رسید.'
+        : 'عدم دسترسی موقت به سرور.';
+    }
   }
 
-  // 3. Client Mode & Remote LAN Client Browser Safeguard:
-  // If connection to server fails or server is unactivated, stay locked (isActivated: false)
-  if (isRemoteLanClientBrowser() || mode === 'client') {
+  // 3. Server was genuinely unreachable (e.g., VPN interfering, Net-Melli route drop, transient 502/503/timeout).
+  // NEVER falsely show the "لایسنس بده" screen when we couldn't reach the server!
+  if (!serverReturnedLicenseRequired) {
+    const cachedVerified = readVerifiedLicenseCache();
+    if (cachedVerified) {
+      return {
+        isActivated: true,
+        machineId: cachedVerified.machineId,
+        licenseKey: null,
+        activatedAt: cachedVerified.activatedAt,
+        verificationState: 'activated',
+        errorReason: lastErrorReason
+      };
+    }
+
     const cachedServerId = localStorage.getItem('arka_server_machine_id');
     return {
       isActivated: false,
-      machineId: cachedServerId || 'ARKA-SRV-UNACTIVATED',
+      machineId: cachedServerId || 'ARKA-SRV-OFFLINE',
       licenseKey: null,
-      activatedAt: null
+      activatedAt: null,
+      verificationState: 'unreachable',
+      errorReason: lastErrorReason || 'اتصال به سرور برقرار نشد.'
     };
   }
 
-  // 4. Standalone / Offline Localhost fallback: never trust client-forged keys without server/native verification
+  // 4. Fallback if explicitly rejected
   const fallbackId = await getFallbackBrowserHardwareId();
   return {
     isActivated: false,
     machineId: fallbackId,
     licenseKey: null,
-    activatedAt: null
+    activatedAt: null,
+    verificationState: 'unactivated'
   };
 }
 
@@ -934,6 +1033,7 @@ export async function activateUnifiedServerLicense(rawKey: string): Promise<{
 
   localStorage.setItem('arka_server_license_key', cleanKey);
   localStorage.setItem('arka_server_license_at', resolvedActivatedAt);
+  writeVerifiedLicenseCache(resolvedMachineId, resolvedActivatedAt);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('arka_license_updated'));
   }
@@ -945,7 +1045,8 @@ export async function activateUnifiedServerLicense(rawKey: string): Promise<{
       isActivated: true,
       machineId: resolvedMachineId,
       licenseKey: cleanKey,
-      activatedAt: resolvedActivatedAt
+      activatedAt: resolvedActivatedAt,
+      verificationState: 'activated'
     }
   };
 }
@@ -1718,6 +1819,9 @@ export async function initialTwoWaySync(options?: { forcePull?: boolean }): Prom
   }
 
   activeInitialSyncPromise = (async () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('arka_sync_status', { detail: { syncing: true } }));
+    }
     try {
       hydrateOutboxFromStorage();
       const localUsersCount = await db.users.count();
@@ -1771,6 +1875,9 @@ export async function initialTwoWaySync(options?: { forcePull?: boolean }): Prom
       console.warn('[Sync] Initial sync error (offline mode):', err);
     } finally {
       activeInitialSyncPromise = null;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('arka_sync_status', { detail: { syncing: false } }));
+      }
     }
     return false;
   })();

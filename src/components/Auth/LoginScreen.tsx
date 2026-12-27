@@ -50,10 +50,10 @@ export default function LoginScreen() {
 
   useEffect(() => {
     let mounted = true;
-    // Fast safety timeout so UI never hangs waiting on initial sync over slow links
+    // Fast safety timeout so login screen never hangs waiting on server status over slow mobile links
     const fallbackTimer = setTimeout(() => {
       if (mounted) setIsInitialSyncing(false);
-    }, 3500);
+    }, 1800);
 
     checkServerAndSync().finally(() => {
       clearTimeout(fallbackTimer);
@@ -121,12 +121,12 @@ export default function LoginScreen() {
     users.length === 0;
 
   return (
-    <div className="min-h-screen w-screen flex items-center justify-center bg-[#F5F5F7] px-4 py-8 relative overflow-hidden select-none font-sans" dir="rtl">
+    <div className="h-full min-h-[100dvh] w-full flex items-center justify-center bg-[#F5F5F7] px-4 py-6 sm:py-8 relative overflow-y-auto overflow-x-hidden select-none font-sans" dir="rtl">
       {/* Background Subtle Gradient & Glow */}
-      <div className="absolute top-1/4 -right-20 w-96 h-96 bg-[#007AFF]/10 rounded-full blur-3xl pointer-events-none" />
-      <div className="absolute bottom-10 -left-20 w-96 h-96 bg-[#5856D6]/10 rounded-full blur-3xl pointer-events-none" />
+      <div className="fixed top-1/4 -right-20 w-96 h-96 bg-[#007AFF]/10 rounded-full blur-3xl pointer-events-none" />
+      <div className="fixed bottom-10 -left-20 w-96 h-96 bg-[#5856D6]/10 rounded-full blur-3xl pointer-events-none" />
 
-      <div className="w-full max-w-md bg-white/90 backdrop-blur-2xl rounded-3xl shadow-[0_8px_32px_rgba(0,0,0,0.06)] border border-black/[0.08] p-8 sm:p-10 relative z-10 animate-in fade-in">
+      <div className="w-full max-w-md bg-white/95 backdrop-blur-2xl rounded-3xl shadow-[0_8px_32px_rgba(0,0,0,0.06)] border border-black/[0.08] p-6 sm:p-10 relative z-10 my-auto animate-in fade-in">
         {/* Brand & Header */}
         <div className="flex flex-col items-center text-center mb-7">
           <div className="w-18 h-18 rounded-3xl bg-gradient-to-tr from-[#007AFF] to-[#5856D6] p-1 shadow-[0_4px_16px_rgba(0,122,255,0.25)] mb-4 flex items-center justify-center">

@@ -472,10 +472,10 @@ export default function MenuManagerScreen() {
   };
 
   return (
-    <div className="flex-1 flex overflow-hidden font-sans bg-[#F5F5F7]" dir="rtl">
+    <div className="flex-1 min-h-0 flex overflow-hidden font-sans bg-[#F5F5F7]" dir="rtl">
       
       {/* Categories Sidebar (macOS Inset Sidebar on Desktop, Full View on Mobile when mobileTab === 'categories') */}
-      <div className={`w-full md:w-72 lg:w-80 bg-white/90 backdrop-blur-xl border-l border-black/[0.06] flex-col shrink-0 ${mobileTab === 'categories' ? 'flex' : 'hidden md:flex'}`}>
+      <div className={`w-full md:w-72 lg:w-80 min-h-0 bg-white/90 backdrop-blur-xl border-l border-black/[0.06] flex-col shrink-0 ${mobileTab === 'categories' ? 'flex' : 'hidden md:flex'}`}>
         <div className="p-4 px-5 border-b border-black/[0.06] flex justify-between items-center bg-white/80 sticky top-0 z-10">
           <div>
             <h2 className="text-base font-bold text-neutral-900 tracking-tight">دسته‌بندی‌های منو</h2>
@@ -564,7 +564,7 @@ export default function MenuManagerScreen() {
           <ArrowRight size={14} className="rotate-180" />
         </div>
         
-        <div className="flex-1 overflow-y-auto p-3 space-y-2 scrollbar-none">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 scrollbar-none">
           {categories?.map((cat, catIdx) => {
             const isSelected = selectedCategoryId === cat.id;
             const catItemCount = itemsCountPerCategory.get(cat.id!) || 0;
@@ -832,7 +832,7 @@ export default function MenuManagerScreen() {
             </div>
             
             {/* Grid of Items */}
-            <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 md:p-6 scrollbar-none">
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 md:p-6 pb-8 scrollbar-none">
               {lastBulkUndo && (
                 <div className="mb-4 p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs font-bold flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <div className="flex items-center gap-2">

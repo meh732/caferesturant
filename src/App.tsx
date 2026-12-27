@@ -72,6 +72,7 @@ function MainApp() {
   const [isMobileQrOpen, setIsMobileQrOpen] = useState(false);
   const [isTauriModeModalOpen, setIsTauriModeModalOpen] = useState(false);
   const [tauriMode, setTauriMode] = useState<'server' | 'client' | 'standalone'>(() => getAppExecutionMode());
+  const [isBackgroundSyncing, setIsBackgroundSyncing] = useState(false);
   const [, setCurrencyRenderTick] = useState(0);
 
   // If running in Tauri desktop app and mode/server URL has not been configured yet, prompt user
@@ -98,13 +99,19 @@ function MainApp() {
       cleanupOrphanedMenuItemsAndRecipes().catch(() => {});
       setCurrencyRenderTick(t => t + 1);
     };
+    const handleSyncStatus = (ev: Event) => {
+      const syncing = Boolean((ev as CustomEvent)?.detail?.syncing);
+      setIsBackgroundSyncing(syncing);
+    };
     window.addEventListener('open-tauri-mode-modal', handleOpenTauriMode);
     window.addEventListener('arka_currency_changed', handleCurrencyChanged);
     window.addEventListener('arka_db_synced', handleDbSynced);
+    window.addEventListener('arka_sync_status', handleSyncStatus);
     return () => {
       window.removeEventListener('open-tauri-mode-modal', handleOpenTauriMode);
       window.removeEventListener('arka_currency_changed', handleCurrencyChanged);
       window.removeEventListener('arka_db_synced', handleDbSynced);
+      window.removeEventListener('arka_sync_status', handleSyncStatus);
     };
   }, []);
 
@@ -526,10 +533,17 @@ function MainApp() {
   );
 
   return (
-    <div className="flex flex-col h-screen h-[100dvh] w-screen max-w-full bg-[#F5F5F7] overflow-hidden relative" dir="rtl">
+    <div className="flex flex-col h-screen h-[100dvh] w-full max-w-full bg-[#F5F5F7] overflow-hidden relative" dir="rtl">
       
       {/* Top Browser PWA Install Notification Bar */}
       <TopPWAInstallBar />
+
+      {/* Subtle Non-Blocking Background Sync Progress Line */}
+      {isBackgroundSyncing && (
+        <div className="h-0.5 w-full bg-blue-100 overflow-hidden shrink-0 z-40" aria-label="در حال همگام‌سازی">
+          <div className="h-full w-1/2 bg-[#007AFF] rounded-full animate-[pulse_1s_ease-in-out_infinite] mx-auto" />
+        </div>
+      )}
 
       <div className="flex flex-col md:flex-row flex-1 min-h-0 w-full overflow-hidden relative">
 
@@ -688,18 +702,21 @@ function MainApp() {
 
       </aside>
 
-      {/* Mobile Top Header - Apple Glass */}
-      <header className="flex md:hidden bg-white/90 backdrop-blur-xl border-b border-black/[0.06] min-h-[54px] pt-[env(safe-area-inset-top,0px)] py-1 px-3 items-center justify-between shadow-2xs z-30 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Mobile Top Header - Clean & Spacious Native Style */}
+      <header className="flex md:hidden bg-white/95 backdrop-blur-xl border-b border-black/[0.06] min-h-[44px] pt-[env(safe-area-inset-top,0px)] px-2 items-center justify-between gap-1.5 shadow-2xs z-30 shrink-0">
+        <div className="flex items-center gap-1 min-w-0 flex-1">
           <button
+            type="button"
             onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-            className="p-2 text-neutral-700 hover:bg-black/[0.04] active:scale-95 rounded-xl cursor-pointer transition-all shrink-0"
-            aria-label="منو"
+            className="w-9 h-9 flex items-center justify-center text-neutral-700 hover:bg-black/[0.05] active:scale-95 rounded-xl cursor-pointer transition-all shrink-0"
+            aria-label="باز کردن منو"
           >
-            {isMobileMenuOpen ? <X size={20} /> : <MenuIcon size={20} />}
+            {isMobileMenuOpen ? <X size={19} /> : <MenuIcon size={19} />}
           </button>
-          <span className="font-bold text-xs sm:text-sm text-neutral-900 truncate max-w-[85px]">آرکا پوز</span>
-          {fiscalYears.length > 0 && activeFiscalYear && (
+          <span className="font-bold text-sm text-neutral-900 truncate">
+            {navItems.find(n => n.tab === activeTab)?.label || 'آرکا پوز'}
+          </span>
+          {fiscalYears.length > 0 && activeFiscalYear && (fiscalYears.length > 1 || isClosedYear) && (
             <select
               value={activeFiscalYear.id || ''}
               onChange={(e) => {
@@ -707,10 +724,10 @@ function MainApp() {
                 if (id) setActiveFiscalYearById(id).catch(() => {});
               }}
               aria-label="سال مالی فعال"
-              className={`px-1.5 py-1 rounded-lg text-[10px] font-black border outline-none tabular-nums cursor-pointer ${
+              className={`shrink-0 px-1.5 py-0.5 rounded-lg text-[10px] font-bold border outline-none tabular-nums cursor-pointer ${
                 isClosedYear
                   ? 'bg-amber-50 border-amber-300 text-amber-800'
-                  : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                  : 'bg-slate-100 border-slate-200 text-slate-700'
               }`}
             >
               {fiscalYears.map((fy) => (
@@ -722,20 +739,22 @@ function MainApp() {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-0.5 shrink-0">
           {/* Quick Notifications Button with Badge */}
           <button
+            type="button"
             onClick={() => setActiveTab('notifications')}
-            className={`relative p-2 rounded-xl border transition-all cursor-pointer active:scale-95 ${
+            className={`relative w-9 h-9 flex items-center justify-center rounded-xl transition-all cursor-pointer active:scale-95 ${
               activeTab === 'notifications'
-                ? 'bg-[#007AFF] text-white border-[#007AFF] shadow-xs'
-                : 'bg-black/[0.03] text-neutral-700 hover:bg-black/[0.06] border-black/[0.04]'
+                ? 'bg-[#007AFF] text-white shadow-xs'
+                : 'text-neutral-700 hover:bg-black/[0.05]'
             }`}
             title="اعلان‌ها و رویدادهای سیستم"
+            aria-label="اعلان‌ها"
           >
-            <Bell size={16} />
+            <Bell size={18} />
             {unreadNotificationsCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 text-[9px] font-bold bg-[#FF3B30] text-white rounded-full flex items-center justify-center animate-pulse shadow-xs">
+              <span className="absolute top-0.5 right-0.5 min-w-[15px] h-[15px] px-1 text-[9px] font-bold bg-[#FF3B30] text-white rounded-full flex items-center justify-center shadow-xs">
                 {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
               </span>
             )}
@@ -743,52 +762,36 @@ function MainApp() {
 
           {/* Quick Chat Button with Badge */}
           <button
+            type="button"
             onClick={() => {
               setActiveTab('chat');
               localStorage.setItem('arka_last_read_chat_time', Date.now().toString());
             }}
-            className={`relative p-2 rounded-xl border transition-all cursor-pointer active:scale-95 ${
+            className={`relative w-9 h-9 flex items-center justify-center rounded-xl transition-all cursor-pointer active:scale-95 ${
               activeTab === 'chat'
-                ? 'bg-[#007AFF] text-white border-[#007AFF] shadow-xs'
-                : 'bg-black/[0.03] text-neutral-700 hover:bg-black/[0.06] border-black/[0.04]'
+                ? 'bg-[#007AFF] text-white shadow-xs'
+                : 'text-neutral-700 hover:bg-black/[0.05]'
             }`}
             title="گفتگو و تبادل پیام پرسنل"
+            aria-label="پیام‌ها"
           >
-            <MessageSquare size={16} />
+            <MessageSquare size={18} />
             {unreadChatCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 text-[9px] font-bold bg-[#007AFF] text-white rounded-full flex items-center justify-center shadow-xs">
+              <span className="absolute top-0.5 right-0.5 min-w-[15px] h-[15px] px-1 text-[9px] font-bold bg-[#007AFF] text-white rounded-full flex items-center justify-center shadow-xs">
                 {unreadChatCount > 99 ? '99+' : unreadChatCount}
               </span>
             )}
           </button>
 
-          {/* PWA Install Button right in mobile header */}
-          <PWAInstallButton className="text-[10px] py-1 px-2 shrink-0 font-bold" />
-
+          {/* Current user mobile avatar */}
           <button
-            onClick={() => setIsMobileQrOpen(true)}
-            className="flex items-center gap-1 px-2 py-1 rounded-xl bg-black/[0.03] text-[#007AFF] text-[10px] font-semibold border border-black/[0.04] active:scale-95 transition-all"
-            title="بارکد اتصال گوشی / PWA"
-          >
-            <Smartphone size={13} />
-            <span className="hidden xs:inline">QR</span>
-          </button>
-
-          <button
-            onClick={() => setIsTabletMode(true)}
-            className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[#007AFF]/10 text-[#007AFF] text-[11px] font-semibold border border-[#007AFF]/20 active:scale-95 transition-all"
-            title="سفارش‌گیری تبلت"
-          >
-            <Tablet size={13} />
-          </button>
-
-          {/* Current user mobile pill */}
-          <button
+            type="button"
             onClick={() => setIsSwitchUserOpen(true)}
-            className="flex items-center gap-1 p-1 rounded-full bg-white border border-black/[0.06] shadow-2xs cursor-pointer active:scale-95 transition-all"
+            className="w-9 h-9 flex items-center justify-center rounded-xl cursor-pointer active:scale-95 transition-all"
+            aria-label="تغییر کاربر"
           >
-            <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-[#007AFF] to-[#5856D6] text-white text-[10px] font-semibold flex items-center justify-center">
-              {(currentUser?.name || currentUser?.username || 'کاربر').charAt(0)}
+            <div className="w-6.5 h-6.5 rounded-full bg-gradient-to-tr from-[#007AFF] to-[#5856D6] text-white text-[11px] font-bold flex items-center justify-center shadow-2xs">
+              {(currentUser?.name || currentUser?.username || 'ک').charAt(0)}
             </div>
           </button>
         </div>
@@ -797,77 +800,104 @@ function MainApp() {
       {/* Mobile Extended Drawer Menu (Apple Sheet Style) */}
       {isMobileMenuOpen && (
         <div 
-          className="fixed inset-0 z-[90] bg-black/30 backdrop-blur-md flex md:hidden animate-in fade-in"
+          className="fixed inset-0 z-[90] bg-black/35 backdrop-blur-sm flex md:hidden animate-in fade-in"
           onClick={() => setIsMobileMenuOpen(false)}
         >
           <div 
-            className="w-72 bg-white/95 backdrop-blur-2xl h-full p-5 flex flex-col justify-between shadow-2xl border-l border-black/[0.06]"
+            className="w-[min(82vw,310px)] bg-white h-full max-h-[100dvh] pt-[max(env(safe-area-inset-top,0px),12px)] pb-[max(env(safe-area-inset-bottom,0px),12px)] px-4 flex flex-col shadow-2xl border-l border-black/[0.06] overflow-hidden"
             onClick={e => e.stopPropagation()}
           >
-            <div>
-              <div className="flex items-center justify-between pb-4 border-b border-black/[0.06]">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-[#007AFF] to-[#30B0C7] text-white font-semibold flex items-center justify-center text-sm shadow-sm">
-                    آ
-                  </div>
-                  <div>
-                    <h3 className="font-semibold text-sm text-neutral-900">نرم‌افزار آرکا</h3>
-                    <p className="text-[10px] text-neutral-500 font-normal">منوی کامل دسترسی‌ها</p>
-                  </div>
+            <div className="flex items-center justify-between pb-3 border-b border-black/[0.06] shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-[#007AFF] to-[#30B0C7] text-white font-semibold flex items-center justify-center text-sm shadow-sm shrink-0">
+                  آ
                 </div>
-                <button 
-                  onClick={() => setIsMobileMenuOpen(false)}
-                  className="p-1.5 text-neutral-400 hover:text-neutral-700 rounded-xl active:scale-90 transition-all cursor-pointer"
-                >
-                  <X size={18} />
-                </button>
+                <div className="min-w-0">
+                  <h3 className="font-bold text-sm text-neutral-900 truncate">نرم‌افزار آرکا</h3>
+                  <p className="text-[11px] text-neutral-500 truncate">{currentUser?.name || currentUser?.username}</p>
+                </div>
               </div>
+              <button 
+                type="button"
+                onClick={() => setIsMobileMenuOpen(false)}
+                className="w-9 h-9 flex items-center justify-center text-neutral-500 hover:bg-black/[0.05] rounded-xl active:scale-90 transition-all cursor-pointer shrink-0"
+                aria-label="بستن منو"
+              >
+                <X size={20} />
+              </button>
+            </div>
 
-              <div className="py-4 space-y-1.5 overflow-y-auto max-h-[calc(100vh-200px)]">
-                {permittedNavItems.map(item => {
-                  const Icon = item.icon;
-                  const isActive = activeTab === item.tab;
-                  return (
-                    <button
-                      key={item.tab}
-                      onClick={() => {
-                        setActiveTab(item.tab);
-                        if (item.tab === 'chat') {
-                          localStorage.setItem('arka_last_read_chat_time', Date.now().toString());
-                        }
-                        setIsMobileMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs transition-all cursor-pointer active:scale-[0.98] ${
-                        isActive
-                          ? 'bg-[#007AFF] text-white font-semibold shadow-[0_2px_8px_rgba(0,122,255,0.3)]'
-                          : 'text-neutral-700 hover:bg-black/[0.04] font-medium'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Icon size={18} className={isActive ? 'text-white' : 'text-neutral-500'} />
-                        <span>{item.label}</span>
-                      </div>
-                      {!!item.badge && item.badge > 0 && (
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          isActive 
-                            ? 'bg-white text-[#007AFF]' 
-                            : item.tab === 'notifications' 
-                              ? 'bg-[#FF3B30] text-white' 
-                              : 'bg-[#007AFF] text-white'
-                        }`}>
-                          {item.badge}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+            <div className="flex-1 min-h-0 py-3 space-y-1 overflow-y-auto scrollbar-none">
+              {permittedNavItems.map(item => {
+                const Icon = item.icon;
+                const isActive = activeTab === item.tab;
+                return (
+                  <button
+                    key={item.tab}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.tab);
+                      if (item.tab === 'chat') {
+                        localStorage.setItem('arka_last_read_chat_time', Date.now().toString());
+                      }
+                      setIsMobileMenuOpen(false);
+                    }}
+                    className={`w-full min-h-[44px] flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm transition-all cursor-pointer active:scale-[0.98] ${
+                      isActive
+                        ? 'bg-[#007AFF] text-white font-bold shadow-[0_2px_8px_rgba(0,122,255,0.28)]'
+                        : 'text-neutral-800 hover:bg-black/[0.04] font-medium'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Icon size={19} className={isActive ? 'text-white' : 'text-neutral-500'} />
+                      <span>{item.label}</span>
+                    </div>
+                    {!!item.badge && item.badge > 0 && (
+                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                        isActive 
+                          ? 'bg-white text-[#007AFF]' 
+                          : item.tab === 'notifications' 
+                            ? 'bg-[#FF3B30] text-white' 
+                            : 'bg-[#007AFF] text-white'
+                      }`}>
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+
+              {/* Quick Modes moved out of cramped mobile top bar */}
+              <div className="pt-3 mt-2 border-t border-black/[0.06] grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsMobileQrOpen(true);
+                  }}
+                  className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 transition-all"
+                >
+                  <Smartphone size={15} className="text-[#007AFF]" />
+                  <span>اتصال گوشی / QR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsTabletMode(true);
+                  }}
+                  className="min-h-[42px] px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 transition-all"
+                >
+                  <Tablet size={15} className="text-indigo-600" />
+                  <span>حالت گارسون</span>
+                </button>
               </div>
             </div>
 
-            <div className="pt-4 border-t border-black/[0.06] space-y-2">
+            <div className="pt-3 border-t border-black/[0.06] space-y-2 shrink-0">
               {fiscalYears.length > 0 && (
                 <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
+                  <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5 shrink-0">
                     {isClosedYear ? <Lock size={13} className="text-amber-600" /> : <Calendar size={13} className="text-indigo-600" />}
                     سال مالی:
                   </span>
@@ -877,7 +907,7 @@ function MainApp() {
                       const id = Number(e.target.value);
                       if (id) setActiveFiscalYearById(id).catch(() => {});
                     }}
-                    className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-xs font-black text-slate-900 tabular-nums"
+                    className="px-2 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-900 tabular-nums min-w-0"
                   >
                     {fiscalYears.map((fy) => (
                       <option key={fy.id} value={fy.id}>
@@ -888,29 +918,33 @@ function MainApp() {
                 </div>
               )}
 
-              <PWAInstallButton className="w-full py-2.5 text-xs justify-center" />
+              <PWAInstallButton className="w-full min-h-[40px] py-2 text-xs justify-center" />
 
-              <button
-                onClick={() => {
-                  setIsMobileMenuOpen(false);
-                  setIsSwitchUserOpen(true);
-                }}
-                className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-black/[0.04] hover:bg-black/[0.07] text-neutral-800 text-xs font-semibold transition-all cursor-pointer active:scale-[0.98]"
-              >
-                <UserCheck size={16} />
-                <span>تغییر کاربر فعال</span>
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsSwitchUserOpen(true);
+                  }}
+                  className="min-h-[42px] flex items-center justify-center gap-1.5 py-2 rounded-xl bg-black/[0.05] hover:bg-black/[0.08] text-neutral-800 text-xs font-bold transition-all cursor-pointer active:scale-[0.98]"
+                >
+                  <UserCheck size={15} />
+                  <span>تغییر کاربر</span>
+                </button>
 
-              <button
-                onClick={() => {
-                  setIsMobileMenuOpen(false);
-                  logout();
-                }}
-                className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[#FF3B30]/10 hover:bg-[#FF3B30]/15 text-[#FF3B30] text-xs font-semibold transition-all cursor-pointer active:scale-[0.98]"
-              >
-                <LogOut size={16} />
-                <span>خروج از حساب</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    logout();
+                  }}
+                  className="min-h-[42px] flex items-center justify-center gap-1.5 py-2 rounded-xl bg-[#FF3B30]/10 hover:bg-[#FF3B30]/15 text-[#FF3B30] text-xs font-bold transition-all cursor-pointer active:scale-[0.98]"
+                >
+                  <LogOut size={15} />
+                  <span>خروج</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -968,7 +1002,7 @@ function MainApp() {
 
       {/* Bottom Navigation (Mobile iOS Tab Bar Style with Safe Area Inset) */}
       <nav 
-        className="flex md:hidden bg-white/90 backdrop-blur-xl border-t border-black/[0.06] shrink-0 z-30 justify-around items-center px-1 shadow-[0_-2px_12px_rgba(0,0,0,0.03)] w-full min-h-[58px] pb-[max(env(safe-area-inset-bottom,0px),6px)] pt-1"
+        className="flex md:hidden bg-white/95 backdrop-blur-xl border-t border-black/[0.06] shrink-0 z-30 justify-around items-center px-1 shadow-[0_-2px_12px_rgba(0,0,0,0.03)] w-full min-h-[52px] pb-[max(env(safe-area-inset-bottom,0px),4px)] pt-0.5"
       >
         {/* Tab 1: POS */}
         {hasPermission('pos') && (

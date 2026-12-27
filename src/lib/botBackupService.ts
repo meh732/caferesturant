@@ -445,34 +445,19 @@ export async function dispatchBackupToBots(
     `حجم فایل: ${sizeText}\n` +
     `جهت بازیابی مستقیم به تنظیمات > پشتیبان‌گیری و بازیابی مراجعه کنید.`;
 
-  // 3. Send to Telegram (combining telegramAdminChatIds and telegramChatId)
-  const tgToken = settings.telegramBotToken?.trim();
-  const rawTg = `${settings.telegramAdminChatIds || ''} ${(settings as any).telegramChatId || ''}`.trim();
-  const tgChatIds = parseChatIds(rawTg);
-  const tgEnabled = settings.telegramBackupEnabled ?? (tgToken && tgChatIds.length > 0);
-
-  if (tgEnabled && tgToken && tgChatIds.length > 0) {
-    for (const chatId of tgChatIds) {
-      try {
-        const res = await sendTelegramDocument(tgToken, chatId, uploadPayload, finalFileName, caption);
-        if (res.success) {
-          telegramSent++;
-        } else {
-          errors.push(`تلگرام (${chatId}): ${res.error || 'ارسال ناموفق'}`);
-        }
-      } catch (err: any) {
-        errors.push(`خطا در ارسال به تلگرام (${chatId}): ${err.message || err}`);
-      }
-    }
-  }
-
-  // 4. Send to Bale (combining baleAdminChatIds and baleChatId)
+  // 3. Dispatch Bale FIRST (domestic Net-Melli priority) and Telegram concurrently so blocked Telegram never stalls Bale
   const baleToken = settings.baleBotToken?.trim();
   const rawBale = `${settings.baleAdminChatIds || ''} ${(settings as any).baleChatId || ''}`.trim();
   const baleChatIds = parseChatIds(rawBale);
   const baleEnabled = settings.baleBackupEnabled ?? (baleToken && baleChatIds.length > 0);
 
-  if (baleEnabled && baleToken && baleChatIds.length > 0) {
+  const tgToken = settings.telegramBotToken?.trim();
+  const rawTg = `${settings.telegramAdminChatIds || ''} ${(settings as any).telegramChatId || ''}`.trim();
+  const tgChatIds = parseChatIds(rawTg);
+  const tgEnabled = settings.telegramBackupEnabled ?? (tgToken && tgChatIds.length > 0);
+
+  const sendBaleAll = async () => {
+    if (!(baleEnabled && baleToken && baleChatIds.length > 0)) return;
     for (const chatId of baleChatIds) {
       try {
         const res = await sendBaleDocument(baleToken, chatId, uploadPayload, finalFileName, plainCaption);
@@ -485,7 +470,25 @@ export async function dispatchBackupToBots(
         errors.push(`خطا در ارسال به بله (${chatId}): ${err.message || err}`);
       }
     }
-  }
+  };
+
+  const sendTelegramAll = async () => {
+    if (!(tgEnabled && tgToken && tgChatIds.length > 0)) return;
+    for (const chatId of tgChatIds) {
+      try {
+        const res = await sendTelegramDocument(tgToken, chatId, uploadPayload, finalFileName, caption);
+        if (res.success) {
+          telegramSent++;
+        } else {
+          errors.push(`تلگرام (${chatId}): ${res.error || 'ارسال ناموفق'}`);
+        }
+      } catch (err: any) {
+        errors.push(`خطا در ارسال به تلگرام (${chatId}): ${err.message || err}`);
+      }
+    }
+  };
+
+  await Promise.allSettled([sendBaleAll(), sendTelegramAll()]);
 
   const success = (telegramSent > 0 || baleSent > 0) || (tgChatIds.length === 0 && baleChatIds.length === 0);
 

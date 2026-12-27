@@ -366,6 +366,7 @@
 
   <script>
     let isRedirecting = false;
+    let currentServerMachineId = '';
 
     async function fetchServerStatus(isManual = false) {
       if (isRedirecting) return;

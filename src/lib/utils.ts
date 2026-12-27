@@ -406,6 +406,7 @@ const ALL_DB_TABLES = [
   'journalEntries',
   'rawMaterialCategories',
   'customerWalletTransactions',
+  'waiterCalls',
   'activityLogs',
   'fiscalYears',
   'dailyClosings'
@@ -491,20 +492,16 @@ export const exportPostgreSqlDump = async (): Promise<string> => {
     'CREATE TABLE IF NOT EXISTS arka_meta (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());',
     'CREATE TABLE IF NOT EXISTS arka_records (table_name TEXT NOT NULL, record_id TEXT NOT NULL, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, record_id));',
     'CREATE INDEX IF NOT EXISTS idx_arka_records_table ON arka_records (table_name);',
-    "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
+    "CREATE TABLE IF NOT EXISTS arka_backups (id BIGSERIAL PRIMARY KEY, backup_type TEXT NOT NULL, db_version BIGINT NOT NULL, stats JSONB NOT NULL DEFAULT '{}'::jsonb, payload JSONB, payload_gz BYTEA, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());",
     '',
     'TRUNCATE TABLE arka_meta;',
-    'TRUNCATE TABLE arka_records;',
-    'COPY arka_meta (key, value) FROM stdin;',
-    `db_version\t1`,
-    `last_updated\t${Date.now()}`,
-    `is_raw_clean\tfalse`,
-    '\\.',
-    '',
-    'COPY arka_records (table_name, record_id, payload) FROM stdin;'
+    'TRUNCATE TABLE arka_records;'
   ];
 
+  const recordLines: string[] = [];
+  const tableCounts: Record<string, number> = {};
   for (const tableName of ALL_DB_TABLES) {
+    tableCounts[tableName] = 0;
     try {
       const table = (db as any)[tableName];
       if (!table) continue;
@@ -514,18 +511,39 @@ export const exportPostgreSqlDump = async (): Promise<string> => {
         if (!row || typeof row !== 'object') continue;
         const compacted = compactRecordForStorage(row, tableName);
         const recId = extractClientRecordId(tableName, compacted, i);
-        lines.push(
+        recordLines.push(
           `${escapeClientCopyField(tableName)}\t${escapeClientCopyField(recId)}\t${escapeClientCopyField(JSON.stringify(compacted))}`
         );
+        tableCounts[tableName]++;
       }
     } catch (e) {
       console.warn(`[PostgreSQL Backup] Failed reading local table ${tableName}:`, e);
     }
   }
 
-  lines.push('\\.');
-  lines.push('COMMIT;');
-  lines.push('');
+  const exportedAt = new Date().toISOString();
+  const manifest = {
+    formatVersion: 4,
+    exportedAt,
+    totalTables: ALL_DB_TABLES.length,
+    totalRecords: recordLines.length,
+    tableCounts
+  };
+
+  lines.push(
+    'COPY arka_meta (key, value) FROM stdin;',
+    `db_version\t1`,
+    `last_updated\t${Date.now()}`,
+    `is_raw_clean\tfalse`,
+    `backup_manifest\t${escapeClientCopyField(JSON.stringify(manifest))}`,
+    '\\.',
+    '',
+    'COPY arka_records (table_name, record_id, payload) FROM stdin;',
+    ...recordLines,
+    '\\.',
+    'COMMIT;',
+    ''
+  );
   return lines.join('\n');
 };
 
@@ -878,7 +896,8 @@ function parseArkaSqlClient(sqlText: string): { meta: Record<string, any>; table
   let parsedRowsCount = 0;
   let copyMode: null | 'meta' | 'records' = null;
 
-  for (const rawLine of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const rawLine = lines[lineIdx];
     const trimmed = rawLine.trim();
     if (copyMode) {
       if (trimmed === '\\.') {
@@ -906,8 +925,12 @@ function parseArkaSqlClient(sqlText: string): { meta: Record<string, any>; table
               if (!tablesData[tableName]) tablesData[tableName] = [];
               tablesData[tableName].push(obj);
               parsedRowsCount++;
+            } else {
+              throw new Error('ساختار رکورد باید JSON object باشد.');
             }
-          } catch {}
+          } catch (err: any) {
+            throw new Error(`خطا در خواندن رکورد جدول ${tableName} در خط ${lineIdx + 1}: ${err?.message || err}`);
+          }
         }
       }
       continue;
@@ -943,9 +966,15 @@ function parseArkaSqlClient(sqlText: string): { meta: Record<string, any>; table
             tablesData[vals[0]].push(obj);
             parsedRowsCount++;
           }
-        } catch {}
+        } catch (err: any) {
+          throw new Error(`خطا در خواندن رکورد جدول ${vals[0]} در خط ${lineIdx + 1}: ${err?.message || err}`);
+        }
       }
     }
+  }
+
+  if (copyMode !== null) {
+    throw new Error(`فایل بکاپ SQL ناقص است: بخش COPY (${copyMode}) پیش از پایان فایل بسته نشده است.`);
   }
 
   return { meta, tablesData, parsedRowsCount };
@@ -1535,12 +1564,12 @@ export const importSqlBackup = async (
         };
       }
 
-      // If server returned a validation/security error (400), surface it directly to the user!
-      if (res.status >= 400 && res.status < 500 && payload?.error) {
-        throw new Error(payload.error);
+      // If server returned a validation/security/server error, surface it directly so we never falsely report success!
+      if (res.status >= 400) {
+        throw new Error(payload?.error || payload?.details || `خطای سرور هنگام بازیابی بکاپ (کد ${res.status})`);
       }
     } catch (err: any) {
-      // Re-throw explicit validation/security errors; only fall through on network failure
+      // Re-throw explicit validation/security/server errors; only fall through on genuine network offline failure
       if (err?.message && !String(err.message).includes('Failed to fetch') && !String(err.message).includes('NetworkError') && !String(err.name).includes('Abort')) {
         throw err;
       }

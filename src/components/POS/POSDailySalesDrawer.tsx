@@ -163,47 +163,60 @@ export default function POSDailySalesDrawer({
         onClick={e => e.stopPropagation()}
       >
         {/* Drawer Header */}
-        <div className="bg-white border-b border-black/[0.06] px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-[#007AFF]/10 text-[#007AFF] flex items-center justify-center shrink-0">
-              {activeTab === 'closing' ? <Lock size={19} /> : <ReceiptIcon size={20} />}
+        <div className="bg-white border-b border-black/[0.06] px-3.5 sm:px-5 py-3 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 shrink-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-[#007AFF]/10 text-[#007AFF] flex items-center justify-center shrink-0">
+                {activeTab === 'closing' ? <Lock size={18} /> : <ReceiptIcon size={19} />}
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-bold text-neutral-900 truncate">
+                  {activeTab === 'closing' ? 'بستن صندوق و مانده کارت‌ها' : 'فروش‌های امروز صندوق'}
+                </h2>
+                <p className="text-[11px] sm:text-xs text-neutral-500 font-medium truncate">
+                  {todayDateLabel} — <span className="font-mono tabular-nums">{summary.count}</span> فاکتور ثبت‌شده
+                </p>
+              </div>
             </div>
-            <div className="min-w-0">
-              <h2 className="text-base font-bold text-neutral-900 truncate">
-                {activeTab === 'closing' ? 'بستن صندوق و مانده کارت‌ها / بانک‌ها' : 'فروش‌های امروز صندوق'}
-              </h2>
-              <p className="text-xs text-neutral-500 font-medium truncate">
-                {todayDateLabel} — <span className="font-mono tabular-nums">{summary.count}</span> فاکتور ثبت‌شده
-              </p>
-            </div>
+
+            <button
+              type="button"
+              data-kbd-close="true"
+              onClick={onClose}
+              className="sm:hidden w-9 h-9 rounded-xl bg-black/[0.05] hover:bg-black/[0.1] text-neutral-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              aria-label="بستن"
+            >
+              <X size={18} />
+            </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 w-full sm:w-auto">
             {/* Segmented Mode Switcher */}
-            <div className="flex items-center bg-black/[0.05] p-1 rounded-xl border border-black/[0.04] text-xs font-semibold">
+            <div className="flex items-center bg-black/[0.05] p-1 rounded-xl border border-black/[0.04] text-xs font-semibold flex-1 sm:flex-initial">
               <button
                 type="button"
                 onClick={() => setActiveTab('orders')}
-                className={`px-3 py-1.5 min-h-[34px] rounded-lg transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-lg transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                   activeTab === 'orders'
                     ? 'bg-white text-neutral-900 shadow-2xs font-bold'
                     : 'text-neutral-600 hover:text-neutral-900'
                 }`}
               >
-                <ReceiptIcon size={13} />
+                <ReceiptIcon size={13} className="shrink-0" />
                 <span>فاکتورهای امروز</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('closing')}
-                className={`px-3 py-1.5 min-h-[34px] rounded-lg transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-lg transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                   activeTab === 'closing'
                     ? 'bg-neutral-900 text-white shadow-2xs font-bold'
                     : 'text-neutral-600 hover:text-neutral-900'
                 }`}
               >
-                <Lock size={13} />
-                <span>بستن صندوق و مانده کارت‌ها</span>
+                <Lock size={13} className="shrink-0" />
+                <span className="sm:hidden">بستن صندوق</span>
+                <span className="hidden sm:inline">بستن صندوق و مانده کارت‌ها</span>
               </button>
             </div>
 
@@ -211,7 +224,7 @@ export default function POSDailySalesDrawer({
               type="button"
               data-kbd-close="true"
               onClick={onClose}
-              className="w-9 h-9 rounded-xl bg-black/[0.05] hover:bg-black/[0.1] text-neutral-600 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              className="hidden sm:flex w-9 h-9 rounded-xl bg-black/[0.05] hover:bg-black/[0.1] text-neutral-600 items-center justify-center transition-colors cursor-pointer shrink-0"
               aria-label="بستن"
             >
               <X size={18} />
@@ -220,7 +233,7 @@ export default function POSDailySalesDrawer({
         </div>
 
         {activeTab === 'closing' ? (
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-5 scrollbar-none">
             <DailyClosingPanel
               compact
               canClose={canCloseRegister ?? canEdit}
@@ -360,7 +373,7 @@ export default function POSDailySalesDrawer({
             </div>
 
             {/* Orders List (Item-by-Item) */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3">
+            <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-5 pb-8 space-y-3 scrollbar-none">
               {filteredOrders.length === 0 ? (
                 <div className="bg-white rounded-3xl border border-black/[0.06] py-16 px-6 text-center text-neutral-400">
                   <ReceiptIcon size={40} className="mx-auto mb-3 opacity-30" />

@@ -241,9 +241,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               }
             }
             user = mergedUser;
-            // Synchronize authoritative server database immediately after obtaining the Bearer token
-            await initialTwoWaySync({ forcePull: true }).catch(() => {});
-            window.dispatchEvent(new CustomEvent('arka_auth_logged_in', { detail: { skipInitialPull: true } }));
+            // Start authoritative server database sync immediately in the background
+            // so login enters the app instantly without blocking on a full mobile DB download.
+            window.dispatchEvent(new CustomEvent('arka_auth_logged_in', { detail: { skipInitialPull: false } }));
           } else if (data && data.ok === false) {
             return { success: false, message: data.message || 'نام کاربری یا رمز عبور اشتباه است.' };
           }

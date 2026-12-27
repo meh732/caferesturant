@@ -1910,7 +1910,9 @@ app.post('/api/bot/bale/test', requireAuth(['admin', 'accountant']), async (req,
       return res.status(400).json({ ok: false, error: 'فرمت توکن ربات بله نامعتبر است.' });
     }
 
-    const response = await fetch(`https://tapi.bale.ai/bot${cleanToken}/getMe`);
+    const response = await fetch(`https://tapi.bale.ai/bot${cleanToken}/getMe`, {
+      signal: AbortSignal.timeout(8000)
+    });
     const data = await response.json().catch(() => null);
 
     if (!response.ok || !data?.ok) {
@@ -1951,6 +1953,7 @@ app.post('/api/bot/bale/send', requireAuth(['admin', 'accountant']), async (req,
     const response = await fetch(`https://tapi.bale.ai/bot${cleanToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
       body: JSON.stringify({
         chat_id: cleanChatId,
         text: String(text)
@@ -2008,6 +2011,7 @@ app.post('/api/bot/bale/document', requireAuth(['admin', 'accountant']), async (
 
     const response = await fetch(`https://tapi.bale.ai/bot${cleanToken}/sendDocument`, {
       method: 'POST',
+      signal: AbortSignal.timeout(25000),
       body: formData
     });
     const data = await response.json().catch(() => null);
@@ -2038,7 +2042,9 @@ app.post('/api/bot/telegram/test', requireAuth(['admin', 'accountant']), async (
       return res.status(400).json({ ok: false, error: 'فرمت توکن ربات تلگرام نامعتبر است.' });
     }
 
-    const response = await fetch(`https://api.telegram.org/bot${cleanToken}/getMe`);
+    const response = await fetch(`https://api.telegram.org/bot${cleanToken}/getMe`, {
+      signal: AbortSignal.timeout(6000)
+    });
     const data = await response.json().catch(() => null);
 
     if (!response.ok || !data?.ok) {
@@ -2079,6 +2085,7 @@ app.post('/api/bot/telegram/send', requireAuth(['admin', 'accountant']), async (
     const response = await fetch(`https://api.telegram.org/bot${cleanToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(6000),
       body: JSON.stringify({
         chat_id: cleanChatId,
         text: String(text),
@@ -2140,6 +2147,7 @@ app.post('/api/bot/telegram/document', requireAuth(['admin', 'accountant']), asy
 
     const response = await fetch(`https://api.telegram.org/bot${cleanToken}/sendDocument`, {
       method: 'POST',
+      signal: AbortSignal.timeout(18000),
       body: formData
     });
     const data = await response.json().catch(() => null);
@@ -2662,6 +2670,7 @@ async function sendTelegramMessageDirect(token, chatId, text, replyMarkup = null
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(6000),
       body: JSON.stringify(payload)
     });
     return await res.json().catch(() => ({ ok: false }));
@@ -2681,6 +2690,7 @@ async function sendBaleMessageDirect(token, chatId, text, replyMarkup = null) {
     const res = await fetch(`https://tapi.bale.ai/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
       body: JSON.stringify(payload)
     });
     return await res.json().catch(() => ({ ok: false }));
@@ -2698,6 +2708,7 @@ async function answerCallbackQuery(token, platform, queryId) {
     await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(5000),
       body: JSON.stringify({ callback_query_id: String(queryId) })
     });
   } catch {}
@@ -3847,104 +3858,130 @@ async function handleBotIncoming({
 // ------------------------------------------------------------------------------
 // 9. CONTINUOUS POLLING LOOPS (SUPPORTING MESSAGES & INLINE KEYBOARD CALLBACKS)
 // ------------------------------------------------------------------------------
-setInterval(async () => {
+// Net-Melli first: Bale (domestic) runs independently every 5s; Telegram backs off when unreachable
+let isBalePolling = false;
+let isTelegramPolling = false;
+let telegramFailStreak = 0;
+let telegramBackoffUntil = 0;
+
+async function pollBaleBotOnce(token) {
+  if (isBalePolling || !token) return;
+  isBalePolling = true;
+  try {
+    const cleanToken = String(token).trim();
+    const res = await fetch(
+      `https://tapi.bale.ai/bot${cleanToken}/getUpdates?offset=${lastBaleUpdateId + 1}&limit=15`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.ok && Array.isArray(data.result)) {
+        for (const upd of data.result) {
+          if (upd.update_id > lastBaleUpdateId) {
+            lastBaleUpdateId = upd.update_id;
+          }
+          if (upd.callback_query) {
+            const cb = upd.callback_query;
+            const chatId = cb.message?.chat?.id || cb.from?.id;
+            if (chatId) {
+              handleBotIncoming({
+                text: cb.data || '',
+                chatId,
+                platform: 'bale',
+                isCallback: true,
+                callbackData: cb.data || '',
+                queryId: cb.id
+              }).catch(() => {});
+            }
+          } else if (upd.message && upd.message.chat?.id) {
+            const msg = upd.message;
+            handleBotIncoming({
+              text: msg.text || '',
+              chatId: msg.chat.id,
+              platform: 'bale',
+              isCallback: false,
+              contactPhone: msg.contact?.phone_number || ''
+            }).catch(() => {});
+          }
+        }
+      }
+    }
+  } catch {
+    // Silent retry on next tick
+  } finally {
+    isBalePolling = false;
+  }
+}
+
+async function pollTelegramBotOnce(token) {
+  if (isTelegramPolling || !token) return;
+  if (Date.now() < telegramBackoffUntil) return;
+  isTelegramPolling = true;
+  try {
+    const cleanToken = String(token).trim();
+    const res = await fetch(
+      `https://api.telegram.org/bot${cleanToken}/getUpdates?offset=${lastTelegramUpdateId + 1}&limit=15`,
+      { signal: AbortSignal.timeout(3500) }
+    );
+    if (res.ok) {
+      telegramFailStreak = 0;
+      telegramBackoffUntil = 0;
+      const data = await res.json();
+      if (data?.ok && Array.isArray(data.result)) {
+        for (const upd of data.result) {
+          if (upd.update_id > lastTelegramUpdateId) {
+            lastTelegramUpdateId = upd.update_id;
+          }
+          if (upd.callback_query) {
+            const cb = upd.callback_query;
+            const chatId = cb.message?.chat?.id || cb.from?.id;
+            if (chatId) {
+              handleBotIncoming({
+                text: cb.data || '',
+                chatId,
+                platform: 'telegram',
+                isCallback: true,
+                callbackData: cb.data || '',
+                queryId: cb.id
+              }).catch(() => {});
+            }
+          } else if (upd.message && upd.message.chat?.id) {
+            const msg = upd.message;
+            handleBotIncoming({
+              text: msg.text || '',
+              chatId: msg.chat.id,
+              platform: 'telegram',
+              isCallback: false,
+              contactPhone: msg.contact?.phone_number || ''
+            }).catch(() => {});
+          }
+        }
+      }
+    } else {
+      telegramFailStreak++;
+      if (telegramFailStreak >= 3) {
+        telegramBackoffUntil = Date.now() + 60_000;
+      }
+    }
+  } catch {
+    telegramFailStreak++;
+    // On Net-Melli where Telegram is unreachable, back off 60s after 3 misses so zero resources are wasted
+    if (telegramFailStreak >= 3) {
+      telegramBackoffUntil = Date.now() + 60_000;
+    }
+  } finally {
+    isTelegramPolling = false;
+  }
+}
+
+setInterval(() => {
   const activeSettings = (serverDbState.data.settings || [])[0];
   if (!activeSettings) return;
-
-  // 1. Poll Bale Bot Updates
   if (activeSettings.baleBotToken) {
-    try {
-      const cleanToken = String(activeSettings.baleBotToken).trim();
-      const res = await fetch(
-        `https://tapi.bale.ai/bot${cleanToken}/getUpdates?offset=${lastBaleUpdateId + 1}&limit=15`,
-        { signal: AbortSignal.timeout(4000) }
-      );
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.ok && Array.isArray(data.result)) {
-          for (const upd of data.result) {
-            if (upd.update_id > lastBaleUpdateId) {
-              lastBaleUpdateId = upd.update_id;
-            }
-
-            // A. Callback query (Glass button click)
-            if (upd.callback_query) {
-              const cb = upd.callback_query;
-              const chatId = cb.message?.chat?.id || cb.from?.id;
-              if (chatId) {
-                handleBotIncoming({
-                  text: cb.data || '',
-                  chatId,
-                  platform: 'bale',
-                  isCallback: true,
-                  callbackData: cb.data || '',
-                  queryId: cb.id
-                }).catch(() => {});
-              }
-            }
-            // B. Regular text message or shared contact
-            else if (upd.message && upd.message.chat?.id) {
-              const msg = upd.message;
-              handleBotIncoming({
-                text: msg.text || '',
-                chatId: msg.chat.id,
-                platform: 'bale',
-                isCallback: false,
-                contactPhone: msg.contact?.phone_number || ''
-              }).catch(() => {});
-            }
-          }
-        }
-      }
-    } catch {}
+    void pollBaleBotOnce(activeSettings.baleBotToken);
   }
-
-  // 2. Poll Telegram Bot Updates
   if (activeSettings.telegramBotToken) {
-    try {
-      const cleanToken = String(activeSettings.telegramBotToken).trim();
-      const res = await fetch(
-        `https://api.telegram.org/bot${cleanToken}/getUpdates?offset=${lastTelegramUpdateId + 1}&limit=15`,
-        { signal: AbortSignal.timeout(4000) }
-      );
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.ok && Array.isArray(data.result)) {
-          for (const upd of data.result) {
-            if (upd.update_id > lastTelegramUpdateId) {
-              lastTelegramUpdateId = upd.update_id;
-            }
-
-            // A. Callback query (Glass button click)
-            if (upd.callback_query) {
-              const cb = upd.callback_query;
-              const chatId = cb.message?.chat?.id || cb.from?.id;
-              if (chatId) {
-                handleBotIncoming({
-                  text: cb.data || '',
-                  chatId,
-                  platform: 'telegram',
-                  isCallback: true,
-                  callbackData: cb.data || '',
-                  queryId: cb.id
-                }).catch(() => {});
-              }
-            }
-            // B. Regular text message or shared contact
-            else if (upd.message && upd.message.chat?.id) {
-              const msg = upd.message;
-              handleBotIncoming({
-                text: msg.text || '',
-                chatId: msg.chat.id,
-                platform: 'telegram',
-                isCallback: false,
-                contactPhone: msg.contact?.phone_number || ''
-              }).catch(() => {});
-            }
-          }
-        }
-      }
-    } catch {}
+    void pollTelegramBotOnce(activeSettings.telegramBotToken);
   }
 }, 5000).unref();
 

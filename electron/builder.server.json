@@ -2,6 +2,7 @@
   "appId": "com.arka.restaurantpos.electron.server",
   "productName": "ArkaPOS-Server",
   "asar": false,
+  "npmRebuild": false,
   "directories": {
     "output": "release-electron/server",
     "buildResources": "electron/resources"

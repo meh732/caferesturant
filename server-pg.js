@@ -784,7 +784,9 @@ export function parseArkaSqlDump(sqlText) {
         if (key && valRaw !== null) {
           try {
             meta[key] = JSON.parse(valRaw);
-          } catch {}
+          } catch (err) {
+            throw new Error(`خطا در خواندن متادیتای ${key} در خط ${lineIdx + 1}: ${err.message}`);
+          }
         }
       } else if (copyMode === 'arka_records' && cols.length >= 3) {
         const tableName = unescapePgCopyField(cols[0]);
@@ -796,8 +798,12 @@ export function parseArkaSqlDump(sqlText) {
               if (!data[tableName]) data[tableName] = [];
               data[tableName].push(parsedObj);
               parsedRecordCount++;
+            } else {
+              throw new Error('ساختار رکورد باید JSON object باشد.');
             }
-          } catch {}
+          } catch (err) {
+            throw new Error(`خطا در خواندن رکورد جدول ${tableName} در خط ${lineIdx + 1}: ${err.message}`);
+          }
         }
       }
       continue;
@@ -851,6 +857,8 @@ export function parseArkaSqlDump(sqlText) {
               if (!data[tableName]) data[tableName] = [];
               data[tableName].push(payloadObj);
               parsedRecordCount++;
+            } else {
+              throw new Error('ساختار رکورد باید JSON object باشد.');
             }
           } catch (err) {
             throw new Error(`خطا در خواندن رکورد جدول ${tableName} در خط ${lineIdx + 1}: ${err.message}`);
@@ -859,6 +867,17 @@ export function parseArkaSqlDump(sqlText) {
       }
       continue;
     }
+  }
+
+  if (copyMode !== null) {
+    throw new Error(`فایل بکاپ SQL ناقص است: بخش COPY (${copyMode}) پیش از پایان فایل بسته نشده است (نبود \\.).`);
+  }
+
+  const expectedManifestCount = meta.backup_manifest?.totalRecords;
+  if (Number.isInteger(expectedManifestCount) && expectedManifestCount >= 0 && parsedRecordCount !== expectedManifestCount) {
+    throw new Error(
+      `فایل بکاپ SQL با اطلاعات مانیفست همخوانی ندارد (تعداد خوانده‌شده: ${parsedRecordCount}، تعداد ثبت‌شده: ${expectedManifestCount}). فایل ممکن است ناقص یا آسیب‌دیده باشد.`
+    );
   }
 
   const restoredTableNames = Object.keys(data);

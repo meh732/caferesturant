@@ -304,36 +304,36 @@ export default function TablesScreen({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#F5F5F7] overflow-hidden font-sans" dir="rtl">
+    <div className="flex-1 min-h-0 flex flex-col h-full bg-[#F5F5F7] overflow-hidden font-sans" dir="rtl">
       
       {/* Top Header Bar - Apple Glass */}
-      <header className="bg-white/80 backdrop-blur-xl border-b border-black/[0.06] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-2xs shrink-0">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-[#007AFF] to-[#30B0C7] text-white flex items-center justify-center shadow-xs">
-            <QrCode size={20} />
+      <header className="bg-white/80 backdrop-blur-xl border-b border-black/[0.06] px-3.5 py-2.5 sm:px-5 sm:py-3.5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3 shadow-2xs shrink-0">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-gradient-to-tr from-[#007AFF] to-[#30B0C7] text-white flex items-center justify-center shadow-xs shrink-0">
+            <QrCode size={18} />
           </div>
-          <div>
-            <h1 className="text-base font-semibold text-neutral-900 tracking-tight">مدیریت میزها، بارکد و سفارشات تحت شبکه</h1>
-            <p className="text-xs text-neutral-500 font-normal">ساخت بارکد QR منو، سفارش‌گیری تبلت گارسون و اتصال به کامپیوتر صندوق</p>
+          <div className="min-w-0">
+            <h1 className="text-sm sm:text-base font-semibold text-neutral-900 tracking-tight truncate">مدیریت میزها، بارکد و سفارشات شبکه</h1>
+            <p className="hidden sm:block text-xs text-neutral-500 font-normal">ساخت بارکد QR منو، سفارش‌گیری تبلت گارسون و اتصال به کامپیوتر صندوق</p>
           </div>
         </div>
 
         {/* Sub-tab Navigation - Cupertino Segmented */}
-        <div className="flex items-center p-1 bg-black/[0.05] rounded-xl border border-black/[0.04] text-xs font-semibold">
+        <div className="flex items-center w-full sm:w-auto overflow-x-auto scrollbar-none p-1 bg-black/[0.05] rounded-xl border border-black/[0.04] text-xs font-semibold gap-0.5">
           <button
             onClick={() => setActiveSubTab('tables')}
-            className={`px-3.5 py-1.5 rounded-lg transition-all duration-150 cursor-pointer active:scale-95 ${
+            className={`shrink-0 whitespace-nowrap flex-1 sm:flex-initial px-3 sm:px-3.5 py-1.5 min-h-[34px] rounded-lg transition-all duration-150 cursor-pointer active:scale-95 ${
               activeSubTab === 'tables'
                 ? 'bg-white text-neutral-900 shadow-[0_1px_3px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] font-semibold'
                 : 'text-neutral-500 hover:text-neutral-800 font-medium'
             }`}
           >
-            میزها و بارکد ({tables?.length || 0})
+            میزها ({tables?.length || 0})
           </button>
 
           <button
             onClick={() => setActiveSubTab('orders')}
-            className={`px-3.5 py-1.5 rounded-lg transition-all duration-150 cursor-pointer relative flex items-center gap-1.5 active:scale-95 ${
+            className={`shrink-0 whitespace-nowrap flex-1 sm:flex-initial justify-center px-3 sm:px-3.5 py-1.5 min-h-[34px] rounded-lg transition-all duration-150 cursor-pointer relative flex items-center gap-1.5 active:scale-95 ${
               activeSubTab === 'orders'
                 ? 'bg-white text-neutral-900 shadow-[0_1px_3px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] font-semibold'
                 : 'text-neutral-500 hover:text-neutral-800 font-medium'
@@ -349,20 +349,20 @@ export default function TablesScreen({
 
           <button
             onClick={() => setActiveSubTab('network')}
-            className={`px-3.5 py-1.5 rounded-lg transition-all duration-150 cursor-pointer active:scale-95 ${
+            className={`shrink-0 whitespace-nowrap flex-1 sm:flex-initial px-3 sm:px-3.5 py-1.5 min-h-[34px] rounded-lg transition-all duration-150 cursor-pointer active:scale-95 ${
               activeSubTab === 'network'
                 ? 'bg-white text-neutral-900 shadow-[0_1px_3px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] font-semibold'
                 : 'text-neutral-500 hover:text-neutral-800 font-medium'
             }`}
           >
-            شبکه و اتصال تبلت
+            اتصال تبلت
           </button>
         </div>
       </header>
 
       {/* SUB-TAB 1: TABLES & QR CODES */}
       {activeSubTab === 'tables' && (
-        <div className="flex-1 flex flex-col p-4 md:p-6 overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col p-3 sm:p-4 md:p-6 overflow-hidden">
           
           {/* Action Row */}
           <div className="flex flex-wrap items-center justify-between gap-3 mb-4 shrink-0">
@@ -425,7 +425,7 @@ export default function TablesScreen({
           </div>
 
           {/* Tables Grid */}
-          <div className="flex-1 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 pr-1">
+          <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-4 pb-8 scrollbar-none">
             {filteredTables.map(tbl => {
               const isOccupied = tbl.status === 'occupied';
               const needsWaiter = tbl.status === 'needs_waiter';

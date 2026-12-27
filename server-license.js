@@ -32,70 +32,101 @@ function safeExec(cmd) {
   }
 }
 
+// Matches common virtual/VPN network interface names whose MACs appear/disappear when VPN is toggled
+const VIRTUAL_IFACE_PATTERN = /(^|[-_\s])(tun|tap|wg|wireguard|ppp|veth|docker|br-|virbr|tailscale|zerotier|utun|ipsec|clash|sing|meta|v2ray|xray|openvpn|nordlynx|proton|warp|cloudflare|wintun|vboxnet|vmnet|hyper-v|wsl|teredo|isatap|softether|hamachi|outline|nekobox|hiddify|amnezia)/i;
+
+let cachedPhysicalMachineId = null;
+let cachedStableHardwareHash = null;
+
+function collectBaseHardwareTokens() {
+  const tokens = [];
+  const platform = os.platform();
+
+  if (platform === 'win32') {
+    const mguidOut = safeExec('reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid');
+    if (mguidOut) {
+      const match = mguidOut.match(/MachineGuid\s+REG_SZ\s+([A-Fa-f0-9-]+)/i);
+      if (match && match[1]) {
+        tokens.push(`MGUID:${match[1].trim()}`);
+      }
+    }
+    if (process.env.COMPUTERNAME) {
+      tokens.push(`HOST:${process.env.COMPUTERNAME.trim()}`);
+    }
+    if (process.env.PROCESSOR_IDENTIFIER) {
+      tokens.push(`CPU:${process.env.PROCESSOR_IDENTIFIER.trim()}`);
+    }
+  } else {
+    const machineIdLinux = safeExec('cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null');
+    if (machineIdLinux) tokens.push(`LNX_ID:${machineIdLinux}`);
+    const cpuInfo = safeExec('grep "model name" /proc/cpuinfo | head -n 1');
+    if (cpuInfo) tokens.push(`LNX_CPU:${cpuInfo}`);
+  }
+
+  tokens.push(`ARCH:${os.arch()}`);
+  tokens.push(`CPUS:${os.cpus().length}-${os.cpus()[0]?.model || ''}`);
+  return tokens;
+}
+
+function formatMachineIdFromHash(hashHex) {
+  const hash = String(hashHex || '').toUpperCase();
+  return `ARKA-SRV-${hash.slice(0, 4)}-${hash.slice(4, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}`;
+}
+
 /**
- * Gathers immutable hardware traits from the server machine
+ * Stable hardware hash independent of VPN/virtual network adapters (MachineGuid / machine-id + CPU + Host)
+ */
+export function getStableBaseHardwareHash() {
+  if (cachedStableHardwareHash) return cachedStableHardwareHash;
+  const baseTokens = collectBaseHardwareTokens();
+  cachedStableHardwareHash = crypto.createHash('sha256').update(baseTokens.join('|')).digest('hex').toUpperCase();
+  return cachedStableHardwareHash;
+}
+
+/**
+ * Gathers immutable hardware traits from the server machine (physical interfaces preferred, VPN-safe)
  */
 export function getHardwareFingerprint() {
   if (cachedMachineId) {
     return cachedMachineId;
   }
 
-  const rawTokens = [];
-  const platform = os.platform();
-
-  if (platform === 'win32') {
-    // 1. Fast native Windows Machine GUID via reg.exe (runs in 2ms, zero CPU spike)
-    const mguidOut = safeExec('reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid');
-    if (mguidOut) {
-      const match = mguidOut.match(/MachineGuid\s+REG_SZ\s+([A-Fa-f0-9-]+)/i);
-      if (match && match[1]) {
-        rawTokens.push(`MGUID:${match[1].trim()}`);
-      }
-    }
-    if (process.env.COMPUTERNAME) {
-      rawTokens.push(`HOST:${process.env.COMPUTERNAME.trim()}`);
-    }
-    if (process.env.PROCESSOR_IDENTIFIER) {
-      rawTokens.push(`CPU:${process.env.PROCESSOR_IDENTIFIER.trim()}`);
-    }
-  } else {
-    // Linux / Unix hardware markers
-    const machineIdLinux = safeExec('cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null');
-    if (machineIdLinux) rawTokens.push(`LNX_ID:${machineIdLinux}`);
-    const cpuInfo = safeExec('grep "model name" /proc/cpuinfo | head -n 1');
-    if (cpuInfo) rawTokens.push(`LNX_CPU:${cpuInfo}`);
-  }
-
-  // Cross-platform fallbacks: Hostname, CPU model, Architecture, Permanent MAC address
-  rawTokens.push(`ARCH:${os.arch()}`);
-  rawTokens.push(`CPUS:${os.cpus().length}-${os.cpus()[0]?.model || ''}`);
-
+  const baseTokens = collectBaseHardwareTokens();
   const networkInterfaces = os.networkInterfaces();
-  const macAddresses = [];
+  const physicalMacs = [];
+  const allMacs = [];
+
   for (const name of Object.keys(networkInterfaces)) {
+    const isVirtual = VIRTUAL_IFACE_PATTERN.test(name);
     for (const net of networkInterfaces[name] || []) {
       if (!net.internal && net.mac && net.mac !== '00:00:00:00:00:00') {
-        macAddresses.push(net.mac.toLowerCase());
+        const mac = net.mac.toLowerCase();
+        allMacs.push(mac);
+        if (!isVirtual) physicalMacs.push(mac);
       }
     }
   }
-  macAddresses.sort();
-  if (macAddresses.length > 0) {
-    rawTokens.push(`MACS:${macAddresses.join(',')}`);
+  physicalMacs.sort();
+  allMacs.sort();
+
+  const physTokens = physicalMacs.length > 0 ? [...baseTokens, `MACS:${physicalMacs.join(',')}`] : [...baseTokens];
+  cachedPhysicalMachineId = formatMachineIdFromHash(crypto.createHash('sha256').update(physTokens.join('|')).digest('hex'));
+
+  // Primary fingerprint excludes virtual VPN adapters so turning VPN on/off never invalidates new licenses
+  cachedMachineId = cachedPhysicalMachineId;
+
+  // Keep legacy fingerprint (all MACs) computed only for checking previously issued licenses
+  if (allMacs.length > 0 && allMacs.join(',') !== physicalMacs.join(',')) {
+    const legacyTokens = [...baseTokens, `MACS:${allMacs.join(',')}`];
+    cachedMachineIdLegacy = formatMachineIdFromHash(crypto.createHash('sha256').update(legacyTokens.join('|')).digest('hex'));
+  } else {
+    cachedMachineIdLegacy = cachedPhysicalMachineId;
   }
 
-  const rawCombined = rawTokens.join('|');
-  const hash = crypto.createHash('sha256').update(rawCombined).digest('hex').toUpperCase();
-
-  // Format into clean 16-character grouped string: ARKA-SRV-XXXX-XXXX-XXXX-XXXX
-  const p1 = hash.slice(0, 4);
-  const p2 = hash.slice(4, 8);
-  const p3 = hash.slice(8, 12);
-  const p4 = hash.slice(12, 16);
-
-  cachedMachineId = `ARKA-SRV-${p1}-${p2}-${p3}-${p4}`;
   return cachedMachineId;
 }
+
+let cachedMachineIdLegacy = null;
 
 /**
  * Calculates the exact valid license activation key for a given machine ID
@@ -177,7 +208,23 @@ function readWindowsRegistryLicense() {
  */
 export function checkServerLicenseStatus() {
   const machineId = getHardwareFingerprint();
+  const legacyMachineId = cachedMachineIdLegacy || machineId;
+  const stableHash = getStableBaseHardwareHash();
   const allPaths = getPersistentLicensePaths();
+
+  const matchesThisMachine = (licenseData) => {
+    if (!licenseData || !licenseData.licenseKey || !licenseData.machineId) return false;
+    // Key must genuinely match the machineId stored in the license file
+    if (!verifyActivationKey(licenseData.machineId, licenseData.licenseKey)) return false;
+    // Exact match with physical (VPN-safe) ID
+    if (licenseData.machineId === machineId) return true;
+    // Backward compatibility: exact match with legacy (all-MACs) ID
+    if (licenseData.machineId === legacyMachineId) return true;
+    // VPN resilience: if stable base hardware hash (MachineGuid / machine-id + CPU + Host) matches,
+    // accept the license even if VPN/TAP/TUN/WireGuard interfaces appeared or disappeared
+    if (licenseData.stableHardwareHash && licenseData.stableHardwareHash === stableHash) return true;
+    return false;
+  };
 
   // 1. Check existing disk files
   for (const filePath of allPaths) {
@@ -185,22 +232,20 @@ export function checkServerLicenseStatus() {
       try {
         const content = fs.readFileSync(filePath, 'utf8');
         const licenseData = JSON.parse(content);
-        if (
-          licenseData &&
-          licenseData.machineId === machineId &&
-          verifyActivationKey(machineId, licenseData.licenseKey)
-        ) {
-          // If found in a secondary path but missing in primary, restore primary immediately
-          if (filePath !== LICENSE_FILE_PATH) {
+        if (matchesThisMachine(licenseData)) {
+          // Upgrade record in-place with stableHardwareHash so future VPN toggles stay locked safely
+          const needsUpgrade = !licenseData.stableHardwareHash;
+          if (filePath !== LICENSE_FILE_PATH || needsUpgrade) {
             try {
               const dataDir = path.dirname(LICENSE_FILE_PATH);
               if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-              fs.writeFileSync(LICENSE_FILE_PATH, content, 'utf8');
+              const upgraded = needsUpgrade ? { ...licenseData, stableHardwareHash: stableHash } : licenseData;
+              fs.writeFileSync(LICENSE_FILE_PATH, JSON.stringify(upgraded, null, 2), 'utf8');
             } catch (e) {}
           }
           return {
             isActivated: true,
-            machineId,
+            machineId: licenseData.machineId,
             activatedAt: licenseData.activatedAt || null,
             licenseKey: licenseData.licenseKey
           };
@@ -211,16 +256,17 @@ export function checkServerLicenseStatus() {
 
   // 2. Hardware Reinstallation Recovery: Check Windows Registry
   const regKey = readWindowsRegistryLicense();
-  if (regKey && verifyActivationKey(machineId, regKey)) {
-    // Machine was previously activated! Automatically restore license without user needing to re-enter anything
+  if (regKey && (verifyActivationKey(machineId, regKey) || verifyActivationKey(legacyMachineId, regKey))) {
+    const matchedId = verifyActivationKey(machineId, regKey) ? machineId : legacyMachineId;
     const licensePayload = {
-      machineId,
+      machineId: matchedId,
       licenseKey: regKey,
       activatedAt: new Date().toISOString(),
       status: 'active',
       serverPlatform: os.platform(),
       restoredFromHardwareRegistry: true,
-      hardwareSignature: crypto.createHash('md5').update(machineId).digest('hex')
+      stableHardwareHash: stableHash,
+      hardwareSignature: crypto.createHash('md5').update(matchedId).digest('hex')
     };
     try {
       const dataDir = path.dirname(LICENSE_FILE_PATH);
@@ -230,7 +276,7 @@ export function checkServerLicenseStatus() {
 
     return {
       isActivated: true,
-      machineId,
+      machineId: matchedId,
       activatedAt: licensePayload.activatedAt,
       licenseKey: regKey
     };
@@ -249,9 +295,14 @@ export function checkServerLicenseStatus() {
  */
 export function activateServerLicense(activationKey) {
   const machineId = getHardwareFingerprint();
-  const isValid = verifyActivationKey(machineId, activationKey);
+  const legacyMachineId = cachedMachineIdLegacy || machineId;
+  const matchedId = verifyActivationKey(machineId, activationKey)
+    ? machineId
+    : verifyActivationKey(legacyMachineId, activationKey)
+      ? legacyMachineId
+      : null;
 
-  if (!isValid) {
+  if (!matchedId) {
     return {
       success: false,
       error: 'INVALID_KEY',
@@ -261,12 +312,13 @@ export function activateServerLicense(activationKey) {
 
   const cleanKey = activationKey.trim().toUpperCase();
   const licensePayload = {
-    machineId,
+    machineId: matchedId,
     licenseKey: cleanKey,
     activatedAt: new Date().toISOString(),
     status: 'active',
     serverPlatform: os.platform(),
-    hardwareSignature: crypto.createHash('md5').update(machineId).digest('hex')
+    stableHardwareHash: getStableBaseHardwareHash(),
+    hardwareSignature: crypto.createHash('md5').update(matchedId).digest('hex')
   };
 
   const payloadStr = JSON.stringify(licensePayload, null, 2);

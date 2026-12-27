@@ -406,30 +406,31 @@ export default function ChatScreen() {
         </div>
         
         {/* Chat Header (Apple Translucent Header) */}
-        <header className="bg-white/80 backdrop-blur-xl border-b border-black/[0.06] px-4 sm:px-6 py-3 flex items-center justify-between shrink-0 shadow-2xs">
-          <div className="flex items-center gap-3">
-            <div className={`w-9 h-9 rounded-2xl flex items-center justify-center ${currentChannelInfo.color}`}>
-              <currentChannelInfo.icon size={17} />
+        <header className="bg-white/90 backdrop-blur-xl border-b border-black/[0.06] px-3 sm:px-6 py-2 sm:py-3 flex items-center justify-between gap-2 shrink-0 shadow-2xs min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl sm:rounded-2xl flex items-center justify-center shrink-0 ${currentChannelInfo.color}`}>
+              <currentChannelInfo.icon size={16} />
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-neutral-900 tracking-tight">{currentChannelInfo.name}</h2>
-              <span className="text-[11px] text-neutral-500 font-normal">پیام‌ها، ویس‌ها و گزارشات به‌صورت لحظه‌ای همگام می‌شوند</span>
+            <div className="min-w-0 flex-1">
+              <h2 className="text-sm font-bold text-neutral-900 tracking-tight truncate">{currentChannelInfo.name}</h2>
+              <span className="hidden sm:block text-[11px] text-neutral-500 font-normal truncate">پیام‌ها، ویس‌ها و گزارشات به‌صورت لحظه‌ای همگام می‌شوند</span>
             </div>
           </div>
 
           {/* Quick Action: Send Live Report Button */}
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               onClick={() => setShowReportPicker(!showReportPicker)}
-              className="px-3.5 py-1.5 rounded-xl bg-[#5856D6]/10 hover:bg-[#5856D6]/20 text-[#5856D6] text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+              className="px-2.5 sm:px-3.5 py-1.5 min-h-[34px] rounded-xl bg-[#5856D6]/10 hover:bg-[#5856D6]/20 text-[#5856D6] text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 whitespace-nowrap shrink-0"
             >
-              <BarChart3 size={14} />
-              <span>ارسال گزارش زنده</span>
+              <BarChart3 size={14} className="shrink-0" />
+              <span className="sm:hidden">گزارش</span>
+              <span className="hidden sm:inline">ارسال گزارش زنده</span>
             </button>
 
             {/* Report Picker Dropdown */}
             {showReportPicker && (
-              <div className="absolute left-0 top-full mt-2 w-72 bg-white/95 backdrop-blur-2xl rounded-2xl shadow-2xl border border-black/[0.08] p-1.5 z-30 space-y-0.5 animate-in fade-in">
+              <div className="absolute left-0 top-full mt-2 w-64 sm:w-72 max-w-[calc(100vw-24px)] bg-white/95 backdrop-blur-2xl rounded-2xl shadow-2xl border border-black/[0.08] p-1.5 z-30 space-y-0.5 animate-in fade-in">
                 <div className="px-3 py-1.5 text-[10px] font-semibold text-neutral-400">
                   انتخاب نوع گزارش سیستمی:
                 </div>
@@ -467,7 +468,7 @@ export default function ChatScreen() {
         </header>
 
         {/* Message Stream */}
-        <div ref={messageListRef} className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3.5 scrollbar-none">
+        <div ref={messageListRef} className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3 sm:p-6 space-y-3 scrollbar-none">
           {messages && messages.length > 0 ? (
             messages.map(msg => {
               const isMine = msg.senderName === (currentUser?.name || currentUser?.username);
@@ -490,7 +491,7 @@ export default function ChatScreen() {
                   </div>
 
                   {/* Message Bubble (iMessage Style) */}
-                  <div className={`p-3.5 px-4 rounded-2xl max-w-lg shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-2 ${
+                  <div className={`p-3 px-3.5 rounded-2xl max-w-[88%] sm:max-w-lg break-words shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-2 ${
                     isMine 
                       ? 'bg-[#007AFF] text-white rounded-tr-xs shadow-[0_2px_8px_rgba(0,122,255,0.2)]' 
                       : msg.isSystemEvent
@@ -635,25 +636,25 @@ export default function ChatScreen() {
         )}
 
         {/* Input Bar (Apple iMessage Pill Design) */}
-        <footer className="bg-white/80 backdrop-blur-xl border-t border-black/[0.06] p-2.5 sm:p-3 shrink-0 shadow-[0_-2px_8px_rgba(0,0,0,0.02)] z-10">
+        <footer className="bg-white/95 backdrop-blur-xl border-t border-black/[0.06] px-2 sm:px-3 py-2 sm:py-2.5 shrink-0 shadow-[0_-2px_8px_rgba(0,0,0,0.02)] z-10 w-full max-w-full overflow-hidden">
           {isRecording ? (
-            <div className="flex items-center justify-between bg-[#FF3B30]/10 border border-[#FF3B30]/20 p-2.5 rounded-2xl">
-              <div className="flex items-center gap-3">
-                <div className="w-3.5 h-3.5 rounded-full bg-[#FF3B30] animate-ping"></div>
-                <span className="text-xs font-bold text-[#FF3B30] font-mono">در حال ضبط صدا... ({recordingSeconds}s)</span>
+            <div className="flex items-center justify-between gap-2 bg-[#FF3B30]/10 border border-[#FF3B30]/20 p-2 rounded-2xl min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-3 h-3 rounded-full bg-[#FF3B30] animate-ping shrink-0"></div>
+                <span className="text-xs font-bold text-[#FF3B30] font-mono truncate">در حال ضبط... ({recordingSeconds}s)</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={cancelRecording}
-                  className="px-3 py-1.5 rounded-xl bg-white text-neutral-700 text-xs font-semibold hover:bg-neutral-100 cursor-pointer active:scale-95 transition-all"
+                  className="px-2.5 py-1.5 rounded-xl bg-white text-neutral-700 text-xs font-semibold hover:bg-neutral-100 cursor-pointer active:scale-95 transition-all"
                 >
                   لغو
                 </button>
                 <button
                   type="button"
                   onClick={stopRecording}
-                  className="px-4 py-1.5 rounded-xl bg-[#FF3B30] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer active:scale-95 transition-all shadow-xs"
+                  className="px-3 py-1.5 rounded-xl bg-[#FF3B30] text-white text-xs font-semibold flex items-center gap-1 cursor-pointer active:scale-95 transition-all shadow-xs"
                 >
                   <Send size={12} />
                   <span>ارسال ویس</span>
@@ -661,7 +662,7 @@ export default function ChatScreen() {
               </div>
             </div>
           ) : (
-            <form onSubmit={handleSendMessage} className="flex items-center gap-2">
+            <form onSubmit={handleSendMessage} className="flex items-center gap-1.5 sm:gap-2 w-full min-w-0">
               
               {/* Attachment Button */}
               <input 
@@ -674,27 +675,29 @@ export default function ChatScreen() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="p-2 text-neutral-400 hover:text-[#007AFF] hover:bg-black/[0.04] rounded-xl transition-all cursor-pointer shrink-0 active:scale-90"
+                className="w-9 h-9 flex items-center justify-center text-neutral-500 hover:text-[#007AFF] hover:bg-black/[0.04] rounded-xl transition-all cursor-pointer shrink-0 active:scale-90"
                 title="پیوست فایل یا تصویر"
+                aria-label="پیوست فایل"
               >
                 <Paperclip size={18} />
               </button>
 
-              {/* Text Input (Apple Pill) */}
+              {/* Text Input (min-w-0 prevents clipping send button on narrow phones) */}
               <input
                 type="text"
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 placeholder="پیام خود را بنویسید..."
-                className="flex-1 px-4 py-2 bg-black/[0.04] border border-black/[0.04] rounded-full text-xs text-neutral-900 outline-none focus:bg-white focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/20 transition-all"
+                className="flex-1 min-w-0 px-3 sm:px-4 py-2 bg-black/[0.04] border border-black/[0.05] rounded-full text-sm sm:text-xs text-neutral-900 outline-none focus:bg-white focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/20 transition-all"
               />
 
               {/* Voice Record Button */}
               <button
                 type="button"
                 onClick={startRecording}
-                className="p-2 text-neutral-400 hover:text-[#FF3B30] hover:bg-black/[0.04] rounded-xl transition-all cursor-pointer shrink-0 active:scale-90"
+                className="w-9 h-9 flex items-center justify-center text-neutral-500 hover:text-[#FF3B30] hover:bg-black/[0.04] rounded-xl transition-all cursor-pointer shrink-0 active:scale-90"
                 title="ضبط و ارسال پیام صوتی (ویس)"
+                aria-label="ضبط پیام صوتی"
               >
                 <Mic size={18} />
               </button>
@@ -704,6 +707,7 @@ export default function ChatScreen() {
                 type="submit"
                 disabled={(!inputText.trim() && pendingAttachments.length === 0) || isSending}
                 className="w-9 h-9 rounded-full bg-[#007AFF] hover:bg-[#0062cc] disabled:bg-neutral-200 disabled:text-neutral-400 text-white flex items-center justify-center shadow-[0_2px_8px_rgba(0,122,255,0.25)] disabled:shadow-none transition-all cursor-pointer shrink-0 active:scale-90"
+                aria-label="ارسال پیام"
               >
                 {isSending ? <RefreshCw size={14} className="animate-spin" /> : <Send size={14} />}
               </button>

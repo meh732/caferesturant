@@ -12,7 +12,8 @@ import {
   Edit3, Check, ArrowLeft, ArrowRight, UtensilsCrossed, 
   BellRing, Tablet, Lock, GripVertical, ArrowUpToLine, ArrowUp, 
   ArrowDown, Move, Layers, Edit2, Trash2, Phone, Wallet, UserCheck, Users,
-  ChefHat, ClipboardList, Keyboard, CheckCircle2, XCircle, Clock, ShieldCheck, Percent, AlertTriangle
+  ChefHat, ClipboardList, Keyboard, CheckCircle2, XCircle, Clock, ShieldCheck, Percent, AlertTriangle,
+  ChevronUp, ChevronDown
 } from 'lucide-react';
 import {
   useWorkspaceFormKeyboardNav,
@@ -166,8 +167,9 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, []);
 
-  // Mobile cart view toggle
+  // Mobile cart view toggle & collapsible customer panel
   const [showCartOnMobile, setShowCartOnMobile] = useState(false);
+  const [showMobileCustomerDetails, setShowMobileCustomerDetails] = useState(false);
 
   // Inline Price Editing
   const [editingPriceId, setEditingPriceId] = useState<number | null>(null);
@@ -1264,25 +1266,25 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
       </div>
 
       {/* Top Tabs Bar + Today's Sales Button */}
-      <div className="bg-white/85 backdrop-blur-xl border-b border-black/[0.06] flex items-center justify-between px-3 py-2 gap-2 shrink-0 z-30">
-        <div className="flex items-center gap-1.5 overflow-x-auto min-w-0 flex-1">
+      <div className="bg-white/90 backdrop-blur-xl border-b border-black/[0.06] flex items-center justify-between px-2 sm:px-3 py-1.5 sm:py-2 gap-1.5 sm:gap-2 shrink-0 z-30">
+        <div className="flex items-center gap-1 sm:gap-1.5 overflow-x-auto scrollbar-none min-w-0 flex-1">
           {openTabs.map(tab => (
             <div 
               key={tab.id}
               onClick={() => setActiveTabId(tab.id)}
-              className={`flex items-center gap-2.5 px-3.5 py-1.5 rounded-xl cursor-pointer min-w-[130px] transition-all duration-150 border active:scale-[0.98] ${
+              className={`flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1 sm:py-1.5 min-h-[32px] sm:min-h-[34px] rounded-xl cursor-pointer min-w-[82px] sm:min-w-[130px] shrink-0 transition-all duration-150 border active:scale-[0.98] ${
                 activeTabId === tab.id 
                   ? 'bg-white text-neutral-900 border-black/[0.08] shadow-[0_1px_3px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] font-semibold' 
                   : 'bg-black/[0.03] text-neutral-500 border-transparent hover:bg-black/[0.06] font-medium'
               }`}
             >
-              <span className="text-xs flex-1 whitespace-nowrap">{tab.title}</span>
-              <span className="bg-black/[0.06] px-1.5 py-0.2 rounded-md text-[10px] font-mono font-bold tabular-nums">{tab.items.length}</span>
+              <span className="text-[11px] sm:text-xs flex-1 whitespace-nowrap">{tab.title}</span>
+              <span className="bg-black/[0.06] px-1 sm:px-1.5 py-0.2 rounded-md text-[10px] font-mono font-bold tabular-nums">{tab.items.length}</span>
               <button 
                 onClick={(e) => handleCloseTab(tab.id, e)}
                 className="hover:bg-[#FF3B30]/10 hover:text-[#FF3B30] rounded-lg p-0.5 transition-colors cursor-pointer"
               >
-                <X size={13} />
+                <X size={12} />
               </button>
             </div>
           ))}
@@ -1291,12 +1293,12 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
             className="w-8 h-8 flex items-center justify-center text-neutral-500 hover:text-neutral-900 bg-black/[0.03] hover:bg-black/[0.07] rounded-xl transition-all shrink-0 cursor-pointer active:scale-95"
             title="سفارش جدید (F8)"
           >
-            <Plus size={16} />
+            <Plus size={15} />
           </button>
         </div>
 
         {/* Keyboard Help + Today's Sales Quick Access Button */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setShowKeyboardHelp(prev => !prev)}
@@ -1317,12 +1319,12 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
               setDailySalesInitialTab('orders');
               setIsDailySalesOpen(true);
             }}
-            className="shrink-0 flex items-center gap-2 px-3 py-1.5 min-h-[36px] rounded-xl bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800 border border-emerald-200/80 transition-all cursor-pointer active:scale-[0.98]"
+            className="shrink-0 flex items-center justify-center gap-1 sm:gap-2 px-2 sm:px-3 py-1 sm:py-1.5 min-h-[32px] sm:min-h-[36px] rounded-xl bg-emerald-50 hover:bg-emerald-100/80 text-emerald-800 border border-emerald-200/80 transition-all cursor-pointer active:scale-[0.98]"
             title="مشاهده لیست دونه به دونه فروش‌های امروز و چاپ مجدد فیش (F4)"
           >
             <ClipboardList size={15} className="text-emerald-600 shrink-0" />
-            <span className="text-xs font-bold whitespace-nowrap">فروش امروز</span>
-            <span className="px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-mono font-bold tabular-nums">
+            <span className="hidden sm:inline text-xs font-bold whitespace-nowrap">فروش امروز</span>
+            <span className="px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] sm:text-[11px] font-mono font-bold tabular-nums">
               {todaySummary.count}
             </span>
             <span className="hidden md:inline text-xs font-mono font-bold text-emerald-700 tabular-nums border-r border-emerald-200 pr-2">
@@ -1337,11 +1339,12 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                 setDailySalesInitialTab('closing');
                 setIsDailySalesOpen(true);
               }}
-              className="shrink-0 flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white border border-neutral-800 transition-all cursor-pointer active:scale-[0.98]"
+              className="shrink-0 flex items-center justify-center gap-1.5 w-8 sm:w-auto px-0 sm:px-3 py-1 sm:py-1.5 min-h-[32px] sm:min-h-[36px] rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white border border-neutral-800 transition-all cursor-pointer active:scale-[0.98]"
               title="بستن صندوق روزانه و مشاهده مانده هر کارت / بانک و جمع با صندوق"
+              aria-label="بستن صندوق"
             >
               <Lock size={14} className="text-[#34C759] shrink-0" />
-              <span className="text-xs font-bold whitespace-nowrap">بستن صندوق</span>
+              <span className="hidden sm:inline text-xs font-bold whitespace-nowrap">بستن صندوق</span>
             </button>
           )}
         </div>
@@ -1426,15 +1429,15 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
         <div className={`flex-1 min-h-0 flex flex-col min-w-0 overflow-hidden ${showCartOnMobile ? 'hidden lg:flex' : 'flex'}`}>
           {/* Search & Categories Bar */}
           {/* Search & Categories Bar */}
-          <div className="p-4 bg-white/70 backdrop-blur-md border-b border-black/[0.06] shrink-0 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="relative flex-1 min-w-[200px] max-w-md">
-                <Search className="absolute right-3.5 top-1/2 -translate-y-1/2 text-neutral-400" size={17} />
+          <div className="p-2.5 sm:p-4 bg-white/80 backdrop-blur-md border-b border-black/[0.06] shrink-0 space-y-2 sm:space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="relative flex-1 min-w-0 max-w-md">
+                <Search className="absolute right-3 top-1/2 -translate-y-1/2 text-neutral-400 pointer-events-none" size={16} />
                 <input 
                   ref={searchInputRef}
                   type="text"
                   data-kbd-custom-enter="true"
-                  placeholder="جستجوی نام غذا و نوشیدنی... (F2 یا / • Enter: افزودن)"
+                  placeholder="جستجوی نام غذا و نوشیدنی..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onFocus={() => setIsKeyboardNavActive(true)}
@@ -1468,8 +1471,25 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                       }
                     }
                   }}
-                  className="w-full pr-10 pl-4 py-2 bg-black/[0.04] border border-black/[0.04] focus:bg-white focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/20 rounded-xl text-xs text-neutral-900 outline-none transition-all placeholder:text-neutral-400 font-medium"
+                  className="w-full pr-9 pl-3 sm:pl-16 py-2 bg-black/[0.04] border border-black/[0.04] focus:bg-white focus:border-[#007AFF] focus:ring-2 focus:ring-[#007AFF]/20 rounded-xl text-xs text-neutral-900 outline-none transition-all placeholder:text-neutral-400 font-medium"
                 />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setHighlightedMenuIdx(0);
+                    }}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 p-1 text-neutral-400 hover:text-neutral-700 cursor-pointer"
+                    aria-label="پاک کردن جستجو"
+                  >
+                    <X size={14} />
+                  </button>
+                ) : (
+                  <span className="hidden sm:flex items-center absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-neutral-400 bg-white/80 border border-black/[0.06] px-1.5 py-0.5 rounded-md pointer-events-none">
+                    F2
+                  </span>
+                )}
               </div>
 
               {/* Action Buttons: Reorder Mode Toggle + Manage Categories */}
@@ -1477,15 +1497,15 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                 <button
                   type="button"
                   onClick={() => setIsReorderMode(!isReorderMode)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                  className={`px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
                     isReorderMode 
                       ? 'bg-amber-500 text-white shadow-[0_2px_8px_rgba(245,158,11,0.3)] animate-pulse' 
                       : 'bg-black/[0.04] hover:bg-black/[0.08] text-neutral-700'
                   }`}
                   title="تغییر حالت چیدمان و درگ کالاها"
                 >
-                  <Move size={13} />
-                  <span>{isReorderMode ? 'اتمام چیدمان' : 'چیدمان و درگ'}</span>
+                  <Move size={14} />
+                  <span className="hidden sm:inline">{isReorderMode ? 'اتمام چیدمان' : 'چیدمان و درگ'}</span>
                 </button>
 
                 {can('menu_edit') && (
@@ -1496,11 +1516,12 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                       setCategoryNameInput('');
                       setIsCategoryModalOpen(true);
                     }}
-                    className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#007AFF]/10 hover:bg-[#007AFF]/20 text-[#007AFF] flex items-center gap-1.5 transition-all cursor-pointer"
+                    className="px-2.5 sm:px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold bg-[#007AFF]/10 hover:bg-[#007AFF]/20 text-[#007AFF] flex items-center gap-1.5 transition-all cursor-pointer"
                     title="افزودن، ویرایش و حذف دسته‌بندی‌ها"
                   >
-                    <Layers size={13} />
-                    <span>مدیریت دسته‌ها</span>
+                    <Layers size={14} />
+                    <span className="sm:hidden">دسته‌ها</span>
+                    <span className="hidden sm:inline">مدیریت دسته‌ها</span>
                   </button>
                 )}
               </div>
@@ -1508,16 +1529,16 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
 
             {/* Reorder active banner */}
             {isReorderMode && (
-              <div className="p-2.5 bg-amber-50 border border-amber-200/80 rounded-xl text-amber-900 text-xs flex items-center justify-between animate-in fade-in">
+              <div className="p-2.5 bg-amber-50 border border-amber-200/80 rounded-xl text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2 animate-in fade-in">
                 <div className="flex items-center gap-2">
-                  <GripVertical size={16} className="text-amber-600" />
+                  <GripVertical size={16} className="text-amber-600 shrink-0" />
                   <span>
-                    <strong>حالت چیدمان کالاها:</strong> کالاها را با درگ‌کردن جابجا کنید یا روی دکمه «اولین» کلیک نمایید تا کالا به ابتدای منو بیاید.
+                    <strong>حالت چیدمان:</strong> <span className="hidden sm:inline">کالاها را با درگ‌کردن جابجا کنید یا روی «اولین» بزنید.</span><span className="sm:hidden">با دکمه‌های فلش روی کارت‌ها جابجا کنید.</span>
                   </span>
                 </div>
                 <button
                   onClick={() => setIsReorderMode(false)}
-                  className="px-2.5 py-1 bg-amber-600 text-white rounded-lg text-[11px] font-bold hover:bg-amber-700 cursor-pointer"
+                  className="px-2.5 py-1 bg-amber-600 text-white rounded-lg text-[11px] font-bold hover:bg-amber-700 cursor-pointer shrink-0"
                 >
                   ذخیره و اتمام
                 </button>
@@ -1525,113 +1546,115 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
             )}
             
             {!searchQuery && (
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-nowrap lg:flex-wrap items-center gap-1.5 sm:gap-2 overflow-x-auto lg:overflow-visible scrollbar-none pb-0.5 -mx-2.5 px-2.5 sm:mx-0 sm:px-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveCategoryId(null)}
+                  className={`shrink-0 min-h-[32px] sm:min-h-[38px] px-2.5 sm:px-4 py-1 sm:py-2 rounded-xl text-xs sm:text-sm whitespace-nowrap transition-all duration-150 active:scale-[0.98] cursor-pointer flex items-center gap-1.5 border ${
+                    activeCategoryId === null 
+                      ? 'bg-[#007AFF] text-white border-[#007AFF] font-bold shadow-[0_2px_10px_rgba(0,122,255,0.28)]' 
+                      : 'bg-white border-black/[0.08] text-neutral-800 hover:border-[#007AFF]/40 hover:bg-blue-50/40 font-semibold'
+                  }`}
+                >
+                  <span>همه منو</span>
+                  <span className={`text-[11px] font-mono tabular-nums ${activeCategoryId === null ? 'text-white/85' : 'text-neutral-400'}`}>
+                    ({(allMenuItems || []).filter(m => m.isActive).length})
+                  </span>
+                </button>
+
+                {sortedCategories.map((cat, idx) => {
+                  const catItemCount = (allMenuItems || []).filter(m => m.isActive && Number(m.categoryId) === Number(cat.id)).length;
+                  const isActive = activeCategoryId === cat.id;
+                  const hiddenOnDesktopOverflow = !showAllPosCategories && idx >= 12;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setActiveCategoryId(cat.id!)}
+                      className={`shrink-0 min-h-[32px] sm:min-h-[38px] px-2.5 sm:px-3.5 py-1 sm:py-2 rounded-xl text-xs sm:text-sm whitespace-nowrap transition-all duration-150 active:scale-[0.98] cursor-pointer ${hiddenOnDesktopOverflow ? 'flex lg:hidden' : 'flex'} items-center gap-1.5 group/btn border ${
+                        isActive
+                          ? 'bg-[#007AFF] text-white border-[#007AFF] font-bold shadow-[0_2px_10px_rgba(0,122,255,0.28)]'
+                          : 'bg-white border-black/[0.08] text-neutral-800 hover:border-[#007AFF]/40 hover:bg-blue-50/40 font-semibold'
+                      }`}
+                    >
+                      <span>{cat.name}</span>
+                      <span className={`text-[11px] font-mono tabular-nums ${isActive ? 'text-white/85' : 'text-neutral-400'}`}>
+                        ({catItemCount})
+                      </span>
+                      {can('menu_edit') && (
+                        <span 
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingCategory(cat);
+                            setCategoryNameInput(cat.name);
+                            setIsCategoryModalOpen(true);
+                          }}
+                          className={`hidden sm:inline-flex p-0.5 rounded opacity-0 group-hover/btn:opacity-100 transition-opacity ${
+                            isActive ? 'hover:bg-white/20 text-white' : 'hover:bg-black/10 text-neutral-500'
+                          }`}
+                          title="ویرایش یا حذف این دسته"
+                        >
+                          <Edit2 size={11} />
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+
+                {sortedCategories.length > 12 && (
                   <button
                     type="button"
-                    onClick={() => setActiveCategoryId(null)}
-                    className={`min-h-[38px] px-4 py-2 rounded-xl text-xs sm:text-sm whitespace-nowrap transition-all duration-150 active:scale-[0.98] cursor-pointer flex items-center gap-1.5 border ${
-                      activeCategoryId === null 
-                        ? 'bg-[#007AFF] text-white border-[#007AFF] font-bold shadow-[0_2px_10px_rgba(0,122,255,0.28)]' 
-                        : 'bg-white border-black/[0.08] text-neutral-800 hover:border-[#007AFF]/40 hover:bg-blue-50/40 font-semibold'
-                    }`}
+                    onClick={() => setShowAllPosCategories(prev => !prev)}
+                    className="hidden lg:inline-flex shrink-0 min-h-[38px] px-3 py-2 rounded-xl text-xs font-bold text-[#007AFF] bg-[#007AFF]/10 hover:bg-[#007AFF]/15 transition-colors cursor-pointer items-center"
                   >
-                    <span>همه منو</span>
-                    <span className={`text-[11px] font-mono tabular-nums ${activeCategoryId === null ? 'text-white/85' : 'text-neutral-400'}`}>
-                      ({(allMenuItems || []).filter(m => m.isActive).length})
-                    </span>
+                    {showAllPosCategories ? 'نمایش کمتر' : `سایر دسته‌ها (+${sortedCategories.length - 12})`}
                   </button>
+                )}
 
-                  {(showAllPosCategories ? sortedCategories : sortedCategories.slice(0, 12)).map(cat => {
-                    const catItemCount = (allMenuItems || []).filter(m => m.isActive && Number(m.categoryId) === Number(cat.id)).length;
-                    const isActive = activeCategoryId === cat.id;
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setActiveCategoryId(cat.id!)}
-                        className={`min-h-[38px] px-3.5 py-2 rounded-xl text-xs sm:text-sm whitespace-nowrap transition-all duration-150 active:scale-[0.98] cursor-pointer flex items-center gap-1.5 group/btn border ${
-                          isActive
-                            ? 'bg-[#007AFF] text-white border-[#007AFF] font-bold shadow-[0_2px_10px_rgba(0,122,255,0.28)]'
-                            : 'bg-white border-black/[0.08] text-neutral-800 hover:border-[#007AFF]/40 hover:bg-blue-50/40 font-semibold'
-                        }`}
-                      >
-                        <span>{cat.name}</span>
-                        <span className={`text-[11px] font-mono tabular-nums ${isActive ? 'text-white/85' : 'text-neutral-400'}`}>
-                          ({catItemCount})
-                        </span>
-                        {can('menu_edit') && (
-                          <span 
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditingCategory(cat);
-                              setCategoryNameInput(cat.name);
-                              setIsCategoryModalOpen(true);
-                            }}
-                            className={`p-0.5 rounded opacity-0 group-hover/btn:opacity-100 transition-opacity ${
-                              isActive ? 'hover:bg-white/20 text-white' : 'hover:bg-black/10 text-neutral-500'
-                            }`}
-                            title="ویرایش یا حذف این دسته"
-                          >
-                            <Edit2 size={11} />
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-
-                  {sortedCategories.length > 12 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllPosCategories(prev => !prev)}
-                      className="min-h-[38px] px-3 py-2 rounded-xl text-xs font-bold text-[#007AFF] bg-[#007AFF]/10 hover:bg-[#007AFF]/15 transition-colors cursor-pointer"
-                    >
-                      {showAllPosCategories ? 'نمایش کمتر' : `سایر دسته‌ها (+${sortedCategories.length - 12})`}
-                    </button>
-                  )}
-
-                  {can('menu_edit') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingCategory(null);
-                        setCategoryNameInput('');
-                        setIsCategoryModalOpen(true);
-                      }}
-                      className="min-h-[38px] px-3 py-2 rounded-xl text-xs whitespace-nowrap bg-black/[0.04] hover:bg-black/[0.08] text-[#007AFF] font-semibold flex items-center gap-1 transition-all cursor-pointer border border-dashed border-[#007AFF]/30"
-                      title="افزودن دسته‌بندی جدید"
-                    >
-                      <Plus size={14} />
-                      <span>دسته جدید</span>
-                    </button>
-                  )}
-                </div>
+                {can('menu_edit') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCategory(null);
+                      setCategoryNameInput('');
+                      setIsCategoryModalOpen(true);
+                    }}
+                    className="shrink-0 min-h-[32px] sm:min-h-[38px] px-2.5 sm:px-3 py-1 sm:py-2 rounded-xl text-xs whitespace-nowrap bg-black/[0.04] hover:bg-black/[0.08] text-[#007AFF] font-semibold flex items-center gap-1 transition-all cursor-pointer border border-dashed border-[#007AFF]/30"
+                    title="افزودن دسته‌بندی جدید"
+                  >
+                    <Plus size={14} />
+                    <span>دسته جدید</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
 
           {/* Menu Items Grid */}
-          <div ref={menuGridRef} className="flex-1 p-4 overflow-y-auto">
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3.5">
+          <div ref={menuGridRef} className="flex-1 min-h-0 p-2.5 sm:p-4 pb-24 lg:pb-4 overflow-y-auto scrollbar-none">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 sm:gap-3.5">
               {displayedMenuItems.map((item, idx) => {
                 const isDraggingThis = draggedItemId === item.id;
                 const isDragOverThis = dragOverItemId === item.id;
                 const isKbdHighlighted = idx === highlightedMenuIdx && (isKeyboardNavActive || searchQuery.trim().length > 0);
+                const cartQty = activeTab.items.find(i => i.menuItemId === item.id)?.quantity || 0;
                 return (
                   <div
                     key={item.id}
                     data-pos-menu-idx={idx}
-                    draggable={true}
+                    draggable={isReorderMode}
                     onDragStart={(e) => {
+                      if (!isReorderMode) return;
                       e.dataTransfer.setData('text/plain', String(item.id));
                       setDraggedItemId(item.id!);
                     }}
                     onDragOver={(e) => {
+                      if (!isReorderMode) return;
                       e.preventDefault();
                       e.dataTransfer.dropEffect = 'move';
                     }}
                     onDragEnter={() => {
-                      if (draggedItemId && draggedItemId !== item.id) {
+                      if (isReorderMode && draggedItemId && draggedItemId !== item.id) {
                         setDragOverItemId(item.id!);
                       }
                     }}
@@ -1639,6 +1662,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                       if (dragOverItemId === item.id) setDragOverItemId(null);
                     }}
                     onDrop={(e) => {
+                      if (!isReorderMode) return;
                       e.preventDefault();
                       handleItemDrop(item.id!);
                     }}
@@ -1648,24 +1672,33 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                         handleAddItem(item);
                       }
                     }}
-                    className={`bg-white rounded-2xl border transition-all text-right flex flex-col h-52 overflow-hidden group cursor-pointer relative select-none ${
+                    className={`bg-white rounded-2xl border transition-all text-right flex flex-col min-h-[164px] h-auto sm:h-52 overflow-hidden group cursor-pointer relative select-none ${
                       isDragOverThis 
                         ? 'border-[#007AFF] ring-2 ring-[#007AFF]/40 bg-blue-50/40 scale-[1.03] z-10' 
                         : isDraggingThis
                         ? 'opacity-40 border-dashed border-neutral-300'
                         : isKbdHighlighted
                         ? 'border-[#007AFF] ring-2 ring-[#007AFF]/45 bg-blue-50/20 shadow-[0_4px_16px_rgba(0,122,255,0.18)]'
+                        : cartQty > 0
+                        ? 'border-[#007AFF]/60 ring-1 ring-[#007AFF]/20 shadow-[0_2px_10px_rgba(0,122,255,0.1)] active:scale-[0.98]'
                         : 'border-black/[0.06] shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.02)] hover:shadow-[0_4px_16px_rgba(0,0,0,0.06)] hover:border-black/[0.1] active:scale-[0.98]'
                     }`}
                   >
+                    {/* Live Cart Quantity Badge (always visible when item is in cart) */}
+                    {cartQty > 0 && !isReorderMode && (
+                      <div className="absolute top-2 right-2 z-20 min-w-[24px] h-6 px-1.5 rounded-full bg-[#007AFF] text-white text-[11px] font-mono font-bold flex items-center justify-center shadow-md pointer-events-none">
+                        ×{cartQty}
+                      </div>
+                    )}
+
                     {/* Top control badge / Drag Handle / Move to First */}
-                    <div className="absolute top-2 right-2 left-2 flex items-center justify-between z-10 pointer-events-auto">
-                      <div className="flex items-center gap-1 bg-black/45 backdrop-blur-xs text-white px-1.5 py-0.5 rounded-lg text-[10px] font-mono shadow-xs">
+                    <div className={`absolute top-2 right-2 left-2 items-center justify-between z-10 pointer-events-auto ${isReorderMode ? 'flex' : 'hidden sm:flex'}`}>
+                      <div className={`flex items-center gap-1 bg-black/45 backdrop-blur-xs text-white px-1.5 py-0.5 rounded-lg text-[10px] font-mono shadow-xs ${cartQty > 0 && !isReorderMode ? 'opacity-0 group-hover:opacity-100 transition-opacity' : ''}`}>
                         <GripVertical size={12} className="cursor-grab active:cursor-grabbing text-white/90" />
                         <span>#{idx + 1}</span>
                       </div>
 
-                      {/* Move to First button (especially for coffee/items that user wants on top) */}
+                      {/* Move to First button */}
                       {idx > 0 && (
                         <button
                           type="button"
@@ -1679,32 +1712,32 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                       )}
                     </div>
 
-                    <div className="h-28 w-full bg-neutral-100/70 shrink-0 overflow-hidden relative">
+                    <div className="h-24 sm:h-28 w-full bg-neutral-100/70 shrink-0 overflow-hidden relative">
                       {item.image ? (
-                        <img src={item.image} alt={item.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
+                        <img src={item.image} alt={item.name} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300" />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center text-neutral-300">
-                          <ReceiptIcon size={28} />
+                          <ReceiptIcon size={26} />
                         </div>
                       )}
                     </div>
 
-                    <div className="p-3 flex flex-col flex-1 justify-between">
+                    <div className="p-2.5 sm:p-3 flex flex-col flex-1 justify-between gap-1">
                       <div>
-                        <span className="font-semibold text-xs text-neutral-900 line-clamp-1 leading-tight">{item.name}</span>
+                        <span className="font-semibold text-xs text-neutral-900 line-clamp-2 sm:line-clamp-1 leading-tight">{item.name}</span>
                         {(() => {
                           const rec = allRecipes.find(r => r.menuItemId === item.id);
                           const ing = getMenuItemIngredients(item, rec);
                           return ing ? (
-                            <span className="text-[10px] text-neutral-400 line-clamp-1 block mt-0.5 leading-snug font-normal" title={ing}>
+                            <span className="hidden sm:block text-[10px] text-neutral-400 line-clamp-1 mt-0.5 leading-snug font-normal" title={ing}>
                               {ing}
                             </span>
                           ) : null;
                         })()}
                       </div>
 
-                      <div className="flex items-center justify-between mt-auto pt-1">
-                        <span className="text-[#007AFF] font-bold text-xs font-mono">{formatPosCurrency(item.price)}</span>
+                      <div className="flex items-center justify-between mt-auto pt-0.5">
+                        <span className="text-[#007AFF] font-bold text-xs font-mono tabular-nums">{formatPosCurrency(item.price)}</span>
                         
                         {/* Step Move Buttons when in reorder mode */}
                         {isReorderMode && (
@@ -1716,7 +1749,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                               className="p-1 rounded bg-black/[0.04] hover:bg-black/[0.08] disabled:opacity-20 text-neutral-700 transition-colors"
                               title="یک پله جلوتر"
                             >
-                              <ArrowRight size={11} />
+                              <ArrowRight size={12} />
                             </button>
                             <button
                               type="button"
@@ -1725,7 +1758,7 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                               className="p-1 rounded bg-black/[0.04] hover:bg-black/[0.08] disabled:opacity-20 text-neutral-700 transition-colors"
                               title="یک پله عقب‌تر"
                             >
-                              <ArrowLeft size={11} />
+                              <ArrowLeft size={12} />
                             </button>
                           </div>
                         )}
@@ -1745,17 +1778,18 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
 
           {/* Floating Mobile Cart summary bar */}
           {!showCartOnMobile && activeTab.items.length > 0 && (
-            <div className="lg:hidden p-4 bg-white border-t border-slate-200 flex justify-between items-center z-30 shrink-0">
-              <div className="flex flex-col text-right">
-                <span className="text-[10px] text-slate-500">مجموع سبد خرید:</span>
-                <span className="font-bold text-blue-600 text-lg">{formatPosCurrency(activeTabTotal)}</span>
+            <div className="lg:hidden px-3.5 py-2.5 bg-white/95 backdrop-blur-xl border-t border-black/[0.08] shadow-[0_-4px_16px_rgba(0,0,0,0.06)] flex justify-between items-center gap-3 z-30 shrink-0">
+              <div className="flex flex-col text-right min-w-0">
+                <span className="text-[10px] text-neutral-500 font-medium">جمع سبد خرید ({activeTab.items.reduce((sum, i) => sum + i.quantity, 0)} قلم)</span>
+                <span className="font-bold text-[#007AFF] text-base font-mono tabular-nums truncate">{formatPosCurrency(activeTabTotal)}</span>
               </div>
               <button
+                type="button"
                 onClick={() => setShowCartOnMobile(true)}
-                className="bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl font-bold text-sm flex items-center gap-2"
+                className="min-h-[44px] bg-[#007AFF] hover:bg-[#0062cc] active:scale-[0.98] text-white px-4 rounded-xl font-bold text-xs flex items-center gap-1.5 shrink-0 shadow-sm cursor-pointer transition-all"
               >
-                <span>مشاهده سبد خرید ({activeTab.items.reduce((sum, i) => sum + i.quantity, 0)})</span>
-                <ArrowLeft size={16} />
+                <span>مشاهده سبد و تسویه</span>
+                <ArrowLeft size={15} />
               </button>
             </div>
           )}
@@ -1764,19 +1798,42 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
         {/* Right Area: Cart/Order Details (Apple Glass Panel) */}
         <div className={`w-full lg:w-[325px] xl:w-[345px] bg-white/90 backdrop-blur-xl border-r border-black/[0.06] flex flex-col h-full min-h-0 shadow-[4px_0_20px_rgba(0,0,0,0.02)] shrink-0 z-20 ${showCartOnMobile ? 'flex' : 'hidden lg:flex'}`}>
           
-          <div className="p-3.5 border-b border-black/[0.04] shrink-0 space-y-2.5">
-            <div className="flex justify-between items-center">
-              <h2 className="text-base font-semibold text-neutral-900">سبد خرید ({activeTab.title})</h2>
+          <div className="p-3 sm:p-3.5 border-b border-black/[0.04] shrink-0 space-y-2 sm:space-y-2.5">
+            <div className="flex justify-between items-center gap-2">
+              <h2 className="text-sm sm:text-base font-semibold text-neutral-900 truncate">سبد خرید ({activeTab.title})</h2>
               <button
                 type="button"
                 onClick={() => setShowCartOnMobile(false)}
-                className="lg:hidden bg-black/[0.04] hover:bg-black/[0.08] active:scale-95 text-neutral-700 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 transition-all"
+                className="lg:hidden bg-black/[0.05] hover:bg-black/[0.09] active:scale-95 text-neutral-800 px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-semibold flex items-center gap-1 transition-all shrink-0 cursor-pointer"
               >
                 <ArrowRight size={14} />
                 <span>بازگشت به منو</span>
               </button>
             </div>
 
+            {/* Mobile Collapsible Summary Toggle for Table & Customer Details */}
+            <button
+              type="button"
+              onClick={() => setShowMobileCustomerDetails(prev => !prev)}
+              className="lg:hidden w-full flex items-center justify-between gap-2 px-3 py-2 min-h-[40px] rounded-xl bg-black/[0.03] border border-black/[0.05] text-xs cursor-pointer active:scale-[0.99] transition-all"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <UserCheck size={14} className="text-[#007AFF] shrink-0" />
+                <span className="font-semibold text-neutral-800 truncate">
+                  {activeTab.tableTitle || (activeTab.tableNumber ? `میز ${activeTab.tableNumber}` : 'حضوری')}
+                  {(activeTab.customerName || activeTab.customerPhone) ? ` • ${activeTab.customerName || activeTab.customerPhone}` : ' • انتخاب میز و مشتری'}
+                </span>
+                {settings?.requireCustomerPhone && !activeTab.customerPhone && (
+                  <span className="w-2 h-2 rounded-full bg-[#FF3B30] shrink-0" title="شماره موبایل اجباری است" />
+                )}
+              </div>
+              <span className="text-[11px] font-bold text-[#007AFF] shrink-0 flex items-center gap-0.5">
+                <span>{showMobileCustomerDetails ? 'بستن' : 'تغییر'}</span>
+                {showMobileCustomerDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </span>
+            </button>
+
+            <div className={`${showMobileCustomerDetails ? 'block' : 'hidden'} lg:block space-y-2.5`}>
             {/* Table Selection Dropdown */}
             <div className="flex items-center gap-1.5 bg-black/[0.03] p-1.5 rounded-xl border border-black/[0.04]">
               <UtensilsCrossed size={14} className="text-[#007AFF] shrink-0 mr-0.5" />
@@ -2139,10 +2196,11 @@ export default function POSScreen({ queuedNetworkOrder, onConsumeQueuedNetworkOr
                 />
               </div>
             )}
+            </div>
           </div>
 
           {/* Cart Items */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 scrollbar-none">
             {activeTab.items.map(item => (
               <div key={item.menuItemId} className="bg-neutral-50/70 border border-black/[0.04] p-2.5 rounded-2xl">
                 <div className="flex justify-between items-start gap-1.5 mb-1.5">

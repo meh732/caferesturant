@@ -40,9 +40,25 @@ export const ServerLicenseModal: React.FC<ServerLicenseModalProps> = ({ onActiva
     const handleLicenseUpdate = () => {
       fetchLicenseStatus();
     };
+    const handleOnline = () => {
+      fetchLicenseStatus();
+    };
     window.addEventListener('arka_license_updated', handleLicenseUpdate);
-    return () => window.removeEventListener('arka_license_updated', handleLicenseUpdate);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('arka_license_updated', handleLicenseUpdate);
+      window.removeEventListener('online', handleOnline);
+    };
   }, []);
+
+  // Auto-recheck when server was temporarily unreachable (e.g., VPN hiccup or Net-Melli switch)
+  useEffect(() => {
+    if (licenseStatus?.verificationState !== 'unreachable') return;
+    const timer = setInterval(() => {
+      fetchLicenseStatus();
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [licenseStatus?.verificationState]);
 
   const handleCopyMachineId = () => {
     if (licenseStatus?.machineId) {
@@ -124,18 +140,58 @@ export const ServerLicenseModal: React.FC<ServerLicenseModalProps> = ({ onActiva
   }
 
   // 2. ONLY if the server is verified and confirmed as activated, hide the modal!
-  // If the server is NOT activated, this modal MUST block access unconditionally.
   if (licenseStatus?.isActivated) {
     return null;
   }
 
   const currentHost = typeof window !== 'undefined' ? (window.location.host || window.location.hostname) : 'این سرور';
 
-  // 3. Server is NOT activated: Render full-screen mandatory hardware activation screen
-  // Allows activating directly from Web (IP / Domain), Desktop Tauri, or Mobile browser!
+  // 2b. Server temporarily unreachable (VPN / slow route / Net-Melli switch) — DO NOT falsely ask for a license!
+  if (licenseStatus?.verificationState === 'unreachable') {
+    return (
+      <div className="fixed inset-0 z-[99999] bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto" dir="rtl">
+        <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden text-right my-auto">
+          <div className="bg-gradient-to-r from-slate-900 to-blue-950 p-5 text-white flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-blue-500/20 border border-blue-400/40 flex items-center justify-center text-blue-300 shrink-0">
+              <Globe size={22} />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold">ارتباط موقت با سرور برقرار نشد</h2>
+              <p className="text-xs text-slate-300 font-mono truncate" dir="ltr">{currentHost}</p>
+            </div>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div className="p-3.5 rounded-2xl bg-blue-50 border border-blue-200 text-blue-900 text-xs leading-relaxed">
+              {licenseStatus.errorReason || 'پاسخی از سرور دریافت نشد.'}{' '}
+              اگر از <strong>وی‌پی‌ان (VPN)</strong> استفاده می‌کنید، آن را موقتاً خاموش کنید تا اتصال روی <strong>نت ملی</strong> بدون وقفه برقرار شود.
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setIsCheckingInitial(true);
+                fetchLicenseStatus();
+              }}
+              className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-all"
+            >
+              <RefreshCw size={16} />
+              <span>تلاش مجدد برای اتصال به سرور</span>
+            </button>
+
+            <p className="text-[11px] text-slate-500 text-center">
+              بررسی خودکار اتصال هر ۱۰ ثانیه انجام می‌شود.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 3. Server is genuinely NOT activated: Render full-screen mandatory hardware activation screen
   return (
-    <div className="fixed inset-0 z-[99999] bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4" dir="rtl">
-      <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-xl w-full overflow-hidden text-right animate-in fade-in zoom-in-95 duration-200">
+    <div className="fixed inset-0 z-[99999] bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto" dir="rtl">
+      <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-xl w-full overflow-hidden text-right my-auto animate-in fade-in zoom-in-95 duration-200">
         
         {/* Header */}
         <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 p-6 text-white relative">

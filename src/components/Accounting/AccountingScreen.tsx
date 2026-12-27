@@ -44,6 +44,7 @@ import FinancialKpiDashboardTab from './FinancialKpiDashboardTab';
 import FiscalYearTab from './FiscalYearTab';
 import AccountingBeginnerGuideModal from './AccountingBeginnerGuideModal';
 import PaginationBar, { paginateItems } from '../Common/PaginationBar';
+import { AppleSwitch } from '../Common/AppleSwitch';
 import {
   syncHistoricalJournalEntries,
   recordExpenseJournalEntry,
@@ -128,9 +129,18 @@ export default function AccountingScreen() {
   const [accountingActionError, setAccountingActionError] = useState<string | null>(null);
   const [isBeginnerGuideOpen, setIsBeginnerGuideOpen] = useState<boolean>(false);
   const [showStepTracker, setShowStepTracker] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    return localStorage.getItem('arka_hide_accounting_steps') !== 'true';
+    if (typeof window === 'undefined') return false;
+    return localStorage.getItem('arka_show_accounting_steps') === 'true';
   });
+
+  const handleToggleStepTracker = (next: boolean) => {
+    setShowStepTracker(next);
+    try {
+      localStorage.setItem('arka_show_accounting_steps', next ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   // Enable standard Enter -> next field, Shift+Enter -> prev, Ctrl+Enter -> save, Esc -> close across Accounting
   useWorkspaceFormKeyboardNav(true, accountingRootRef);
@@ -652,367 +662,397 @@ export default function AccountingScreen() {
   };
 
   return (
-    <div ref={accountingRootRef} data-kbd-scope="true" className="flex-1 overflow-y-auto p-3 sm:p-5 lg:p-6 bg-[#F5F5F7]" dir="rtl">
-      <div className="w-full max-w-[1720px] mx-auto space-y-5">
+    <div ref={accountingRootRef} data-kbd-scope="true" className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-5 lg:p-6 pb-24 md:pb-8 bg-[#F5F5F7]" dir="rtl">
+      <div className="w-full max-w-[1680px] mx-auto space-y-3 sm:space-y-4">
 
-        {/* Top Header - Cohesive & Beginner-Friendly Enterprise Style */}
-        <div className="bg-white/90 backdrop-blur-xl p-5 sm:p-6 rounded-3xl shadow-[0_2px_12px_rgba(0,0,0,0.03),0_1px_2px_rgba(0,0,0,0.02)] border border-black/[0.06] space-y-4">
-          <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-13 h-13 rounded-2xl bg-gradient-to-tr from-[#30B0C7] to-[#007AFF] text-white flex items-center justify-center shadow-[0_4px_12px_rgba(0,122,255,0.25)] shrink-0">
-                <Calculator size={26} />
+        {/* Top Header - Calm, Structured & Uncluttered (Desktop + Mobile) */}
+        <div className="bg-white p-3 sm:p-5 rounded-2xl border border-slate-200/80 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-3">
+          {/* Row 1: Title + Utility Controls */}
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 md:gap-4">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+                <Calculator size={18} className="sm:w-5 sm:h-5" />
               </div>
-              <div>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <h1 className="text-xl sm:text-2xl font-bold text-neutral-900 tracking-tight">حسابداری، خزانه‌داری و مدیریت انبارها</h1>
-                  <button
-                    onClick={() => setIsBeginnerGuideOpen(true)}
-                    className="py-1 px-3 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    <HelpCircle size={14} />
-                    <span>راهنمای حسابداری به زبان ساده</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      const next = !showStepTracker;
-                      setShowStepTracker(next);
-                      localStorage.setItem('arka_hide_accounting_steps', next ? 'false' : 'true');
-                    }}
-                    className="py-1 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    <Lightbulb size={13} className="text-amber-500" />
-                    <span>{showStepTracker ? 'بستن مسیر گام‌به‌گام' : 'مسیر گام‌به‌گام شروع کار'}</span>
-                    {showStepTracker ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                  </button>
-                  <div className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setShowKeyboardHelp((prev) => !prev)}
-                      className="py-1 px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
-                      title="راهنمای کار سریع با کیبورد بدون نیاز به موس"
-                    >
-                      <Keyboard size={13} className="text-blue-600" />
-                      <span>کیبورد</span>
-                    </button>
-                    {showKeyboardHelp && (
-                      <div className="absolute right-0 mt-2 w-72 bg-white border border-slate-200 rounded-2xl shadow-xl p-3.5 z-50 text-xs space-y-1.5 animate-in fade-in">
-                        <div className="font-bold text-slate-800 pb-1.5 border-b border-slate-100 flex items-center justify-between">
-                          <span>میانبرهای کیبورد حسابداری</span>
-                          <button type="button" onClick={() => setShowKeyboardHelp(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">×</button>
-                        </div>
-                        <div className="flex justify-between"><span className="text-slate-600">فیلد بعدی / قبلی در فرم‌ها:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Enter / Shift+Enter</kbd></div>
-                        <div className="flex justify-between"><span className="text-slate-600">ثبت و ذخیره فرم:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Ctrl + Enter</kbd></div>
-                        <div className="flex justify-between"><span className="text-slate-600">تغییر ۵ دسته اصلی:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Alt + 1..5</kbd></div>
-                        <div className="flex justify-between"><span className="text-slate-600">جابجایی بین تب‌ها:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Alt + ← / →</kbd></div>
-                        <div className="flex justify-between"><span className="text-slate-600">جستجوی سریع:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">F2 یا /</kbd></div>
-                        <div className="flex justify-between"><span className="text-slate-600">بستن پنجره‌ها:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Esc</kbd></div>
-                      </div>
-                    )}
-                  </div>
-                  {can('fiscal_year_manage') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveCategory('formal_ledgers');
-                        setActiveSubTab('fiscal_years');
-                      }}
-                      className={`py-1 px-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border ${
-                        activeSubTab === 'fiscal_years'
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : isClosedYear
-                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
-                          : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
-                      }`}
-                      title="رفتن به بخش تعریف، سوییچ و بستن سال مالی"
-                    >
-                      <Calendar size={13} />
-                      <span>{activeFiscalYear ? `${activeFiscalYear.title} (مدیریت / بستن سال)` : 'سال مالی و بستن حساب'}</span>
-                    </button>
-                  )}
-                </div>
-                <p className="text-xs sm:text-sm text-neutral-500 mt-1 font-normal">
-                  ثبت ساده کارهای روزمره (خرید، هزینه، انبار و بانک) و تولید ۱۰۰٪ خودکار دفاتر حسابداری، ترازنامه و سود خالص
+              <div className="min-w-0 flex-1">
+                <h1 className="text-base sm:text-xl font-bold text-slate-900 tracking-tight truncate">
+                  حسابداری، خزانه‌داری و انبار
+                </h1>
+                <p className="hidden sm:block text-xs text-slate-500 mt-0.5 truncate">
+                  ثبت ساده خرید، هزینه، بانک و انبار با صدور خودکار دفاتر مالی و گزارش سود خالص
                 </p>
               </div>
             </div>
 
-            {/* Primary Daily Quick Action Buttons */}
-            <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
-              {can('purchase_create') && (
+            {/* Utility Controls: Guide Toggle Switch + Glossary + Keyboard + Fiscal Year */}
+            <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 sm:gap-2 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0 shrink-0">
+              <label
+                className="shrink-0 whitespace-nowrap flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200/80 text-[11px] sm:text-xs font-semibold text-slate-700 cursor-pointer select-none hover:bg-slate-100/80 transition-colors"
+                title="نمایش یا مخفی‌سازی مسیر گام‌به‌گام و راهنمای متنی بالای هر بخش"
+              >
+                <span>گام‌های راهنما</span>
+                <AppleSwitch
+                  checked={showStepTracker}
+                  onChange={handleToggleStepTracker}
+                  size="sm"
+                />
+              </label>
+
+              <button
+                type="button"
+                onClick={() => setIsBeginnerGuideOpen(true)}
+                className="shrink-0 whitespace-nowrap py-1.5 px-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200/80 text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <HelpCircle size={13} className="text-[#007AFF] shrink-0" />
+                <span>فرهنگ لغت</span>
+              </button>
+
+              {can('fiscal_year_manage') && (
                 <button
+                  type="button"
                   onClick={() => {
-                    if (!guardClosedYearMutation('ثبت خرید انبار')) return;
-                    setEditingExpense(null);
-                    setPurchaseDefaultType('material');
-                    setIsPurchaseModalOpen(true);
+                    setActiveCategory('formal_ledgers');
+                    setActiveSubTab('fiscal_years');
                   }}
-                  className="py-2 px-3.5 rounded-xl bg-[#FF9500] hover:bg-[#e68600] text-white font-semibold text-xs shadow-[0_2px_8px_rgba(255,149,0,0.25)] flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+                  className={`shrink-0 whitespace-nowrap py-1.5 px-2.5 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer border ${
+                    activeSubTab === 'fiscal_years'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : isClosedYear
+                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                      : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200/80'
+                  }`}
+                  title="مدیریت، سوییچ و بستن سال مالی"
                 >
-                  <ShoppingBag size={14} />
-                  <span>+ ثبت خرید انبار</span>
+                  <Calendar size={13} className="shrink-0" />
+                  <span className="tabular-nums">{activeFiscalYear ? activeFiscalYear.title : 'سال مالی'}</span>
                 </button>
               )}
 
-              {can('expense_create') && (
+              <div className="relative shrink-0 hidden md:block">
                 <button
-                  onClick={() => {
-                    if (!guardClosedYearMutation('ثبت هزینه جاری')) return;
-                    setEditingExpense(null);
-                    setPurchaseDefaultType('general_expense');
-                    setIsPurchaseModalOpen(true);
-                  }}
-                  className="py-2 px-3.5 rounded-xl bg-[#FF3B30] hover:bg-[#e03429] text-white font-semibold text-xs shadow-[0_2px_8px_rgba(255,59,48,0.25)] flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+                  type="button"
+                  onClick={() => setShowKeyboardHelp((prev) => !prev)}
+                  className="py-1.5 px-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-600 border border-slate-200/80 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                  title="میانبرهای کیبورد حسابداری"
                 >
-                  <Receipt size={14} />
-                  <span>+ ثبت هزینه جاری</span>
+                  <Keyboard size={13} />
+                  <span>کیبورد</span>
                 </button>
-              )}
-
-              {can('banking_manage') && (
-                <button
-                  onClick={() => setIsBankModalOpen(true)}
-                  className="py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
-                >
-                  <Building2 size={14} />
-                  <span>تعریف بانک/کارتخوان</span>
-                </button>
-              )}
-
-              {can('cheques_manage') && (
-                <>
-                  <button
-                    onClick={() => {
-                      if (!guardClosedYearMutation('ثبت یا صدور چک')) return;
-                      setChequeModalDefaultType('paid');
-                      setIsChequeModalOpen(true);
-                    }}
-                    className="py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
-                  >
-                    <FileText size={14} />
-                    <span>ثبت / صدور چک</span>
-                  </button>
-
-                  <button
-                    onClick={() => setIsChequeBookModalOpen(true)}
-                    className="py-2 px-3 rounded-xl bg-slate-700 hover:bg-slate-800 text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
-                  >
-                    <BookOpen size={14} />
-                    <span>تعریف دسته‌چک</span>
-                  </button>
-                </>
-              )}
-
-              {can('stock_transfer') && (
-                <button
-                  onClick={() => {
-                    if (!guardClosedYearMutation('حواله بین انبار')) return;
-                    setIsTransferModalOpen(true);
-                  }}
-                  className="py-2 px-3 rounded-xl bg-[#30B0C7] hover:bg-[#2899ad] text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
-                >
-                  <ArrowLeftRight size={14} />
-                  <span>حواله بین انبار</span>
-                </button>
-              )}
-
-              {can('recipe_manage') && (
-                <button
-                  onClick={() => {
-                    setEditingRecipe(null);
-                    setRecipeTargetMenuItemId(null);
-                    setIsRecipeModalOpen(true);
-                  }}
-                  className="py-2 px-3 rounded-xl bg-[#5856D6] hover:bg-[#4a48b8] text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
-                >
-                  <Utensils size={14} />
-                  <span>فرمول ساخت غذا</span>
-                </button>
-              )}
-
-              {can('payroll_manage') && (
-                <button
-                  onClick={() => {
-                    if (!guardClosedYearMutation('پرداخت حقوق')) return;
-                    setSelectedEmpForSalary(undefined);
-                    setIsSalaryModalOpen(true);
-                  }}
-                  className="py-2 px-3 rounded-xl bg-neutral-900 hover:bg-black text-white font-semibold text-xs shadow-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
-                >
-                  <DollarSign size={14} />
-                  <span>پرداخت حقوق</span>
-                </button>
-              )}
+                {showKeyboardHelp && (
+                  <div className="absolute left-0 mt-2 w-72 bg-white border border-slate-200 rounded-2xl shadow-xl p-3.5 z-50 text-xs space-y-1.5 animate-in fade-in">
+                    <div className="font-bold text-slate-800 pb-1.5 border-b border-slate-100 flex items-center justify-between">
+                      <span>میانبرهای کیبورد حسابداری</span>
+                      <button type="button" onClick={() => setShowKeyboardHelp(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">×</button>
+                    </div>
+                    <div className="flex justify-between"><span className="text-slate-600">فیلد بعدی / قبلی در فرم‌ها:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Enter / Shift+Enter</kbd></div>
+                    <div className="flex justify-between"><span className="text-slate-600">ثبت و ذخیره فرم:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Ctrl + Enter</kbd></div>
+                    <div className="flex justify-between"><span className="text-slate-600">تغییر ۵ دسته اصلی:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Alt + 1..5</kbd></div>
+                    <div className="flex justify-between"><span className="text-slate-600">جابجایی بین تب‌ها:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Alt + ← / →</kbd></div>
+                    <div className="flex justify-between"><span className="text-slate-600">جستجوی سریع:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">F2 یا /</kbd></div>
+                    <div className="flex justify-between"><span className="text-slate-600">بستن پنجره‌ها:</span><kbd className="font-mono bg-slate-100 px-1.5 rounded">Esc</kbd></div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
+          {/* Row 2: Calm, Prioritized Quick Actions Strip */}
+          <div className="pt-2.5 border-t border-slate-100 flex flex-nowrap sm:flex-wrap items-center gap-1.5 sm:gap-2 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0 [&>button]:shrink-0 [&>button]:whitespace-nowrap">
+            {can('purchase_create') && (
+              <button
+                onClick={() => {
+                  if (!guardClosedYearMutation('ثبت خرید انبار')) return;
+                  setEditingExpense(null);
+                  setPurchaseDefaultType('material');
+                  setIsPurchaseModalOpen(true);
+                }}
+                className="py-2 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <ShoppingBag size={14} />
+                <span>ثبت خرید انبار</span>
+              </button>
+            )}
+
+            {can('expense_create') && (
+              <button
+                onClick={() => {
+                  if (!guardClosedYearMutation('ثبت هزینه جاری')) return;
+                  setEditingExpense(null);
+                  setPurchaseDefaultType('general_expense');
+                  setIsPurchaseModalOpen(true);
+                }}
+                className="py-2 px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <Receipt size={14} />
+                <span>ثبت هزینه جاری</span>
+              </button>
+            )}
+
+            {can('banking_manage') && (
+              <button
+                onClick={() => setIsBankModalOpen(true)}
+                className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-800 border border-slate-200/70 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <Building2 size={14} className="text-slate-600" />
+                <span>بانک و کارتخوان</span>
+              </button>
+            )}
+
+            {can('cheques_manage') && (
+              <>
+                <button
+                  onClick={() => {
+                    if (!guardClosedYearMutation('ثبت یا صدور چک')) return;
+                    setChequeModalDefaultType('paid');
+                    setIsChequeModalOpen(true);
+                  }}
+                  className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-800 border border-slate-200/70 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+                >
+                  <FileText size={14} className="text-slate-600" />
+                  <span>ثبت چک</span>
+                </button>
+
+                <button
+                  onClick={() => setIsChequeBookModalOpen(true)}
+                  className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-800 border border-slate-200/70 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+                >
+                  <BookOpen size={14} className="text-slate-600" />
+                  <span>دسته‌چک</span>
+                </button>
+              </>
+            )}
+
+            {can('stock_transfer') && (
+              <button
+                onClick={() => {
+                  if (!guardClosedYearMutation('حواله بین انبار')) return;
+                  setIsTransferModalOpen(true);
+                }}
+                className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-800 border border-slate-200/70 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <ArrowLeftRight size={14} className="text-slate-600" />
+                <span>حواله انبار</span>
+              </button>
+            )}
+
+            {can('recipe_manage') && (
+              <button
+                onClick={() => {
+                  setEditingRecipe(null);
+                  setRecipeTargetMenuItemId(null);
+                  setIsRecipeModalOpen(true);
+                }}
+                className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-800 border border-slate-200/70 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <Utensils size={14} className="text-slate-600" />
+                <span>فرمول غذا</span>
+              </button>
+            )}
+
+            {can('payroll_manage') && (
+              <button
+                onClick={() => {
+                  if (!guardClosedYearMutation('پرداخت حقوق')) return;
+                  setSelectedEmpForSalary(undefined);
+                  setIsSalaryModalOpen(true);
+                }}
+                className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-800 border border-slate-200/70 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+              >
+                <DollarSign size={14} className="text-slate-600" />
+                <span>پرداخت حقوق</span>
+              </button>
+            )}
+          </div>
+
           {accountingActionError && (
-            <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Lock size={15} className="text-rose-600 shrink-0" />
-                <span>{accountingActionError}</span>
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock size={14} className="text-rose-600 shrink-0" />
+                <span className="truncate">{accountingActionError}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setAccountingActionError(null)}
-                className="text-rose-500 hover:text-rose-800 font-bold px-2 cursor-pointer"
+                className="text-rose-500 hover:text-rose-800 font-bold px-2 cursor-pointer shrink-0"
               >
                 ×
               </button>
             </div>
           )}
 
-          {/* Interactive 5-Step Beginner Onboarding & Workflow Bar */}
+          {/* Optional 5-Step Onboarding Bar (Toggleable via header switch) */}
           {showStepTracker && (
-            <div className="pt-3 border-t border-slate-100">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                <div className="flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-blue-600"></span>
-                  <span className="text-xs font-bold text-slate-800">
-                    مسیر ۵ مرحله‌ای حسابداری (اگر تازه شروع کرده‌اید، به ترتیب زیر پیش بروید):
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-slate-700">
+                  <span className="font-bold text-slate-900">مسیر ۵ مرحله‌ای شروع کار</span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span className="text-slate-500 tabular-nums">
+                    {[
+                      bankAccounts.length + cashBoxes.length > 0,
+                      rawMaterials.length > 0,
+                      recipes.length > 0,
+                      fyExpenses.length > 0,
+                      true,
+                    ].filter(Boolean).length} از ۵ تکمیل
                   </span>
                 </div>
-                <button
-                  onClick={() => setIsBeginnerGuideOpen(true)}
-                  className="text-xs font-bold text-blue-600 hover:text-blue-800 underline cursor-pointer"
-                >
-                  مطالعه فرهنگ لغت و توضیحات کامل هر مرحله ←
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setIsBeginnerGuideOpen(true)}
+                    className="text-xs font-semibold text-[#007AFF] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    توضیح هر مرحله
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleStepTracker(false)}
+                    className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer whitespace-nowrap"
+                  >
+                    مخفی کردن ×
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              <div className="flex flex-nowrap overflow-x-auto snap-x snap-mandatory gap-2.5 pb-1 -mx-3 px-3 sm:mx-0 sm:px-0 sm:overflow-visible sm:grid sm:grid-cols-2 lg:grid-cols-5 scrollbar-none">
                 {/* Step 1 */}
                 <button
+                  type="button"
                   onClick={() => setActiveSubTab('banking_cash')}
-                  className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex flex-col justify-between ${
+                  className={`w-[215px] shrink-0 snap-start sm:w-auto p-3 rounded-xl border text-right transition-colors cursor-pointer flex flex-col justify-between ${
                     activeSubTab === 'banking_cash'
-                      ? 'bg-blue-50/80 border-blue-400 shadow-xs'
-                      : 'bg-slate-50/70 hover:bg-white border-slate-200'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 hover:bg-slate-100/80 border-slate-200/80 text-slate-800'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1 mb-1">
-                      <span className="text-[11px] font-black text-blue-700">گام ۱: بانک و صندوق</span>
+                      <span className="text-xs font-bold">۱. بانک و صندوق</span>
                       {bankAccounts.length + cashBoxes.length > 0 ? (
-                        <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        <CheckCircle2 size={14} className={activeSubTab === 'banking_cash' ? 'text-emerald-400 shrink-0' : 'text-emerald-600 shrink-0'} />
                       ) : (
-                        <span className="text-[10px] text-amber-600 font-bold">نیاز به تعریف</span>
+                        <span className={`text-[10px] font-medium ${activeSubTab === 'banking_cash' ? 'text-amber-300' : 'text-amber-700'}`}>تعریف نشده</span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-600 leading-snug">
-                      معرفی کارتخوان و صندوق پول نقد برای ثبت ورودی و خروجی‌ها
+                    <p className={`text-[11px] leading-snug ${activeSubTab === 'banking_cash' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      معرفی کارتخوان و صندوق نقد
                     </p>
                   </div>
-                  <div className="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-bold text-slate-500">
+                  <div className={`mt-2 pt-1.5 border-t flex items-center justify-between text-[10px] font-medium tabular-nums ${activeSubTab === 'banking_cash' ? 'border-white/15 text-slate-300' : 'border-slate-200/70 text-slate-500'}`}>
                     <span>{bankAccounts.length + cashBoxes.length} حساب فعال</span>
-                    <span className="text-blue-600">ورود ←</span>
+                    <span>ورود ←</span>
                   </div>
                 </button>
 
                 {/* Step 2 */}
                 <button
+                  type="button"
                   onClick={() => setActiveSubTab('warehouses_inventory')}
-                  className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex flex-col justify-between ${
+                  className={`w-[215px] shrink-0 snap-start sm:w-auto p-3 rounded-xl border text-right transition-colors cursor-pointer flex flex-col justify-between ${
                     activeSubTab === 'warehouses_inventory'
-                      ? 'bg-indigo-50/80 border-indigo-400 shadow-xs'
-                      : 'bg-slate-50/70 hover:bg-white border-slate-200'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 hover:bg-slate-100/80 border-slate-200/80 text-slate-800'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1 mb-1">
-                      <span className="text-[11px] font-black text-indigo-700">گام ۲: انبار و کالاها</span>
+                      <span className="text-xs font-bold">۲. انبار و کالاها</span>
                       {rawMaterials.length > 0 ? (
-                        <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        <CheckCircle2 size={14} className={activeSubTab === 'warehouses_inventory' ? 'text-emerald-400 shrink-0' : 'text-emerald-600 shrink-0'} />
                       ) : (
-                        <span className="text-[10px] text-amber-600 font-bold">نیاز به تعریف</span>
+                        <span className={`text-[10px] font-medium ${activeSubTab === 'warehouses_inventory' ? 'text-amber-300' : 'text-amber-700'}`}>تعریف نشده</span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-600 leading-snug">
-                      تعریف مواد اولیه (گوشت، پنیر، نوشابه و...) و موجودی اولیه
+                    <p className={`text-[11px] leading-snug ${activeSubTab === 'warehouses_inventory' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      ثبت مواد اولیه و موجودی اولیه
                     </p>
                   </div>
-                  <div className="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-bold text-slate-500">
+                  <div className={`mt-2 pt-1.5 border-t flex items-center justify-between text-[10px] font-medium tabular-nums ${activeSubTab === 'warehouses_inventory' ? 'border-white/15 text-slate-300' : 'border-slate-200/70 text-slate-500'}`}>
                     <span>{rawMaterials.length} کالای انبار</span>
-                    <span className="text-indigo-600">ورود ←</span>
+                    <span>ورود ←</span>
                   </div>
                 </button>
 
                 {/* Step 3 */}
                 <button
+                  type="button"
                   onClick={() => setActiveSubTab('production_recipes')}
-                  className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex flex-col justify-between ${
+                  className={`w-[215px] shrink-0 snap-start sm:w-auto p-3 rounded-xl border text-right transition-colors cursor-pointer flex flex-col justify-between ${
                     activeSubTab === 'production_recipes'
-                      ? 'bg-purple-50/80 border-purple-400 shadow-xs'
-                      : 'bg-slate-50/70 hover:bg-white border-slate-200'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 hover:bg-slate-100/80 border-slate-200/80 text-slate-800'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1 mb-1">
-                      <span className="text-[11px] font-black text-purple-700">گام ۳: فرمول ساخت غذا</span>
+                      <span className="text-xs font-bold">۳. فرمول ساخت غذا</span>
                       {recipes.length > 0 ? (
-                        <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        <CheckCircle2 size={14} className={activeSubTab === 'production_recipes' ? 'text-emerald-400 shrink-0' : 'text-emerald-600 shrink-0'} />
                       ) : (
-                        <span className="text-[10px] text-slate-400 font-semibold">اختیاری / مفید</span>
+                        <span className={`text-[10px] font-medium ${activeSubTab === 'production_recipes' ? 'text-slate-300' : 'text-slate-400'}`}>اختیاری</span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-600 leading-snug">
-                      اتصال منوی فروش به انبار برای کسر خودکار مواد با هر فاکتور
+                    <p className={`text-[11px] leading-snug ${activeSubTab === 'production_recipes' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      کسر خودکار مواد با هر فروش
                     </p>
                   </div>
-                  <div className="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-bold text-slate-500">
-                    <span>{recipes.length} فرمول ثبت شده</span>
-                    <span className="text-purple-600">ورود ←</span>
+                  <div className={`mt-2 pt-1.5 border-t flex items-center justify-between text-[10px] font-medium tabular-nums ${activeSubTab === 'production_recipes' ? 'border-white/15 text-slate-300' : 'border-slate-200/70 text-slate-500'}`}>
+                    <span>{recipes.length} فرمول</span>
+                    <span>ورود ←</span>
                   </div>
                 </button>
 
                 {/* Step 4 */}
                 <button
+                  type="button"
                   onClick={() => setActiveSubTab('purchases_expenses')}
-                  className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex flex-col justify-between ${
+                  className={`w-[215px] shrink-0 snap-start sm:w-auto p-3 rounded-xl border text-right transition-colors cursor-pointer flex flex-col justify-between ${
                     activeSubTab === 'purchases_expenses'
-                      ? 'bg-amber-50/80 border-amber-400 shadow-xs'
-                      : 'bg-slate-50/70 hover:bg-white border-slate-200'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 hover:bg-slate-100/80 border-slate-200/80 text-slate-800'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1 mb-1">
-                      <span className="text-[11px] font-black text-amber-700">گام ۴: ثبت خرید و هزینه</span>
+                      <span className="text-xs font-bold">۴. خرید و هزینه</span>
                       {fyExpenses.length > 0 ? (
-                        <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        <CheckCircle2 size={14} className={activeSubTab === 'purchases_expenses' ? 'text-emerald-400 shrink-0' : 'text-emerald-600 shrink-0'} />
                       ) : (
-                        <span className="text-[10px] text-slate-400 font-semibold">کار روزانه</span>
+                        <span className={`text-[10px] font-medium ${activeSubTab === 'purchases_expenses' ? 'text-slate-300' : 'text-slate-400'}`}>روزمره</span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-600 leading-snug">
-                      ثبت فاکتورهای خرید مواد اولیه (نقد/نسیه) و هزینه‌های جاری
+                    <p className={`text-[11px] leading-snug ${activeSubTab === 'purchases_expenses' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      ثبت فاکتور خرید و هزینه‌ها
                     </p>
                   </div>
-                  <div className="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-bold text-slate-500">
-                    <span>{fyExpenses.length} فاکتور ثبت شده</span>
-                    <span className="text-amber-700">ورود ←</span>
+                  <div className={`mt-2 pt-1.5 border-t flex items-center justify-between text-[10px] font-medium tabular-nums ${activeSubTab === 'purchases_expenses' ? 'border-white/15 text-slate-300' : 'border-slate-200/70 text-slate-500'}`}>
+                    <span>{fyExpenses.length} فاکتور</span>
+                    <span>ورود ←</span>
                   </div>
                 </button>
 
                 {/* Step 5 */}
                 <button
+                  type="button"
                   onClick={() => setActiveSubTab('profit_loss')}
-                  className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex flex-col justify-between ${
+                  className={`w-[215px] shrink-0 snap-start sm:w-auto p-3 rounded-xl border text-right transition-colors cursor-pointer flex flex-col justify-between ${
                     activeSubTab === 'profit_loss' || activeSubTab === 'financial_kpi'
-                      ? 'bg-emerald-50/80 border-emerald-400 shadow-xs'
-                      : 'bg-slate-50/70 hover:bg-white border-slate-200'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 hover:bg-slate-100/80 border-slate-200/80 text-slate-800'
                   }`}
                 >
                   <div>
                     <div className="flex items-center justify-between gap-1 mb-1">
-                      <span className="text-[11px] font-black text-emerald-700">گام ۵: سود خالص و گزارش</span>
-                      <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                      <span className="text-xs font-bold">۵. سود و گزارش</span>
+                      <CheckCircle2 size={14} className={activeSubTab === 'profit_loss' || activeSubTab === 'financial_kpi' ? 'text-emerald-400 shrink-0' : 'text-emerald-600 shrink-0'} />
                     </div>
-                    <p className="text-[11px] text-slate-600 leading-snug">
-                      مشاهده سود خالص واقعی، ترازنامه و دفاتر بدون نیاز به محاسبه دستی
+                    <p className={`text-[11px] leading-snug ${activeSubTab === 'profit_loss' || activeSubTab === 'financial_kpi' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      سود خالص، ترازنامه و دفاتر
                     </p>
                   </div>
-                  <div className="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center justify-between text-[10px] font-bold text-slate-500">
-                    <span>محاسبه ۱۰۰٪ خودکار</span>
-                    <span className="text-emerald-700">مشاهده ←</span>
+                  <div className={`mt-2 pt-1.5 border-t flex items-center justify-between text-[10px] font-medium ${activeSubTab === 'profit_loss' || activeSubTab === 'financial_kpi' ? 'border-white/15 text-slate-300' : 'border-slate-200/70 text-slate-500'}`}>
+                    <span>خودکار</span>
+                    <span>مشاهده ←</span>
                   </div>
                 </button>
               </div>
@@ -1020,166 +1060,152 @@ export default function AccountingScreen() {
           )}
         </div>
 
-        {/* Cohesive 2-Level Navigation (Simple Categories + Sub-Tabs, with All-Tabs Toggle) */}
-        <div className="bg-white/90 backdrop-blur-xl p-4 rounded-3xl border border-black/[0.06] shadow-xs space-y-3.5">
-          {/* Top Bar: 5 Main Plain-Language Categories + Toggle for All 16 Tabs */}
-          <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 border-b border-slate-100 pb-3">
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:flex lg:flex-wrap items-center gap-2">
+        {/* Cohesive 2-Level Navigation (5 Clear Main Groups + Single-Line Sub-Tabs) */}
+        <div className="bg-white p-2.5 sm:p-3.5 rounded-2xl border border-slate-200/80 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-2.5">
+          {/* Level 1: 5 Main Categories + Toggle for All Tabs */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+            <div className="flex flex-nowrap overflow-x-auto scrollbar-none items-center gap-1 -mx-1 px-1 sm:mx-0 sm:px-0 min-w-0">
               <button
+                type="button"
                 onClick={() => {
+                  setShowAllSubTabs(false);
                   setActiveCategory('overview');
                   if (SUB_TAB_TO_CATEGORY[activeSubTab] !== 'overview') {
                     setActiveSubTab('financial_kpi');
                   }
                 }}
-                className={`py-2.5 px-3.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`shrink-0 whitespace-nowrap py-2 px-3 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
                   activeCategory === 'overview' && !showAllSubTabs
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <Activity size={16} className={activeCategory === 'overview' && !showAllSubTabs ? 'text-blue-400' : 'text-blue-600'} />
-                <div className="text-right">
-                  <div className="leading-tight">۱. در یک نگاه و سود خالص</div>
-                  <div className={`text-[10px] font-normal ${activeCategory === 'overview' && !showAllSubTabs ? 'text-slate-300' : 'text-slate-500'}`}>
-                    خلاصه وضعیت و سودآوری
-                  </div>
-                </div>
+                <Activity size={14} className="shrink-0" />
+                <span>۱. خلاصه و سود</span>
               </button>
 
               <button
+                type="button"
                 onClick={() => {
+                  setShowAllSubTabs(false);
                   setActiveCategory('daily_ops');
                   if (SUB_TAB_TO_CATEGORY[activeSubTab] !== 'daily_ops') {
                     setActiveSubTab('purchases_expenses');
                   }
                 }}
-                className={`py-2.5 px-3.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`shrink-0 whitespace-nowrap py-2 px-3 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
                   activeCategory === 'daily_ops' && !showAllSubTabs
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <ShoppingBag size={16} className={activeCategory === 'daily_ops' && !showAllSubTabs ? 'text-amber-400' : 'text-amber-600'} />
-                <div className="text-right">
-                  <div className="leading-tight">۲. خرید، هزینه و حقوق</div>
-                  <div className={`text-[10px] font-normal ${activeCategory === 'daily_ops' && !showAllSubTabs ? 'text-slate-300' : 'text-slate-500'}`}>
-                    ثبت فاکتورهای روزمره و پرسنل
-                  </div>
-                </div>
+                <ShoppingBag size={14} className="shrink-0" />
+                <span>۲. خرید و حقوق</span>
               </button>
 
               <button
+                type="button"
                 onClick={() => {
+                  setShowAllSubTabs(false);
                   setActiveCategory('treasury');
                   if (SUB_TAB_TO_CATEGORY[activeSubTab] !== 'treasury') {
                     setActiveSubTab('banking_cash');
                   }
                 }}
-                className={`py-2.5 px-3.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`shrink-0 whitespace-nowrap py-2 px-3 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
                   activeCategory === 'treasury' && !showAllSubTabs
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <Wallet size={16} className={activeCategory === 'treasury' && !showAllSubTabs ? 'text-emerald-400' : 'text-emerald-600'} />
-                <div className="text-right">
-                  <div className="leading-tight">۳. پول، بانک، چک و اشخاص</div>
-                  <div className={`text-[10px] font-normal ${activeCategory === 'treasury' && !showAllSubTabs ? 'text-slate-300' : 'text-slate-500'}`}>
-                    خزانه‌داری و حساب طلب/بدهی
-                  </div>
-                </div>
+                <Wallet size={14} className="shrink-0" />
+                <span>۳. بانک، چک و اشخاص</span>
               </button>
 
               <button
+                type="button"
                 onClick={() => {
+                  setShowAllSubTabs(false);
                   setActiveCategory('inventory');
                   if (SUB_TAB_TO_CATEGORY[activeSubTab] !== 'inventory') {
                     setActiveSubTab('warehouses_inventory');
                   }
                 }}
-                className={`py-2.5 px-3.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                className={`shrink-0 whitespace-nowrap py-2 px-3 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
                   activeCategory === 'inventory' && !showAllSubTabs
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <Package size={16} className={activeCategory === 'inventory' && !showAllSubTabs ? 'text-indigo-400' : 'text-indigo-600'} />
-                <div className="text-right">
-                  <div className="leading-tight">۴. انبار، کالا و فرمول غذا</div>
-                  <div className={`text-[10px] font-normal ${activeCategory === 'inventory' && !showAllSubTabs ? 'text-slate-300' : 'text-slate-500'}`}>
-                    موجودی زنده، کاردکس و رسپی
-                  </div>
-                </div>
+                <Package size={14} className="shrink-0" />
+                <span>۴. انبار و رسپی</span>
               </button>
 
               <button
+                type="button"
                 onClick={() => {
+                  setShowAllSubTabs(false);
                   setActiveCategory('formal_ledgers');
                   if (SUB_TAB_TO_CATEGORY[activeSubTab] !== 'formal_ledgers') {
                     setActiveSubTab('financial_statements');
                   }
                 }}
-                className={`py-2.5 px-3.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer col-span-2 sm:col-span-1 ${
+                className={`shrink-0 whitespace-nowrap py-2 px-3 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer ${
                   activeCategory === 'formal_ledgers' && !showAllSubTabs
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
+                    ? 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <Scale size={16} className={activeCategory === 'formal_ledgers' && !showAllSubTabs ? 'text-purple-400' : 'text-purple-600'} />
-                <div className="text-right">
-                  <div className="leading-tight">۵. ترازنامه و دفاتر رسمی</div>
-                  <div className={`text-[10px] font-normal ${activeCategory === 'formal_ledgers' && !showAllSubTabs ? 'text-slate-300' : 'text-slate-500'}`}>
-                    اسناد دوبل و دفاتر خودکار
-                  </div>
-                </div>
+                <Scale size={14} className="shrink-0" />
+                <span>۵. دفاتر رسمی</span>
               </button>
             </div>
 
-            {/* Toggle between Guided Category Mode and All-16-Tabs View */}
+            {/* Toggle between Guided Category Mode and All-Tabs View */}
             <button
+              type="button"
               onClick={() => setShowAllSubTabs(!showAllSubTabs)}
-              className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
+              className={`py-1.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap transition-colors cursor-pointer ${
                 showAllSubTabs
-                  ? 'bg-blue-50 border-blue-300 text-blue-700'
-                  : 'bg-white hover:bg-slate-50 border-slate-200 text-slate-600'
+                  ? 'bg-[#007AFF]/10 border-[#007AFF]/30 text-[#007AFF]'
+                  : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-600'
               }`}
             >
-              <LayoutGrid size={14} />
-              <span>{showAllSubTabs ? 'بازگشت به نمای دسته‌بندی ساده' : 'نمایش یکجای همه بخش‌ها'}</span>
+              <LayoutGrid size={13} />
+              <span>{showAllSubTabs ? 'نمای دسته‌بندی' : 'همه بخش‌ها'}</span>
             </button>
           </div>
 
-          {/* Sub-Tabs for the Selected Category (or All Sub-Tabs if toggled) */}
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Level 2: Sub-Tabs (Single-line scrollable on mobile, clean wrap on desktop) */}
+          <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0 [&>button]:shrink-0 [&>button]:whitespace-nowrap">
             {/* Category 1: Overview & Profit */}
             {(showAllSubTabs || activeCategory === 'overview') && (
               <>
                 {(can('financial_kpi_view') || can('profit_loss_view')) && (
                   <button
                     onClick={() => setActiveSubTab('financial_kpi')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'financial_kpi'
-                        ? 'bg-blue-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Activity size={16} />
-                    <span>داشبورد سلامت مالی (در یک نگاه)</span>
+                    <Activity size={15} />
+                    <span>سلامت مالی</span>
                   </button>
                 )}
 
                 {can('profit_loss_view') && (
                   <button
                     onClick={() => setActiveSubTab('profit_loss')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'profit_loss'
-                        ? 'bg-[#FF2D55] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <TrendingUp size={16} />
-                    <span>سود و زیان عملیاتی (محاسبه سود خالص)</span>
+                    <TrendingUp size={15} />
+                    <span>سود و زیان</span>
                   </button>
                 )}
               </>
@@ -1191,15 +1217,15 @@ export default function AccountingScreen() {
                 {(can('purchase_create') || can('expense_create') || can('purchase_edit')) && (
                   <button
                     onClick={() => setActiveSubTab('purchases_expenses')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'purchases_expenses'
-                        ? 'bg-[#FF9500] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <ShoppingBag size={16} />
-                    <span>ثبت خریدها و هزینه‌های جاری</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'purchases_expenses' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <ShoppingBag size={15} />
+                    <span>خرید و هزینه</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'purchases_expenses' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({fyExpenses.length})
                     </span>
                   </button>
@@ -1208,15 +1234,15 @@ export default function AccountingScreen() {
                 {can('payroll_manage') && (
                   <button
                     onClick={() => setActiveSubTab('staff_payroll')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'staff_payroll'
-                        ? 'bg-[#AF52DE] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <UserCheck size={16} />
-                    <span>حقوق، دستمزد و مساعده پرسنل</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'staff_payroll' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <UserCheck size={15} />
+                    <span>حقوق و دستمزد</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'staff_payroll' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({employees.length})
                     </span>
                   </button>
@@ -1230,15 +1256,15 @@ export default function AccountingScreen() {
                 {can('banking_manage') && (
                   <button
                     onClick={() => setActiveSubTab('banking_cash')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'banking_cash'
-                        ? 'bg-blue-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Building2 size={16} />
-                    <span>بانک‌ها، کارتخوان و صندوق نقد</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'banking_cash' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <Building2 size={15} />
+                    <span>بانک و صندوق</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'banking_cash' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({bankAccounts.length + cashBoxes.length})
                     </span>
                   </button>
@@ -1247,29 +1273,29 @@ export default function AccountingScreen() {
                 {can('bank_statement_view') && (
                   <button
                     onClick={() => setActiveSubTab('bank_statement')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'bank_statement'
-                        ? 'bg-emerald-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <FileSpreadsheet size={16} />
-                    <span>ریز گردش و صورتحساب بانک/صندوق</span>
+                    <FileSpreadsheet size={15} />
+                    <span>گردش حساب</span>
                   </button>
                 )}
 
                 {can('cheques_manage') && (
                   <button
                     onClick={() => setActiveSubTab('cheques_management')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'cheques_management'
-                        ? 'bg-amber-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <BookOpen size={16} />
-                    <span>چک‌ها و دسته‌چک صیادی</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'cheques_management' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <BookOpen size={15} />
+                    <span>چک و دسته‌چک</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'cheques_management' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({fyCheques.length})
                     </span>
                   </button>
@@ -1278,14 +1304,14 @@ export default function AccountingScreen() {
                 {can('parties_report_view') && (
                   <button
                     onClick={() => setActiveSubTab('parties_report')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'parties_report'
-                        ? 'bg-[#34C759] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Users size={16} />
-                    <span>حساب اشخاص (طلب و بدهی فروشندگان/مشتریان)</span>
+                    <Users size={15} />
+                    <span>حساب اشخاص</span>
                   </button>
                 )}
               </>
@@ -1297,15 +1323,15 @@ export default function AccountingScreen() {
                 {can('stock_view') && (
                   <button
                     onClick={() => setActiveSubTab('warehouses_inventory')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'warehouses_inventory'
                         ? 'bg-[#007AFF] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Package size={16} />
-                    <span>انبارها و موجودی لحظه‌ای کالاها</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'warehouses_inventory' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <Package size={15} />
+                    <span>انبارها و موجودی</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'warehouses_inventory' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({warehouses.length})
                     </span>
                   </button>
@@ -1314,15 +1340,15 @@ export default function AccountingScreen() {
                 {can('recipe_view') && (
                   <button
                     onClick={() => setActiveSubTab('production_recipes')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'production_recipes'
-                        ? 'bg-[#5856D6] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Utensils size={16} />
-                    <span>فرمول ساخت و قیمت تمام‌شده هر غذا (رسپی)</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'production_recipes' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <Utensils size={15} />
+                    <span>فرمول غذا</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'production_recipes' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({recipes.length})
                     </span>
                   </button>
@@ -1331,15 +1357,15 @@ export default function AccountingScreen() {
                 {can('stock_transfer') && (
                   <button
                     onClick={() => setActiveSubTab('transfers')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'transfers'
-                        ? 'bg-[#30B0C7] text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <ArrowLeftRight size={16} />
-                    <span>حواله انتقال بین انبارها</span>
-                    <span className={`text-[11px] font-bold ${activeSubTab === 'transfers' ? 'text-white/90' : 'text-slate-500'}`}>
+                    <ArrowLeftRight size={15} />
+                    <span>حواله انتقال</span>
+                    <span className={`text-[11px] font-bold tabular-nums ${activeSubTab === 'transfers' ? 'text-white/90' : 'text-slate-500'}`}>
                       ({warehouseTransfers.length})
                     </span>
                   </button>
@@ -1348,14 +1374,14 @@ export default function AccountingScreen() {
                 {can('stock_kardex') && (
                   <button
                     onClick={() => setActiveSubTab('stock_kardex')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'stock_kardex'
-                        ? 'bg-neutral-900 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <FileSpreadsheet size={16} />
-                    <span>کاردکس کالا (تاریخچه ریز ورود و خروج)</span>
+                    <FileSpreadsheet size={15} />
+                    <span>کاردکس کالا</span>
                   </button>
                 )}
               </>
@@ -1367,72 +1393,72 @@ export default function AccountingScreen() {
                 {(can('financial_statements_view') || can('profit_loss_view')) && (
                   <button
                     onClick={() => setActiveSubTab('financial_statements')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'financial_statements'
-                        ? 'bg-emerald-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Scale size={16} />
-                    <span>ترازنامه و صورت‌های مالی استاندارد</span>
+                    <Scale size={15} />
+                    <span>ترازنامه</span>
                   </button>
                 )}
 
                 {can('journal_entries_manage') && (
                   <button
                     onClick={() => setActiveSubTab('journal_entries')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'journal_entries'
-                        ? 'bg-indigo-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <BookOpen size={16} />
-                    <span>اسناد حسابداری خودکار (دفتر روزنامه دوبل)</span>
+                    <BookOpen size={15} />
+                    <span>اسناد دوبل</span>
                   </button>
                 )}
 
                 {can('general_ledger_view') && (
                   <button
                     onClick={() => setActiveSubTab('general_ledger')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'general_ledger'
-                        ? 'bg-teal-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <FileSpreadsheet size={16} />
-                    <span>دفتر کل و معین حساب‌ها</span>
+                    <FileSpreadsheet size={15} />
+                    <span>دفتر کل</span>
                   </button>
                 )}
 
                 {can('chart_of_accounts_manage') && (
                   <button
                     onClick={() => setActiveSubTab('chart_of_accounts')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'chart_of_accounts'
-                        ? 'bg-purple-600 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Layers size={16} />
-                    <span>سرفصل‌ها و کدینگ حسابداری (۴ سطحی)</span>
+                    <Layers size={15} />
+                    <span>کدینگ حساب‌ها</span>
                   </button>
                 )}
 
                 {can('fiscal_year_manage') && (
                   <button
                     onClick={() => setActiveSubTab('fiscal_years')}
-                    className={`py-2 px-3.5 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-2 cursor-pointer active:scale-95 ${
+                    className={`py-2 px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 ${
                       activeSubTab === 'fiscal_years'
-                        ? 'bg-slate-900 text-white shadow-sm font-bold'
-                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                        ? 'bg-[#007AFF] text-white shadow-sm font-bold'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
                     }`}
                   >
-                    <Calendar size={16} />
-                    <span>مدیریت سال‌های مالی و بستن حساب</span>
+                    <Calendar size={15} />
+                    <span>سال مالی</span>
                     {isClosedYear && (
-                      <Lock size={12} className="text-amber-400" />
+                      <Lock size={12} className={activeSubTab === 'fiscal_years' ? 'text-amber-200' : 'text-amber-500'} />
                     )}
                   </button>
                 )}
@@ -1440,8 +1466,9 @@ export default function AccountingScreen() {
             )}
           </div>
 
-          {/* Contextual Plain-Language Guide Banner for Current Sub-Tab */}
-          <div className="p-3 sm:p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          {/* Contextual Plain-Language Guide Banner (shown only when step guide switch is ON) */}
+          {showStepTracker && (
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5">
             <div className="flex items-start gap-2.5">
               <div className="w-7 h-7 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center shrink-0 mt-0.5">
                 <Lightbulb size={15} />
@@ -1537,11 +1564,12 @@ export default function AccountingScreen() {
 
             <button
               onClick={() => setIsBeginnerGuideOpen(true)}
-              className="text-[11px] font-bold text-blue-600 hover:text-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-[11px] font-bold text-[#007AFF] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
-              معنی اصطلاحات حسابداری ←
+              معنی اصطلاحات ←
             </button>
           </div>
+          )}
         </div>
 
         {/* ----------------- SUB-TAB: FINANCIAL KPI DASHBOARD ----------------- */}
