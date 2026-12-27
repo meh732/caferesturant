@@ -711,16 +711,20 @@ export interface ChatAttachment {
 
 export interface ChatMessage {
   id?: number;
-  channelId: string; // 'general' | 'kitchen' | 'waiters' | 'management'
+  channelId: string; // 'general' | 'kitchen' | 'waiters' | 'management' | 'dm:<id1>:<id2>'
   senderId?: number;
+  senderUsername?: string;
   senderName: string;
   senderRole?: UserRole;
   senderAvatar?: string;
+  recipientId?: number;
+  recipientName?: string;
   content: string;
   attachments?: ChatAttachment[];
   voiceNote?: {
     dataUrl: string;
     durationSeconds: number;
+    mimeType?: string;
   };
   isSystemEvent?: boolean;
   createdAt: Date;

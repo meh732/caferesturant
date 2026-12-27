@@ -12,12 +12,17 @@ import {
   markNotificationAsRead, 
   markAllNotificationsAsRead, 
   deleteNotification, 
-  clearAllNotifications 
+  clearAllNotifications,
+  isNotificationForUser,
+  isNotificationReadForUser
 } from '../../lib/chatNotificationService';
 import {
   playNewOrderChime,
   unlockNotificationAudio,
   requestBrowserNotificationPermission,
+  getBrowserNotificationPermissionState,
+  triggerBrowserNotification,
+  PushPermissionState,
   isNotificationSoundEnabled,
   setNotificationSoundEnabled,
   updateNetworkOrderStatus
@@ -32,10 +37,11 @@ import {
 import CustomerClubSummaryCard from '../Common/CustomerClubSummaryCard';
 import { formatPosCurrency } from '../../lib/utils';
 import { format as formatJalali } from 'date-fns-jalali';
-import { TabType } from '../../context/AuthContext';
+import { TabType, useAuth } from '../../context/AuthContext';
 
 interface NotificationsScreenProps {
   onNavigateTab?: (tab: TabType) => void;
+  onOpenChatChannel?: (channelId?: string) => void;
   onOpenOrderInPos?: (order: NetworkOrder) => void;
 }
 
@@ -46,7 +52,8 @@ type FeedItem = SystemNotification & {
   duplicateNotificationIds?: number[];
 };
 
-export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }: NotificationsScreenProps) {
+export default function NotificationsScreen({ onNavigateTab, onOpenChatChannel, onOpenOrderInPos }: NotificationsScreenProps) {
+  const { currentUser } = useAuth();
   const [viewMode, setViewMode] = useState<'active' | 'archive'>('active');
   const [filterType, setFilterType] = useState<string>('all');
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -55,12 +62,8 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
     finalOrder?: Order;
     notif?: SystemNotification;
   } | null>(null);
-  const [notifPermStatus, setNotifPermStatus] = useState<string>(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window) {
-      return Notification.permission;
-    }
-    return 'unsupported';
-  });
+  const [notifPermStatus, setNotifPermStatus] = useState<PushPermissionState>(() => getBrowserNotificationPermissionState());
+  const [permFeedback, setPermFeedback] = useState<{ kind: 'success' | 'warn'; text: string } | null>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isNotificationSoundEnabled());
 
   const allNotifications = useLiveQuery(() => db.systemNotifications.orderBy('createdAt').reverse().toArray()) || [];
@@ -94,6 +97,10 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
     const nonOrderItems: FeedItem[] = [];
 
     for (const n of allNotifications) {
+      // Never show the sender's own chat notifications or direct messages addressed to other users
+      if (!isNotificationForUser(n, currentUser)) continue;
+      const effectiveIsRead = isNotificationReadForUser(n, currentUser?.id);
+
       const catTempId =
         typeof n.category === 'string' && n.category.startsWith('order-')
           ? n.category.slice(6).trim()
@@ -124,6 +131,7 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
         if (!existing) {
           dedupOrderMap.set(canonicalKey, {
             ...n,
+            isRead: effectiveIsRead,
             linkedNetworkOrder: linkedNet,
             linkedFinalOrder: linkedFinal,
             duplicateNotificationIds: n.id && n.id > 0 ? [n.id] : []
@@ -132,7 +140,7 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
           // Merge duplicate rows for the same customer order into a single row
           const dupIds = [...(existing.duplicateNotificationIds || [])];
           if (n.id && n.id > 0 && !dupIds.includes(n.id)) dupIds.push(n.id);
-          const mergedIsRead = existing.isRead || n.isRead;
+          const mergedIsRead = existing.isRead || effectiveIsRead;
           dedupOrderMap.set(canonicalKey, {
             ...existing,
             isRead: mergedIsRead,
@@ -144,6 +152,7 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
       } else {
         nonOrderItems.push({
           ...n,
+          isRead: effectiveIsRead,
           linkedNetworkOrder: linkedNet,
           linkedFinalOrder: linkedFinal,
           duplicateNotificationIds: n.id && n.id > 0 ? [n.id] : []
@@ -192,7 +201,7 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
     return [...nonOrderItems, ...Array.from(dedupOrderMap.values())].sort(
       (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
     );
-  }, [allNotifications, allNetworkOrders, networkByTempId, networkById, allFinalOrders]);
+  }, [allNotifications, allNetworkOrders, networkByTempId, networkById, allFinalOrders, currentUser]);
 
   const isFeedItemArchived = (item: FeedItem): boolean => {
     if (item.type === 'new_order' && item.linkedNetworkOrder) {
@@ -236,6 +245,36 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
     playNewOrderChime();
     const res = await requestBrowserNotificationPermission();
     setNotifPermStatus(res);
+
+    if (res === 'granted') {
+      triggerBrowserNotification(
+        'اعلان‌های آرکا فعال شد',
+        'صدا و پوش نوتیفیکیشن دستگاه با موفقیت فعال گردید.',
+        'arka-test-push',
+        { targetTab: 'notifications' }
+      );
+      setPermFeedback({ kind: 'success', text: 'صدا و پوش نوتیفیکیشن دستگاه با موفقیت فعال شد.' });
+    } else if (res === 'denied') {
+      setPermFeedback({
+        kind: 'warn',
+        text: 'دسترسی اعلان در مرورگر مسدود شده است. روی قفل نوار آدرس بزنید و گزینه Notifications را روی Allow قرار دهید.'
+      });
+    } else if (res === 'insecure') {
+      setPermFeedback({
+        kind: 'warn',
+        text: 'برای نمایش پوش نوتیفیکیشن سیستم‌عامل، باز کردن نرم‌افزار با آدرس امن (HTTPS) لازم است. صدای اعلان داخلی فعال است.'
+      });
+    } else if (res === 'unsupported') {
+      setPermFeedback({
+        kind: 'warn',
+        text: 'مرورگر این دستگاه از پوش نوتیفیکیشن پشتیبانی نمی‌کند (در آیفون ابتدا گزینه Add to Home Screen را بزنید).'
+      });
+    } else {
+      setPermFeedback({
+        kind: 'warn',
+        text: 'درخواست دسترسی نوتیفیکیشن تایید نشد. برای فعال‌سازی مجدداً دکمه را لمس کنید و Allow را بزنید.'
+      });
+    }
   };
 
   const handleToggleSound = () => {
@@ -253,7 +292,7 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
       ? item.duplicateNotificationIds
       : (item.id && item.id > 0 ? [item.id] : []);
     for (const id of ids) {
-      await markNotificationAsRead(id);
+      await markNotificationAsRead(id, currentUser?.id);
     }
   };
 
@@ -269,6 +308,11 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
   const handleItemClick = async (item: FeedItem) => {
     if (!item.synthetic && !item.isRead) {
       await markFeedItemRead(item);
+    }
+
+    if (item.type === 'chat_message' && onOpenChatChannel) {
+      onOpenChatChannel(item.metadata?.channelId || item.category);
+      return;
     }
 
     if (item.type === 'new_order' && item.linkedNetworkOrder) {
@@ -426,15 +470,15 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                 : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
             }`}
-            title="پخش صدای زنگ سفارش و فعال‌سازی نوتیفیکیشن دسکتاپ"
+            title="دریافت دسترسی پوش نوتیفیکیشن و تست صدای اعلان"
           >
             <BellRing size={14} />
-            <span>{notifPermStatus === 'granted' ? 'تست صدای اعلان' : 'فعال‌سازی صدا و نوتیف'}</span>
+            <span>{notifPermStatus === 'granted' ? 'نوتیف فعال (تست)' : 'فعال‌سازی صدا و نوتیف'}</span>
           </button>
 
           {unreadCount > 0 && (
             <button
-              onClick={() => markAllNotificationsAsRead()}
+              onClick={() => markAllNotificationsAsRead(currentUser)}
               className="px-3.5 py-1.5 rounded-xl bg-[#007AFF]/10 hover:bg-[#007AFF]/20 text-[#007AFF] text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
             >
               <CheckCheck size={15} />
@@ -442,7 +486,7 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
             </button>
           )}
 
-          {allNotifications && allNotifications.length > 0 && (
+          {mergedFeed.some(i => !i.synthetic) && (
             <button
               onClick={() => {
                 if (window.confirm('آیا از پاک کردن تمامی تاریخچه اعلان‌ها اطمینان دارید؟')) {
@@ -457,6 +501,26 @@ export default function NotificationsScreen({ onNavigateTab, onOpenOrderInPos }:
           )}
         </div>
       </header>
+
+      {permFeedback && (
+        <div
+          className={`px-4 sm:px-6 py-2 text-xs font-medium border-b flex items-center justify-between gap-2 shrink-0 ${
+            permFeedback.kind === 'success'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : 'bg-amber-50 text-amber-900 border-amber-200'
+          }`}
+        >
+          <span>{permFeedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setPermFeedback(null)}
+            className="p-1 rounded-lg hover:bg-black/5 cursor-pointer shrink-0"
+            aria-label="بستن پیام"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {/* Filter Chips Bar (Active Inbox vs Archived Completed + Type Filters) */}
       <div className="bg-white/60 backdrop-blur-xl border-b border-black/[0.04] px-5 py-2.5 flex flex-wrap items-center gap-2.5 shrink-0">

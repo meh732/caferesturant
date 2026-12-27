@@ -221,49 +221,115 @@ export function playChimeWithFallback(cacheKey: string, notes: ChimeNote[], vibr
   }
 }
 
-export async function requestBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
-  if (Notification.permission === 'granted') return 'granted';
-  if (Notification.permission === 'denied') return 'denied';
+export type PushPermissionState = NotificationPermission | 'unsupported' | 'insecure';
+
+export function getBrowserNotificationPermissionState(): PushPermissionState {
+  if (typeof window === 'undefined') return 'unsupported';
+  if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+    return 'insecure';
+  }
+  if (!('Notification' in window)) return 'unsupported';
+  return Notification.permission;
+}
+
+export async function ensurePushServiceWorkerRegistered(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
-    return await Notification.requestPermission();
+    const existing = await navigator.serviceWorker.getRegistration('/');
+    if (existing) return existing;
+    if (window.location.hostname.endsWith('.run.app')) return null;
+    return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  } catch {
+    return null;
+  }
+}
+
+export async function requestBrowserNotificationPermission(): Promise<PushPermissionState> {
+  const current = getBrowserNotificationPermissionState();
+  if (current === 'unsupported' || current === 'insecure') return current;
+
+  await ensurePushServiceWorkerRegistered().catch(() => null);
+
+  if (Notification.permission === 'granted') {
+    try { localStorage.setItem('arka_push_enabled', '1'); } catch {}
+    return 'granted';
+  }
+  if (Notification.permission === 'denied') return 'denied';
+
+  try {
+    const result = await new Promise<NotificationPermission>((resolve) => {
+      const maybePromise = Notification.requestPermission((perm) => resolve(perm));
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(resolve).catch(() => resolve(Notification.permission));
+      }
+    });
+    if (result === 'granted') {
+      try { localStorage.setItem('arka_push_enabled', '1'); } catch {}
+    }
+    return result;
   } catch {
     return Notification.permission;
   }
 }
 
-export function triggerBrowserNotification(title: string, body: string, tag?: string): void {
+export function triggerBrowserNotification(
+  title: string,
+  body: string,
+  tag?: string,
+  data?: { targetTab?: string; channelId?: string }
+): void {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
 
-  const options: NotificationOptions = {
+  const options: NotificationOptions & { vibrate?: number[]; renotify?: boolean } = {
     body,
     icon: '/pwa-192x192.png',
     badge: '/pwa-192x192.png',
     tag: tag || `arka-${Date.now()}`,
+    dir: 'rtl',
+    lang: 'fa',
     silent: !isNotificationSoundEnabled(),
-    requireInteraction: false
+    requireInteraction: false,
+    renotify: true,
+    vibrate: [160, 70, 160],
+    data: data || {}
   };
 
-  try {
-    const n = new Notification(title, options);
-    setTimeout(() => {
-      try { n.close(); } catch {}
-    }, 10000);
-    n.onclick = () => {
-      try {
-        window.focus();
-        n.close();
-      } catch {}
-    };
-  } catch {
-    // Android Chrome PWA requires ServiceWorkerRegistration.showNotification() instead of new Notification()
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.ready
-        .then((reg) => reg.showNotification(title, options))
-        .catch(() => {});
-    }
+  const fallbackWindowNotification = () => {
+    try {
+      const n = new Notification(title, options);
+      setTimeout(() => {
+        try { n.close(); } catch {}
+      }, 10000);
+      n.onclick = () => {
+        try {
+          window.focus();
+          if (data?.targetTab || data?.channelId) {
+            window.dispatchEvent(new CustomEvent('arka_notification_navigate', { detail: data }));
+          }
+          n.close();
+        } catch {}
+      };
+    } catch {}
+  };
+
+  // Prefer ServiceWorkerRegistration.showNotification() for reliable mobile Android/PWA & background push notifications
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => {
+        if (reg && typeof reg.showNotification === 'function') {
+          return reg.showNotification(title, options);
+        }
+        fallbackWindowNotification();
+      })
+      .catch(() => {
+        fallbackWindowNotification();
+      });
+    return;
   }
+
+  fallbackWindowNotification();
 }
 
 // Bright, unmistakable POS bell chime for incoming menu / tablet orders

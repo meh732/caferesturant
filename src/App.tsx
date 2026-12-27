@@ -45,7 +45,16 @@ import {
   triggerBrowserNotification,
   subscribeToNetworkEvents
 } from './lib/networkSync';
-import { playAlertChime, playChatChime } from './lib/chatNotificationService';
+import {
+  playAlertChime,
+  playChatChime,
+  isNotificationForUser,
+  isNotificationReadForUser,
+  isChatMessageFromUser,
+  isChatMessageVisibleToUser,
+  getChatLastReadTimestamp,
+  markChatReadForUser
+} from './lib/chatNotificationService';
 import { formatPosCurrency } from './lib/utils';
 import { startServerDbSync, triggerServerDbSync, getAppExecutionMode, bootstrapTauriInstallerConfig, APP_BUILD_EDITION } from './lib/serverSync';
 
@@ -55,6 +64,7 @@ function MainApp() {
   useAutoBotBackup(); // Background automated hourly database backup to Telegram & Bale bots
 
   const [activeTab, setActiveTab] = useState<TabType>('pos');
+  const [pendingChatChannelId, setPendingChatChannelId] = useState<string | null>(null);
   const [queuedPosNetworkOrder, setQueuedPosNetworkOrder] = useState<NetworkOrder | null>(null);
   const [liveToast, setLiveToast] = useState<{
     kind: 'new_order' | 'waiter_call' | 'notification';
@@ -62,6 +72,7 @@ function MainApp() {
     subtitle: string;
     order?: NetworkOrder;
     targetTab?: TabType;
+    channelId?: string;
     createdAt: number;
   } | null>(null);
   const seenOrderKeysRef = useRef<Set<string> | null>(null);
@@ -74,6 +85,7 @@ function MainApp() {
   const [tauriMode, setTauriMode] = useState<'server' | 'client' | 'standalone'>(() => getAppExecutionMode());
   const [isBackgroundSyncing, setIsBackgroundSyncing] = useState(false);
   const [, setCurrencyRenderTick] = useState(0);
+  const [chatReadTick, setChatReadTick] = useState(0);
 
   // If running in Tauri desktop app and mode/server URL has not been configured yet, prompt user
   useEffect(() => {
@@ -135,7 +147,10 @@ function MainApp() {
   }, [liveSettings?.currencyUnit, liveSettings?.posCurrencyUnit]);
 
   const unreadNotificationsCount = useLiveQuery(async () => {
-    const unread = await db.systemNotifications.filter(n => !n.isRead).toArray();
+    const all = await db.systemNotifications.toArray();
+    const unread = all.filter(
+      n => isNotificationForUser(n, currentUser) && !isNotificationReadForUser(n, currentUser?.id)
+    );
     const seenOrderKeys = new Set<string>();
     let count = 0;
     for (const n of unread) {
@@ -150,15 +165,30 @@ function MainApp() {
       count++;
     }
     return count;
-  }) || 0;
+  }, [currentUser?.id, currentUser?.username, currentUser?.name]) || 0;
 
   const livePendingOrders = useLiveQuery(
     () => db.networkOrders.where('status').equals('pending').toArray()
   );
 
   const liveUnreadNotifications = useLiveQuery(
-    () => db.systemNotifications.filter(n => !n.isRead).toArray()
+    async () => {
+      const all = await db.systemNotifications.toArray();
+      return all.filter(
+        n => isNotificationForUser(n, currentUser) && !isNotificationReadForUser(n, currentUser?.id)
+      );
+    },
+    [currentUser?.id, currentUser?.username, currentUser?.name]
   );
+
+  const openChatChannel = useCallback((channelId?: string) => {
+    if (channelId) {
+      setPendingChatChannelId(channelId);
+    }
+    markChatReadForUser(currentUser?.id, channelId);
+    setActiveTab('chat');
+    setLiveToast(null);
+  }, [currentUser?.id]);
 
   const openNetworkOrderInPos = useCallback((order: NetworkOrder) => {
     setQueuedPosNetworkOrder({ ...order });
@@ -166,10 +196,56 @@ function MainApp() {
     setLiveToast(null);
   }, []);
 
-  // Unlock browser Web Audio globally on first user interaction
+  // Reset seen notifications baseline when switching accounts
+  useEffect(() => {
+    seenNotifKeysRef.current = null;
+  }, [currentUser?.id]);
+
+  // Unlock browser Web Audio globally on first user interaction + listen for OS push notification clicks
   useEffect(() => {
     unlockNotificationAudio();
-  }, []);
+
+    const handleNotificationNavigate = (detail?: { targetTab?: string; channelId?: string }) => {
+      if (!detail) return;
+      if (detail.targetTab === 'chat' || detail.channelId) {
+        if (hasPermission('chat')) {
+          openChatChannel(detail.channelId);
+        }
+        return;
+      }
+      if (detail.targetTab && hasPermission(detail.targetTab as TabType)) {
+        setActiveTab(detail.targetTab as TabType);
+      }
+    };
+
+    const onWindowNav = (ev: Event) => {
+      handleNotificationNavigate((ev as CustomEvent)?.detail);
+    };
+    const onChatReadUpdated = () => {
+      setChatReadTick((t) => t + 1);
+    };
+    const onSwMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === 'ARKA_NOTIFICATION_CLICK') {
+        handleNotificationNavigate({
+          targetTab: ev.data.targetTab,
+          channelId: ev.data.channelId
+        });
+      }
+    };
+
+    window.addEventListener('arka_notification_navigate', onWindowNav);
+    window.addEventListener('arka_chat_read_updated', onChatReadUpdated);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    return () => {
+      window.removeEventListener('arka_notification_navigate', onWindowNav);
+      window.removeEventListener('arka_chat_read_updated', onChatReadUpdated);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
+  }, [hasPermission, openChatChannel]);
 
   // Real-time sound + toast + browser notification whenever an order arrives from QR menu / tablet
   const notifyIncomingOrder = useCallback((order: NetworkOrder) => {
@@ -195,7 +271,7 @@ function MainApp() {
     const subtitle = `${sourceLabel} • ${itemSummary}${moreCount} • جمع: ${formatPosCurrency(order.subtotal || 0)}`;
 
     playNewOrderChime();
-    triggerBrowserNotification(title, subtitle, `order-${key}`);
+    triggerBrowserNotification(title, subtitle, `order-${key}`, { targetTab: 'notifications' });
     setLiveToast({
       kind: 'new_order',
       title,
@@ -263,7 +339,7 @@ function MainApp() {
         if (!orderKey || !seenOrderKeysRef.current.has(orderKey)) {
           if (orderKey) seenOrderKeysRef.current.add(orderKey);
           playNewOrderChime();
-          triggerBrowserNotification(n.title, n.message, `order-notif-${key}`);
+          triggerBrowserNotification(n.title, n.message, `order-notif-${key}`, { targetTab: 'notifications' });
           setLiveToast({
             kind: 'new_order',
             title: n.title,
@@ -274,26 +350,40 @@ function MainApp() {
         }
       } else if (n.type === 'waiter_call') {
         playAlertChime();
-        triggerBrowserNotification(n.title, n.message, `waiter-${key}`);
+        triggerBrowserNotification(n.title, n.message, `waiter-${key}`, { targetTab: 'tables' });
         setLiveToast({
           kind: 'waiter_call',
           title: n.title,
           subtitle: n.message,
           createdAt: Date.now()
         });
-      } else if (n.type === 'chat_message' && activeTab !== 'chat') {
-        playChatChime();
-        triggerBrowserNotification(n.title, n.message, `chat-${key}`);
-        setLiveToast({
-          kind: 'notification',
-          title: n.title,
-          subtitle: n.message,
-          targetTab: 'chat',
-          createdAt: Date.now()
-        });
-      } else if (n.type !== 'chat_message') {
+      } else if (n.type === 'chat_message') {
+        // Strictly ignore self-sent messages (already filtered, double-guarded here)
+        if (!isNotificationForUser(n, currentUser)) continue;
+        const chId = n.metadata?.channelId || n.category;
+        const shouldAlert = activeTab !== 'chat' || (typeof document !== 'undefined' && document.hidden);
+        if (shouldAlert) {
+          playChatChime();
+          triggerBrowserNotification(n.title, n.message, `chat-${key}`, {
+            targetTab: 'chat',
+            channelId: chId
+          });
+          if (activeTab !== 'chat') {
+            setLiveToast({
+              kind: 'notification',
+              title: n.title,
+              subtitle: n.message,
+              targetTab: 'chat',
+              channelId: chId,
+              createdAt: Date.now()
+            });
+          }
+        }
+      } else {
         playGeneralNotificationChime();
-        triggerBrowserNotification(n.title, n.message, `sys-${key}`);
+        triggerBrowserNotification(n.title, n.message, `sys-${key}`, {
+          targetTab: n.targetTab || 'notifications'
+        });
         setLiveToast({
           kind: 'notification',
           title: n.title,
@@ -303,7 +393,7 @@ function MainApp() {
         });
       }
     }
-  }, [liveUnreadNotifications, activeTab]);
+  }, [liveUnreadNotifications, activeTab, currentUser]);
 
   // Also subscribe to same-browser BroadcastChannel / localStorage events for zero-latency alerts
   useEffect(() => {
@@ -338,12 +428,21 @@ function MainApp() {
 
   const unreadChatCount = useLiveQuery(async () => {
     try {
-      const lastRead = Number(localStorage.getItem('arka_last_read_chat_time') || 0);
-      return await db.chatMessages.filter(m => new Date(m.createdAt).getTime() > lastRead).count();
+      const allMsgs = await db.chatMessages.toArray();
+      let count = 0;
+      for (const m of allMsgs) {
+        if (!isChatMessageVisibleToUser(m, currentUser)) continue;
+        if (isChatMessageFromUser(m, currentUser)) continue;
+        const lastRead = getChatLastReadTimestamp(currentUser?.id, m.channelId);
+        if (new Date(m.createdAt).getTime() > lastRead) {
+          count++;
+        }
+      }
+      return count;
     } catch {
       return 0;
     }
-  }) || 0;
+  }, [currentUser?.id, currentUser?.username, currentUser?.name, activeTab, chatReadTick]) || 0;
 
   // Initialize default settings and inventory on first load + start LAN server
   useEffect(() => {
@@ -500,9 +599,6 @@ function MainApp() {
     <button
       onClick={() => {
         setActiveTab(tab);
-        if (tab === 'chat') {
-          localStorage.setItem('arka_last_read_chat_time', Date.now().toString());
-        }
         if (onClickExtra) onClickExtra();
       }}
       className={`relative flex flex-col items-center justify-center transition-all duration-150 cursor-pointer ${
@@ -765,7 +861,6 @@ function MainApp() {
             type="button"
             onClick={() => {
               setActiveTab('chat');
-              localStorage.setItem('arka_last_read_chat_time', Date.now().toString());
             }}
             className={`relative w-9 h-9 flex items-center justify-center rounded-xl transition-all cursor-pointer active:scale-95 ${
               activeTab === 'chat'
@@ -837,9 +932,6 @@ function MainApp() {
                     type="button"
                     onClick={() => {
                       setActiveTab(item.tab);
-                      if (item.tab === 'chat') {
-                        localStorage.setItem('arka_last_read_chat_time', Date.now().toString());
-                      }
                       setIsMobileMenuOpen(false);
                     }}
                     className={`w-full min-h-[44px] flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm transition-all cursor-pointer active:scale-[0.98] ${
@@ -983,10 +1075,16 @@ function MainApp() {
         {activeTab === 'tables' && hasPermission('tables') && (
           <TablesScreen onLoadOrderToPos={(order) => openNetworkOrderInPos(order)} />
         )}
-        {activeTab === 'chat' && hasPermission('chat') && <ChatScreen />}
+        {activeTab === 'chat' && hasPermission('chat') && (
+          <ChatScreen
+            initialChannelId={pendingChatChannelId}
+            onChannelConsumed={() => setPendingChatChannelId(null)}
+          />
+        )}
         {activeTab === 'notifications' && hasPermission('notifications') && (
           <NotificationsScreen
             onNavigateTab={(tab) => setActiveTab(tab)}
+            onOpenChatChannel={(chId) => openChatChannel(chId)}
             onOpenOrderInPos={(order) => openNetworkOrderInPos(order)}
           />
         )}
@@ -1025,7 +1123,7 @@ function MainApp() {
             tab={hasPermission('chat') ? 'chat' : 'notifications'} 
             icon={hasPermission('chat') ? MessageSquare : Bell} 
             label={hasPermission('chat') ? 'پیام‌ها' : 'اعلان‌ها'} 
-            badge={unreadChatCount + unreadNotificationsCount}
+            badge={hasPermission('chat') ? unreadChatCount : unreadNotificationsCount}
             mobile 
           />
         )}
@@ -1145,12 +1243,16 @@ function MainApp() {
                 <button
                   type="button"
                   onClick={() => {
-                    if (liveToast.targetTab) setActiveTab(liveToast.targetTab);
+                    if (liveToast.targetTab === 'chat') {
+                      openChatChannel(liveToast.channelId);
+                    } else if (liveToast.targetTab) {
+                      setActiveTab(liveToast.targetTab);
+                    }
                     setLiveToast(null);
                   }}
                   className="px-3.5 py-1.5 rounded-xl bg-white text-slate-900 hover:bg-slate-50 text-xs font-extrabold shadow-sm cursor-pointer active:scale-95 transition-all"
                 >
-                  مشاهده اعلان
+                  {liveToast.targetTab === 'chat' ? 'مشاهده و پاسخ' : 'مشاهده اعلان'}
                 </button>
               )}
             </div>

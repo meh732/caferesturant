@@ -156,12 +156,47 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+self.addEventListener('push', (event) => {
+  let payload = { title: 'اعلان جدید آرکا', body: 'یک رویداد جدید ثبت شد.', data: {} };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      payload = {
+        title: parsed.title || payload.title,
+        body: parsed.body || payload.body,
+        data: parsed.data || {}
+      };
+    }
+  } catch {
+    try {
+      if (event.data) payload.body = event.data.text();
+    } catch {}
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      dir: 'rtl',
+      lang: 'fa',
+      vibrate: [160, 70, 160],
+      data: payload.data
+    })
+  );
+});
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
+  const notifData = event.notification.data || {};
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientsList) => {
       for (const client of clientsList) {
         if ('focus' in client) {
+          client.postMessage({
+            type: 'ARKA_NOTIFICATION_CLICK',
+            targetTab: notifData.targetTab,
+            channelId: notifData.channelId
+          });
           return client.focus();
         }
       }
